@@ -249,9 +249,24 @@ namespace TextureImport
 
     namespace
     {
-        std::string Serialize(const TextureImportSettings& settings)
+        // Assets in any folder (D2): the sidecar is the texture's .meta and also holds its identity (assets/AssetMeta.h). The
+        // settings are written into the existing object, keeping every member they do not own.
+        std::string Serialize(const std::filesystem::path& meta, const TextureImportSettings& settings)
         {
-            nlohmann::ordered_json json;
+            nlohmann::ordered_json json = nlohmann::ordered_json::object();
+            std::error_code missing;
+
+            if(std::filesystem::is_regular_file(meta, missing) && std::filesystem::file_size(meta, missing) <= 1024 * 1024 && !missing)
+            {
+                std::ifstream stream(meta, std::ios::binary);
+                auto existing = nlohmann::ordered_json::parse(stream, nullptr, false);
+
+                if(existing.is_object())
+                {
+                    json = std::move(existing);
+                }
+            }
+
             json["schemaVersion"] = SchemaVersion;
             json["compression"] = Name(settings.compression);
             json["compressionAssigned"] = settings.compressionAssigned;
@@ -266,8 +281,9 @@ namespace TextureImport
         {
 #ifdef _WIN32
             const auto temporary = std::filesystem::path(path).concat(L".tmp");
+            // Assets in any folder: .meta files are ordinary files now, so Explorer users see and move them with the texture.
             const HANDLE file = CreateFileW(temporary.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                FILE_ATTRIBUTE_HIDDEN, nullptr);
+                FILE_ATTRIBUTE_NORMAL, nullptr);
             if(file == INVALID_HANDLE_VALUE)
             {
                 if(error)
@@ -282,7 +298,7 @@ namespace TextureImport
             CloseHandle(file);
             if(ok && replace)
             {
-                // A hidden destination can refuse replacement; the new file is marked hidden again below.
+                // A hidden (pre-D2) destination can refuse replacement.
                 SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_NORMAL);
             }
             if(!ok || !MoveFileExW(temporary.c_str(), path.c_str(), replace ? MOVEFILE_REPLACE_EXISTING : 0))
@@ -294,7 +310,6 @@ namespace TextureImport
                 }
                 return false;
             }
-            SetFileAttributesW(path.c_str(), FILE_ATTRIBUTE_HIDDEN);
             return true;
 #else
             std::error_code exists;
@@ -327,20 +342,30 @@ namespace TextureImport
 
     bool Save(const std::filesystem::path& texture, const TextureImportSettings& settings, std::string* error)
     {
-        const bool saved = WriteSidecar(MetaPath(texture), Serialize(settings), true, error);
+        const bool saved = WriteSidecar(MetaPath(texture), Serialize(MetaPath(texture), settings), true, error);
         ForgetSettings(MetaPath(texture));
         return saved;
     }
 
     bool SaveIfAbsent(const std::filesystem::path& texture, const TextureImportSettings& settings)
     {
+        // "Absent" means no settings yet: a .meta holding only the texture's identity (D2) still takes the first-use choice.
         std::error_code exists;
+        bool hasSidecar = false;
         if(std::filesystem::exists(MetaPath(texture), exists))
         {
-            return false;
+            std::ifstream stream(MetaPath(texture), std::ios::binary);
+            const auto existing = nlohmann::json::parse(stream, nullptr, false);
+
+            if(!existing.is_object() || existing.contains("compression"))
+            {
+                return false;
+            }
+
+            hasSidecar = true;
         }
         // MoveFileEx without REPLACE_EXISTING fails if another thread created it meanwhile.
-        const bool saved = WriteSidecar(MetaPath(texture), Serialize(settings), false, nullptr);
+        const bool saved = WriteSidecar(MetaPath(texture), Serialize(MetaPath(texture), settings), hasSidecar, nullptr);
         ForgetSettings(MetaPath(texture));
         return saved;
     }

@@ -1,13 +1,12 @@
 #include "Editor/ScriptSourceWatcher.h"
 
+#include "assets/AssetRecord.h"
+
 #include <algorithm>
 #include <cctype>
 
 namespace
 {
-constexpr char ScriptFolderPrefix[] = "content/scripts/";
-constexpr char ScriptSectionPrefix[] = "Content/Scripts/";
-
 bool IsScriptFile(const std::string& relative)
 {
     if(relative.size() < 3)
@@ -20,26 +19,11 @@ bool IsScriptFile(const std::string& relative)
         std::tolower(static_cast<unsigned char>(extension[2])) == 's';
 }
 
-// The path below Content/Scripts/, or nothing when `relative` (project-relative, '/' separators) is not inside it.
-bool InScriptFolder(const std::string& relative, std::string& inside)
+// Assets in any folder: scripts may live in any project folder except the ones the Engine generates (the watcher already
+// drops Cache/ and .engine/).
+bool InScriptFolder(const std::string& relative)
 {
-    const size_t prefix = sizeof(ScriptFolderPrefix) - 1;
-
-    if(relative.size() <= prefix)
-    {
-        return false;
-    }
-
-    for(size_t index = 0; index < prefix; ++index)
-    {
-        if(std::tolower(static_cast<unsigned char>(relative[index])) != ScriptFolderPrefix[index])
-        {
-            return false;
-        }
-    }
-
-    inside = relative.substr(prefix);
-    return true;
+    return !relative.empty() && !IsReservedAssetFolder(std::filesystem::path(std::u8string(relative.begin(), relative.end())));
 }
 }
 
@@ -100,23 +84,25 @@ void ScriptSourceWatcher::OnChanges(std::span<const ProjectFileWatcher::Change> 
 {
     const auto report = [this](const std::string& relative, bool folderGone)
     {
-        std::string inside;
-
-        if(!InScriptFolder(relative, inside))
+        if(!InScriptFolder(relative))
         {
             return;
         }
 
-        if(IsScriptFile(inside))
+        const auto slash = relative.find_last_of('/');
+        const std::string name = slash == std::string::npos ? relative : relative.substr(slash + 1);
+
+        if(IsScriptFile(name))
         {
-            const std::string section = ScriptSectionPrefix + inside;
+            // The section name is the project-relative path.
+            const std::string& section = relative;
 
             if(std::find(m_settled.begin(), m_settled.end(), section) == m_settled.end())
             {
                 m_settled.push_back(section);
             }
         }
-        else if(folderGone && inside.find('.') == std::string::npos)
+        else if(folderGone && name.find('.') == std::string::npos)
         {
             // A renamed or removed folder may hold scripts: rebuild everything.
             m_overflow = true;

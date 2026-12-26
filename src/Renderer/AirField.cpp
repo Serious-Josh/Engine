@@ -1,5 +1,6 @@
 #include "Renderer/AirField.h"
 #include "Renderer/ColorSpace.h"
+#include "Renderer/AirHumidity.h"
 #include "Debug/MemoryRegistry.h"
 
 #include "Renderer/DescriptorHeap.h"
@@ -38,9 +39,14 @@ struct AirFieldConstants
     // AIR.4E.1: the face connections, writable.
     std::uint32_t apertureUnordered = 0;
     std::uint32_t maintenancePadding = 0;
+    // AIR humidity H2: the humidity pairs (current as the mist's) and whether they are allocated.
+    std::uint32_t humidityUnordered[2] = {0, 0};
+    std::uint32_t humidityPiece1Unordered[2] = {0, 0};
+    std::uint32_t humidityEnabled = 0;
+    std::uint32_t humidityPadding[3] = {0, 0, 0};
 };
 
-static_assert(sizeof(AirFieldConstants) == 288);
+static_assert(sizeof(AirFieldConstants) == 320);
 
 // AIR.4F.3 F2b.1: CSBoundaryVolumes' groups per dispatch row (AirMovingSolids.hlsl, AirBoundaryGroupRow).
 constexpr std::uint32_t BoundaryGroupRow = 32768;
@@ -90,13 +96,16 @@ struct AirMovingSolidConstants
     std::uint32_t naiveCoupling = 0;
     // F2b.4: the tangential coupling rate times the step (CSWallTangential only).
     float tangentialRateStep = 0.0f;
+    // AIR humidity H2: the current humidity of pieces 0 and 1 (UINT32_MAX: none), kept over retained sub-cells like the mist.
+    std::uint32_t humidityUnordered[2] = {UINT32_MAX, UINT32_MAX};
+    std::uint32_t humidityPadding[2] = {0, 0};
     std::int32_t boxMinimum[AirField::MovingSolidBoxCapacity][4] = {};
     std::int32_t boxSize[AirField::MovingSolidBoxCapacity][4] = {};
     std::int32_t donorMinimum[AirField::MovingSolidBoxCapacity][4] = {};
     std::int32_t donorSize[AirField::MovingSolidBoxCapacity][4] = {};
 };
 
-static_assert(sizeof(AirMovingSolidConstants) == 128 + 64 + 48 + 64 + 16 + 16 + AirField::MovingSolidBoxCapacity * 64);
+static_assert(sizeof(AirMovingSolidConstants) == 128 + 64 + 48 + 64 + 16 + 16 + 16 + AirField::MovingSolidBoxCapacity * 64);
 
 // Must match AirMovingSolid in AirMovingSolids.hlsl: world space.
 struct GpuAirMovingSolid
@@ -150,9 +159,25 @@ struct AirMistConstants
     std::uint32_t emitBoxSize[3] = {0, 0, 0};
     // Atmosphere follow-up item 6: the ambient vapour mixing ratio (kg/kg), for a later condensation pass (unused by the shaders yet).
     float ambientVapor = 0.0f;
+    // Matter MP3a: the Matter source buffer CSMistSource applies.
+    std::uint32_t sourceIndex = UINT32_MAX;
+    // AIR fix A (3): the activity word CSMistSource marks warm where it heats the air (UINT32_MAX: none).
+    std::uint32_t sourceActivityIndex = UINT32_MAX;
+    std::uint32_t sourcePadding[2] = {0, 0};
+    // AIR humidity H2: the humidity pairs, CSMistClear's four, the microphysics' ambient and rates, and whether humidity is on.
+    std::uint32_t humidityRead[2] = {UINT32_MAX, UINT32_MAX};
+    std::uint32_t humidityWrite[2] = {UINT32_MAX, UINT32_MAX};
+    std::uint32_t humidityClear[4] = {UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+    float ambientVaporDensity = 0.0f;
+    float ambientTemperature = 293.15f;
+    float vaporRelaxation = 1.0f;
+    std::uint32_t humidityEnabled = 0;
+    float condensationShare = 0.0f;
+    float evaporationRate = 0.0f;
+    std::uint32_t humidityPadding[2] = {0, 0};
 };
 
-static_assert(sizeof(AirMistConstants) == 176);
+static_assert(sizeof(AirMistConstants) == 256);
 
 // AIR.4F.2d.4 Stage 2a: must match the AirMistFluxConstants cbuffer of AirMistFlux.hlsl.
 struct AirMistFluxConstants
@@ -177,16 +202,21 @@ struct AirMistFluxConstants
     std::uint32_t effectiveOffsetIndex = UINT32_MAX;
     std::uint32_t wallSourceIndex = UINT32_MAX;
     std::uint32_t padding = 0;
+    // AIR humidity H2: the humidity's current and outgoing buffers, and whether humidity is on.
+    std::uint32_t humidityCurrent[2] = {UINT32_MAX, UINT32_MAX};
+    std::uint32_t humidityOutgoing[2] = {UINT32_MAX, UINT32_MAX};
+    std::uint32_t humidityEnabled = 0;
+    std::uint32_t humidityPadding[3] = {0, 0, 0};
 };
 
-static_assert(sizeof(AirMistFluxConstants) == 144);
+static_assert(sizeof(AirMistFluxConstants) == 176);
 
 // Stage 2b.1: the substep state's header (N, dt / N, the largest Courant number, padding), before one float per Courant thread group
 // (SubstepGroupsOffset in AirMistFlux.hlsl), and the indirect records of substeps 2 to 4 (one D3D12_DISPATCH_ARGUMENTS each).
 constexpr std::size_t MistSubstepHeaderBytes = 16;
 constexpr std::uint32_t MaximumMistSubsteps = 4;
 constexpr std::size_t MistSubstepArgumentBytes = (MaximumMistSubsteps - 1) * sizeof(D3D12_DISPATCH_ARGUMENTS);
-static_assert(sizeof(GpuMistEmitter) == 112);
+static_assert(sizeof(GpuMistEmitter) == 128);
 // AIR.4F F2: per emitter, uint words 0 origin state and 1 receiving pieces; AIR.4F.2b, for each step s of the frame, 2 + 2s a Point
 // emitter's total weight and 3 + 2s its part outside the window; 6 and 7 unused. Matches StatusStride in AirMist.hlsl.
 constexpr std::size_t MistStatusBytesPerEmitter = 32;
@@ -242,18 +272,12 @@ constexpr std::size_t ActivityReadbackBytes = 16;
 static_assert(sizeof(GpuAirMotor) == 128);
 
 constexpr std::uint32_t NoVisibility = 0xFFFFFFFFu;
-// One uint4 per motor: origin state, points, blocked, unknown (CSEmissionStatus).
-constexpr std::size_t StatusBytesPerMotor = 16;
+// Two uint4 per motor (CSEmissionStatus): origin state, points, blocked, unknown; then (AIR fix B) the pieces it drives and 3 unused.
+constexpr std::size_t StatusBytesPerMotor = 32;
+constexpr std::size_t StatusWordsPerMotor = StatusBytesPerMotor / sizeof(std::uint32_t);
 // AIR.4D D2.1: 2 bits per lattice sample of a shaped emitter, at most 128 samples: 8 words per visibility slot (AirEmitter.hlsli).
-constexpr std::size_t SampleBytesPerMotor = 8 * sizeof(std::uint32_t);
-
-// AIR.4D D2.1: whether a motor emits from a shape (an Omni ellipsoid or a Vortex ring), whose lattice CSEmissionSamples computes.
-bool IsShapedEmitter(const GpuAirMotor& motor)
-{
-    const bool omniSurface = motor.type == static_cast<std::uint32_t>(AirMotorType::Omni) &&
-        (motor.semiAxes[0] > 0.0f || motor.semiAxes[1] > 0.0f || motor.semiAxes[2] > 0.0f);
-    return omniSurface || motor.type == static_cast<std::uint32_t>(AirMotorType::Vortex);
-}
+// AIR fix B: then the slot's driven-piece count (AirDrivenCountWord): 9 words.
+constexpr std::size_t SampleBytesPerMotor = 9 * sizeof(std::uint32_t);
 
 // What decides a motor's visibility, bit for bit: its emission geometry (position, type, axes, bounding radius, size and emission
 // semi-axes), not its strength, falloff or the air it pushes.
@@ -301,19 +325,63 @@ bool BoxInsideWindow(const CellBox& box, const std::array<std::int32_t, 3>& mini
     return true;
 }
 
+// AIR fix B: Directional and Cylinder regions are rasterized by overlap with each piece's sub-cells (AirSolver.hlsl, VolumeWeight).
+// One thinner than the sub-cell lattice could fall between its points, so each half size below MinimumHalfSize (a ball of that radius
+// always holds a lattice point, whatever the motor's rotation) is widened to it, and the strength scaled down by the same volume ratio:
+// the momentum the motor adds per step stays that of its authored volume. A region at least that thick is uploaded unchanged.
+AirMotorInstance RasterizedMotor(const AirMotorInstance& motor, double cellSize)
+{
+    if(motor.type != AirMotorType::Directional && motor.type != AirMotorType::Cylinder)
+    {
+        return motor;
+    }
+
+    // Half the sub-cell diagonal: sqrt(3) / 2 * cellSize / 4.
+    const double minimumHalfSize = 0.21650635094610965 * cellSize;
+    AirMotorInstance rasterized = motor;
+    double scale = 1.0;
+    const auto widen = [&](float& half, double power)
+    {
+        const double authored = half;
+
+        if(std::isfinite(authored) && authored > 0.0 && authored < minimumHalfSize)
+        {
+            scale *= std::pow(authored / minimumHalfSize, power);
+            half = static_cast<float>(minimumHalfSize);
+        }
+    };
+
+    if(motor.type == AirMotorType::Directional)
+    {
+        widen(rasterized.halfExtents.x, 1.0);
+        widen(rasterized.halfExtents.y, 1.0);
+        widen(rasterized.halfExtents.z, 1.0);
+    }
+    else
+    {
+        widen(rasterized.radius, 2.0);
+        widen(rasterized.halfLength, 1.0);
+    }
+
+    rasterized.strength = static_cast<float>(static_cast<double>(motor.strength) * scale);
+    return rasterized;
+}
+
 // The radius of a sphere around the motor's position that holds its whole region. A shaped emitter's region reaches the influence
-// distance beyond its largest semi-axis.
-float BoundingRadius(const AirMotorInstance& motor)
+// distance beyond its largest semi-axis. AIR fix B: a volume region (Directional, Cylinder; already rasterized) also drives the pieces
+// of cells across its boundary, whose anchors lie up to a cell diagonal outside it.
+float BoundingRadius(const AirMotorInstance& motor, double cellSize)
 {
     const Vector3& semiAxes = motor.emissionSemiAxes;
+    const float boundaryReach = static_cast<float>(1.7320508075688772 * cellSize);
 
     switch(motor.type)
     {
     case AirMotorType::Directional:
         return std::sqrt(motor.halfExtents.x * motor.halfExtents.x + motor.halfExtents.y * motor.halfExtents.y +
-            motor.halfExtents.z * motor.halfExtents.z);
+            motor.halfExtents.z * motor.halfExtents.z) + boundaryReach;
     case AirMotorType::Cylinder:
-        return std::sqrt(motor.radius * motor.radius + motor.halfLength * motor.halfLength);
+        return std::sqrt(motor.radius * motor.radius + motor.halfLength * motor.halfLength) + boundaryReach;
     case AirMotorType::Vortex:
         return (std::max)(semiAxes.x, semiAxes.y) + motor.radius;
     case AirMotorType::Omni:
@@ -611,6 +679,9 @@ bool AirField::Initialize(ID3D12Device* device, DescriptorHeap& descriptorHeap, 
         MakePipeline(device, shaderLibrary, "AirMist.hlsl", "CSMistPointSum", m_mistPointSumPipeline, true) &&
         MakePipeline(device, shaderLibrary, "AirMist.hlsl", "CSMistPointDeposit", m_mistPointDepositPipeline, true) &&
         MakePipeline(device, shaderLibrary, "AirMist.hlsl", "CSMistVolume", m_mistVolumePipeline, true) &&
+        MakePipeline(device, shaderLibrary, "AirMist.hlsl", "CSMistSource", m_mistSourcePipeline) &&
+        MakePipeline(device, shaderLibrary, "AirMist.hlsl", "CSHumidityStep", m_humidityStepPipeline) &&
+        MakePipeline(device, shaderLibrary, "AirSurfaceSkin.hlsl", "CSSurfaceSkin", m_skinPipeline, true) &&
         MakePipeline(device, shaderLibrary, "AirMistFlux.hlsl", "CSMistFluxOut", m_mistFluxOutPipeline) &&
         MakePipeline(device, shaderLibrary, "AirMistFlux.hlsl", "CSMistFluxUpdate", m_mistFluxUpdatePipeline) &&
         MakePipeline(device, shaderLibrary, "AirMistFlux.hlsl", "CSMistCourant", m_mistCourantPipeline) &&
@@ -709,6 +780,13 @@ void AirField::Shutdown()
         buffer->Shutdown();
     }
 
+    for(Buffer* buffer : {&m_humidity[0], &m_humidity[1], &m_humidityPiece1[0], &m_humidityPiece1[1], &m_skin[0], &m_skin[1], &m_skinList})
+    {
+        buffer->Shutdown();
+    }
+
+    m_humidityAllocated = false;
+
     // Allocated with the mist (AllocateMist) and retired with it (RetireMist), but outside MistBuffers().
     m_mistSubstepState.Shutdown();
     m_mistSubstepArguments.Shutdown();
@@ -734,6 +812,9 @@ void AirField::Shutdown()
 
     m_mistEmitterStatus.clear();
     m_mistEmitPipeline.Shutdown();
+    m_mistSourcePipeline.Shutdown();
+    m_humidityStepPipeline.Shutdown();
+    m_skinPipeline.Shutdown();
     m_mistEmitterStatusPipeline.Shutdown();
     m_mistPointSumPipeline.Shutdown();
     m_mistPointDepositPipeline.Shutdown();
@@ -945,6 +1026,60 @@ void AirField::RetireMist(std::uint64_t fence)
     m_mistAllocated = false;
     m_mistBinding.valid = 0;
     m_mistEmitterStatus.clear();
+    RetireHumidity(fence);
+}
+
+bool AirField::AllocateHumidity(const AirFieldSettings& settings)
+{
+    const MemoryCategoryScope memoryScope(MemoryCategory::AirVolumetrics);
+    // AIR humidity H2: one 32-bit word per cell (two halves: excess vapour, liquid water).
+    const std::size_t bytes = CellCount(settings) * sizeof(std::uint32_t);
+    // AIR humidity H3: the skin's four words per cell per piece and the deposit list (AirHumidity.hlsli AirSkin*).
+    const std::size_t skinBytes = CellCount(settings) * 4 * sizeof(std::uint32_t);
+    const std::size_t listBytes = 16 + 4096 * 32;
+    Buffer* buffers[7] = {&m_humidity[0], &m_humidity[1], &m_humidityPiece1[0], &m_humidityPiece1[1], &m_skin[0], &m_skin[1], &m_skinList};
+    const std::size_t sizes[7] = {bytes, bytes, bytes, bytes, skinBytes, skinBytes, listBytes};
+    bool created = true;
+
+    for(std::size_t index = 0; index < 7; ++index)
+    {
+        Buffer* buffer = buffers[index];
+        created = created && buffer->InitializeGPUWritable(m_device, sizes[index]) && buffer->CreateRawSRV(m_device, *m_descriptorHeap) &&
+            buffer->CreateRawUAV(m_device, *m_descriptorHeap);
+    }
+
+    if(!created)
+    {
+        for(Buffer* buffer : buffers)
+        {
+            buffer->Shutdown();
+        }
+
+        return false;
+    }
+
+    // Zeroed by the next clear (CSMistClear clears the mist with it), before anything reads it.
+    m_humidityAllocated = true;
+    m_humidityClearPending = true;
+    m_skinResetPending = true;
+    return true;
+}
+
+void AirField::RetireHumidity(std::uint64_t fence)
+{
+    for(Buffer* buffer : {&m_humidity[0], &m_humidity[1], &m_humidityPiece1[0], &m_humidityPiece1[1], &m_skin[0], &m_skin[1], &m_skinList})
+    {
+        if(buffer->GetResource() != nullptr)
+        {
+            RetiredBuffer retired;
+            retired.buffer = std::move(*buffer);
+            retired.fence = fence;
+            m_retired.push_back(std::move(retired));
+        }
+    }
+
+    m_humidityAllocated = false;
+    m_humidityClearPending = false;
 }
 
 void AirField::TransitionStorage(ID3D12GraphicsCommandList* commandList, D3D12_RESOURCE_STATES state)
@@ -960,6 +1095,16 @@ void AirField::TransitionStorage(ID3D12GraphicsCommandList* commandList, D3D12_R
         {
             buffer->Transition(commandList, state);
         }
+    }
+
+    for(Buffer* buffer : HumidityBuffers())
+    {
+        buffer->Transition(commandList, state);
+    }
+
+    for(Buffer* buffer : SkinBuffers())
+    {
+        buffer->Transition(commandList, state);
     }
 }
 
@@ -1033,6 +1178,16 @@ void AirField::SetComputeQueueRecording(bool compute)
         normalize(buffer);
     }
 
+    for(Buffer* buffer : HumidityBuffers())
+    {
+        normalize(buffer);
+    }
+
+    for(Buffer* buffer : SkinBuffers())
+    {
+        normalize(buffer);
+    }
+
     for(Buffer* buffer : m_pressure.StorageBuffers())
     {
         normalize(buffer);
@@ -1055,6 +1210,16 @@ void AirField::PrepareForFrameReaders(ID3D12GraphicsCommandList* commandList)
     }
 
     for(Buffer* buffer : MistBuffers())
+    {
+        decayed(buffer);
+    }
+
+    for(Buffer* buffer : HumidityBuffers())
+    {
+        decayed(buffer);
+    }
+
+    for(Buffer* buffer : SkinBuffers())
     {
         decayed(buffer);
     }
@@ -1213,6 +1378,7 @@ bool AirField::RecordProjection(ID3D12GraphicsCommandList* commandList, UploadBu
     }
 
     const bool buoyant = buoyancy.impulse > 0.0f;
+    m_lastStepBuoyant = buoyant;
 
     // AIR.4E.5b: a cold start (just rebuilt, phi zeroed) gets the cold cycle budget. AIR.4F.1b: while buoyancy acts, warm steps get the
     // buoyant budget, and a recentre (rebuilt, phi kept) and the steps just after it the buoyant recentre budget.
@@ -1367,6 +1533,16 @@ bool AirField::RecordMistFlux(ID3D12GraphicsCommandList* commandList, UploadBuff
     constants.forcedSubsteps = (std::min)(request.mist.forcedSubsteps, MaximumMistSubsteps);
     constants.substepArgumentsIndex = m_mistSubstepArguments.GetUAVDescriptorIndex();
 
+    // AIR humidity H2: the humidity moves with the mist (its spare buffers hold the outgoing values).
+    if(m_humidityAllocated)
+    {
+        constants.humidityCurrent[0] = m_humidity[m_mistCurrent].GetUAVDescriptorIndex();
+        constants.humidityCurrent[1] = m_humidityPiece1[m_mistCurrent].GetUAVDescriptorIndex();
+        constants.humidityOutgoing[0] = m_humidity[1 - m_mistCurrent].GetUAVDescriptorIndex();
+        constants.humidityOutgoing[1] = m_humidityPiece1[1 - m_mistCurrent].GetUAVDescriptorIndex();
+        constants.humidityEnabled = 1;
+    }
+
     // AIR.4F.3 F2b.2: with moving solids, the control volumes (S, D) the latest update anchored.
     if(request.movingSolids.enabled && m_effectiveOffset.GetResource() != nullptr &&
         request.movingSolids.couplingForDiagnostics != AirMovingSolidRequest::Coupling::Naive)
@@ -1392,6 +1568,16 @@ bool AirField::RecordMistFlux(ID3D12GraphicsCommandList* commandList, UploadBuff
     // The field's storage is in its shader-read state (velocity, pieces, apertures). The mist buffers and the substep state become
     // writable, and the solve's last writes to phi complete first.
     for(Buffer* buffer : MistBuffers())
+    {
+        buffer->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+
+    for(Buffer* buffer : HumidityBuffers())
+    {
+        buffer->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    }
+
+    for(Buffer* buffer : SkinBuffers())
     {
         buffer->Transition(commandList, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
@@ -1440,6 +1626,16 @@ bool AirField::RecordMistFlux(ID3D12GraphicsCommandList* commandList, UploadBuff
 
     // CSCorrect expects the field's other storage in its shader-read state.
     for(Buffer* buffer : MistBuffers())
+    {
+        buffer->Transition(commandList, m_readState);
+    }
+
+    for(Buffer* buffer : HumidityBuffers())
+    {
+        buffer->Transition(commandList, m_readState);
+    }
+
+    for(Buffer* buffer : SkinBuffers())
     {
         buffer->Transition(commandList, m_readState);
     }
@@ -1518,6 +1714,15 @@ bool AirField::RecordMaintenance(ID3D12GraphicsCommandList* commandList, UploadB
         constants.mistPiece1Unordered[1] = m_mistPiece1[1].GetUAVDescriptorIndex();
         constants.currentMist = m_mistCurrent;
         constants.mistEnabled = 1;
+    }
+
+    if(m_humidityAllocated)
+    {
+        constants.humidityUnordered[0] = m_humidity[0].GetUAVDescriptorIndex();
+        constants.humidityUnordered[1] = m_humidity[1].GetUAVDescriptorIndex();
+        constants.humidityPiece1Unordered[0] = m_humidityPiece1[0].GetUAVDescriptorIndex();
+        constants.humidityPiece1Unordered[1] = m_humidityPiece1[1].GetUAVDescriptorIndex();
+        constants.humidityEnabled = 1;
     }
 
     for(std::size_t axis = 0; axis < 3; ++axis)
@@ -2010,6 +2215,13 @@ bool AirField::RecordMovingSolidUpdate(ID3D12GraphicsCommandList* commandList, U
             constants.mistUnordered[1] = m_mistPiece1[m_mistCurrent].GetUAVDescriptorIndex();
             constants.scratchAmount[0] = m_mist[1 - m_mistCurrent].GetUAVDescriptorIndex();
             constants.scratchAmount[1] = m_mistPiece1[1 - m_mistCurrent].GetUAVDescriptorIndex();
+
+            // AIR humidity H2: the humidity, kept over retained sub-cells.
+            if(m_humidityAllocated)
+            {
+                constants.humidityUnordered[0] = m_humidity[m_mistCurrent].GetUAVDescriptorIndex();
+                constants.humidityUnordered[1] = m_humidityPiece1[m_mistCurrent].GetUAVDescriptorIndex();
+            }
         }
 
         constants.donorBoxCount = static_cast<std::uint32_t>(boxes.size());
@@ -2537,10 +2749,12 @@ std::uint32_t AirField::UploadMotors(UploadBuffer& upload, const AirFieldBinding
     std::vector<GpuAirMotor> motors;
     motors.reserve((std::min)(request.motors.size(), std::size_t{MaximumMotors}));
 
-    for(const AirMotorInstance& motor : request.motors)
+    for(const AirMotorInstance& authored : request.motors)
     {
+        // AIR fix B: a volume region thinner than the sub-cell lattice is uploaded widened, at the same momentum.
+        const AirMotorInstance motor = RasterizedMotor(authored, next.cellSize);
         const float position[3] = {motor.position.x, motor.position.y, motor.position.z};
-        const float radius = BoundingRadius(motor);
+        const float radius = BoundingRadius(motor, next.cellSize);
         float distanceSquared = 0.0f;
 
         for(std::size_t axis = 0; axis < 3; ++axis)
@@ -2709,13 +2923,10 @@ bool AirField::RecordMotorWork(ID3D12GraphicsCommandList* commandList, UploadBuf
     // one group of 8 threads, one per state word. A barrier then makes them visible to the visibility dispatches.
     bool sampled = false;
 
+    // AIR fix B: every motor being recomputed runs it, which zeroes its slot's driven-piece count first (a motor without a shape does
+    // only that), so the visibility dispatches below count from 0.
     for(const std::uint32_t index : recompute)
     {
-        if(!IsShapedEmitter(m_frameMotors[index]))
-        {
-            continue;
-        }
-
         constants.visibilityMotor = index;
         const D3D12_GPU_VIRTUAL_ADDRESS address = upload.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
@@ -2822,7 +3033,7 @@ bool AirField::AnyMotorReachesWindow(const std::array<std::int32_t, 3>& minimum,
     for(const AirMotorInstance& motor : request.motors)
     {
         const double position[3] = {motor.position.x, motor.position.y, motor.position.z};
-        const double radius = BoundingRadius(motor);
+        const double radius = BoundingRadius(RasterizedMotor(motor, cellSize), cellSize);
         double distanceSquared = 0.0;
 
         // As UploadMotors, except that a motor whose bounds are not finite counts as reaching it (it keeps the air awake).
@@ -2944,6 +3155,12 @@ void AirField::PollActivity(std::uint64_t completedFence, unsigned int frameInde
             {
                 m_warmAirPossible = false;
             }
+            // AIR fix A (3): warm air the flag did not expect (a heat source that never declared itself) turns buoyancy back on, a
+            // readback later. Without this, heat from anything but a heating mist emitter never rose.
+            else if((activity & ActivityWarm) != 0 && m_activitySetsWarmAir)
+            {
+                m_warmAirPossible = true;
+            }
 
             // Mist-only stepping: readbacks since the latest stir other than mist whose steps left every velocity component exactly 0
             // and no ΔT.
@@ -3033,7 +3250,7 @@ void AirField::PollEmissionStatus(std::uint64_t completedFence, unsigned int fra
 
         if(slot.fence >= m_emissionFence && SUCCEEDED(slot.readback->Map(0, &range, &data)))
         {
-            std::vector<std::uint32_t> words(slot.tags.size() * 4);
+            std::vector<std::uint32_t> words(slot.tags.size() * StatusWordsPerMotor);
             std::memcpy(words.data(), data, words.size() * sizeof(std::uint32_t));
             const D3D12_RANGE written{0, 0};
             slot.readback->Unmap(0, &written);
@@ -3041,11 +3258,13 @@ void AirField::PollEmissionStatus(std::uint64_t completedFence, unsigned int fra
 
             for(std::size_t index = 0; index < slot.tags.size(); ++index)
             {
+                const std::size_t base = index * StatusWordsPerMotor;
                 AirMotorEmissionStatus status;
-                status.origin = static_cast<AirMotorEmissionStatus::Point>(words[index * 4] & 3u);
-                status.samples = words[index * 4 + 1];
-                status.blocked = words[index * 4 + 2];
-                status.unknown = words[index * 4 + 3];
+                status.origin = static_cast<AirMotorEmissionStatus::Point>(words[base] & 3u);
+                status.samples = words[base + 1];
+                status.blocked = words[base + 2];
+                status.unknown = words[base + 3];
+                status.driven = words[base + 4];
                 m_emission[slot.tags[index]] = status;
             }
 
@@ -3142,6 +3361,15 @@ bool AirField::RecordMistClear(ID3D12GraphicsCommandList* commandList, UploadBuf
     for(std::size_t index = 0; index < buffers.size(); ++index)
     {
         constants.clear[index] = buffers[index]->GetUAVDescriptorIndex();
+    }
+
+    // AIR humidity H2: the humidity is cleared with the mist.
+    const std::vector<Buffer*> humidity = HumidityBuffers();
+
+    for(std::size_t index = 0; index < humidity.size(); ++index)
+    {
+        constants.humidityClear[index] = humidity[index]->GetUAVDescriptorIndex();
+        constants.humidityEnabled = 1;
     }
 
     const D3D12_GPU_VIRTUAL_ADDRESS address = upload.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
@@ -3251,7 +3479,8 @@ std::uint32_t AirField::UploadMistEmitters(UploadBuffer& upload, const AirFieldB
         gpu.radius = point ? boundingRadius : emitter.radius;
         CopyVector(emitter.halfExtents, gpu.halfExtents);
         // Working color space: the mist field carries the emitters' colors in it (the picker value is Rec.709).
-        CopyVector(ColorSpace::WorkingFromAsset(emitter.color), gpu.color);
+        CopyVector(emitter.colorWorking ? emitter.color : ColorSpace::WorkingFromAsset(emitter.color), gpu.color);
+        gpu.target = static_cast<std::uint32_t>(emitter.target);
         gpu.mode = static_cast<std::uint32_t>(box.mode);
         gpu.temperatureRate = std::isfinite(emitter.temperatureRate) ? std::clamp(emitter.temperatureRate,
             MistEmitterComponent::MinimumTemperatureResponseRate, MistEmitterComponent::MaximumTemperatureResponseRate) : 1.0f;
@@ -3400,6 +3629,154 @@ void AirField::PollMistEmitterStatus(std::uint64_t completedFence, unsigned int 
     }
 }
 
+// AIR humidity H3: AirSurfaceSkin.hlsl AirSkinConstants, and its AirSkinBox rows.
+struct AirSkinConstants
+{
+    AirFieldBinding field;
+    std::uint32_t obstacleIndex = 0;
+    std::uint32_t pieceIndex = 0;
+    std::uint32_t velocityIndex = 0;
+    std::uint32_t velocityPiece1Index = 0;
+    std::uint32_t humidity0Index = UINT32_MAX;
+    std::uint32_t humidity1Index = UINT32_MAX;
+    std::uint32_t skin0Index = UINT32_MAX;
+    std::uint32_t skin1Index = UINT32_MAX;
+    std::uint32_t listIndex = UINT32_MAX;
+    std::uint32_t boxCount = 0;
+    std::uint32_t flags = 0;
+    float timeStep = 0.0f;
+    float ambientTemperature = 293.15f;
+    float ambientVapor = 0.0f;
+    std::uint32_t activityIndex = UINT32_MAX;
+    float depositGrams = 0.0f;
+    std::uint32_t wetPoolIndex = UINT32_MAX;
+    std::uint32_t wetHashIndex = UINT32_MAX;
+    std::uint32_t wetProbe = 0;
+    std::uint32_t wetMask = 0;
+};
+
+static_assert(sizeof(AirSkinConstants) == sizeof(AirFieldBinding) + 80);
+
+struct GpuSkinBox
+{
+    float minimum[3];
+    float kelvin;
+    float maximum[3];
+    float thermalMass;
+};
+
+static_assert(sizeof(GpuSkinBox) == 32);
+
+namespace AirSkinFlags
+{
+    constexpr std::uint32_t Condense = 1;
+    constexpr std::uint32_t Deposits = 2;
+    constexpr std::uint32_t Reset = 4;
+    constexpr std::uint32_t Evaporate = 8;
+}
+
+bool AirField::SurfaceSkinAllowedByEnvironment()
+{
+    static const bool allowed = []
+    {
+        const char* value = std::getenv("ENGINE_AIR_SURFACE_SKIN");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return allowed;
+}
+
+bool AirField::SurfaceEvaporationByEnvironment()
+{
+    static const bool evaporation = []
+    {
+        const char* value = std::getenv("ENGINE_AIR_SURFACE_EVAP");
+        return value == nullptr || std::string_view(value) != "0";
+    }();
+    return evaporation;
+}
+
+bool AirField::LegacyCondenseByEnvironment()
+{
+    static const bool legacy = []
+    {
+        const char* value = std::getenv("ENGINE_MATTER_LEGACY_CONDENSE");
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    return legacy;
+}
+
+bool AirField::RecordSkinStep(ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const AirFieldBinding& next,
+    const AirMistSettings& mist, std::uint32_t written)
+{
+    AirSkinConstants constants;
+    constants.field = next;
+    constants.obstacleIndex = m_obstacles.GetUAVDescriptorIndex();
+    constants.pieceIndex = m_pieces.GetUAVDescriptorIndex();
+    constants.velocityIndex = m_velocity[m_current].GetUAVDescriptorIndex();
+    constants.velocityPiece1Index = m_piece1Velocity[m_current].GetUAVDescriptorIndex();
+    constants.humidity0Index = m_humidity[written].GetUAVDescriptorIndex();
+    constants.humidity1Index = m_humidityPiece1[written].GetUAVDescriptorIndex();
+    constants.skin0Index = m_skin[0].GetUAVDescriptorIndex();
+    constants.skin1Index = m_skin[1].GetUAVDescriptorIndex();
+    constants.listIndex = m_skinList.GetUAVDescriptorIndex();
+    constants.flags = (mist.skinCondense ? AirSkinFlags::Condense : 0u) | (m_frameSkinDeposits ? AirSkinFlags::Deposits : 0u) |
+        (m_skinResetPending ? AirSkinFlags::Reset : 0u) | (mist.skinEvaporate ? AirSkinFlags::Evaporate : 0u) |
+        ((m_skinSeed & 0xFFFFFFu) << 8);
+    // H4: Matter's wetness for the drying (only with deposits: a game session with a water substance).
+    const bool drying = m_frameSkinDeposits && mist.skinEvaporate && m_frameSkinWetness.pool != UINT32_MAX;
+    constants.wetPoolIndex = drying ? m_frameSkinWetness.pool : UINT32_MAX;
+    constants.wetHashIndex = drying ? m_frameSkinWetness.hash : UINT32_MAX;
+    constants.wetProbe = m_frameSkinWetness.probe;
+    constants.wetMask = m_frameSkinWetness.mask;
+    constants.timeStep = static_cast<float>(StepSeconds);
+    constants.ambientTemperature = m_ambientTemperature;
+    constants.ambientVapor = m_ambientVaporDensity;
+    constants.activityIndex = m_activity.GetUAVDescriptorIndex();
+    // H4: at least one byte's worth of Matter's water (a byte of wetness holds 15 mg on a voxel at depositPerKg 1), at most 50 g (the
+    // demand's cap stays inside its word).
+    constants.depositGrams = std::clamp(std::isfinite(m_frameSkinWetness.gramsPerByte) ? m_frameSkinWetness.gramsPerByte : 0.0f,
+        SkinDepositGrams, 50.0f);
+
+    // The boxes go straight into the frame's upload ring (one placeholder row when there are none: the root view needs an address).
+    std::vector<GpuSkinBox> boxes;
+
+    for(const AirSkinBox& box : m_frameSkinBoxes)
+    {
+        if(!std::isfinite(box.kelvin) || !std::isfinite(box.thermalMass))
+        {
+            continue;
+        }
+
+        boxes.push_back({{box.minimum.x, box.minimum.y, box.minimum.z}, std::clamp(box.kelvin, 150.0f, 1300.0f),
+            {box.maximum.x, box.maximum.y, box.maximum.z}, (std::max)(box.thermalMass, 1.0f)});
+    }
+
+    constants.boxCount = static_cast<std::uint32_t>(boxes.size());
+
+    if(boxes.empty())
+    {
+        boxes.push_back({});
+    }
+
+    const D3D12_GPU_VIRTUAL_ADDRESS boxAddress = upload.Allocate(boxes.data(), boxes.size() * sizeof(GpuSkinBox), 16);
+    const D3D12_GPU_VIRTUAL_ADDRESS address = upload.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+    if(address == 0 || boxAddress == 0)
+    {
+        return false;
+    }
+
+    m_skinPipeline.Bind(commandList);
+    commandList->SetComputeRootConstantBufferView(0, address);
+    commandList->SetComputeRootShaderResourceView(1, boxAddress);
+    DispatchCells(commandList, m_settings);
+    UnorderedAccessBarrier(commandList);
+    m_skinResetPending = false;
+    ++m_skinSeed;
+    ++m_skinSteps;
+    return true;
+}
+
 bool AirField::RecordMistStep(ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const AirFieldBinding& next,
     const AirMistSettings& mist, float ambientVapor, D3D12_GPU_VIRTUAL_ADDRESS emitters, std::uint32_t emitterCount, std::uint32_t step)
 {
@@ -3426,6 +3803,23 @@ bool AirField::RecordMistStep(ID3D12GraphicsCommandList* commandList, UploadBuff
     constants.ambientVapor = ambientVapor;
     constants.splitListIndex = m_splitList.GetUAVDescriptorIndex();
     constants.splitArgumentsIndex = m_splitArguments.GetUAVDescriptorIndex();
+
+    // AIR humidity H2: the humidity pairs, as the mist's.
+    if(m_humidityAllocated)
+    {
+        constants.humidityRead[0] = m_humidity[m_mistCurrent].GetUAVDescriptorIndex();
+        constants.humidityRead[1] = m_humidityPiece1[m_mistCurrent].GetUAVDescriptorIndex();
+        constants.humidityWrite[0] = m_humidity[written].GetUAVDescriptorIndex();
+        constants.humidityWrite[1] = m_humidityPiece1[written].GetUAVDescriptorIndex();
+        constants.humidityEnabled = 1;
+        constants.ambientVaporDensity = m_ambientVaporDensity;
+        constants.ambientTemperature = m_ambientTemperature;
+        constants.vaporRelaxation = m_humidityRelaxationTime > 0.0f ?
+            static_cast<float>(std::exp(-StepSeconds / m_humidityRelaxationTime)) : 1.0f;
+        constants.condensationShare = static_cast<float>(1.0 - std::exp(-StepSeconds / AirHumidity::CondensationSeconds));
+        constants.evaporationRate = static_cast<float>(1.0 - std::exp(-StepSeconds / AirHumidity::EvaporationSeconds));
+    }
+
     const D3D12_GPU_VIRTUAL_ADDRESS address = upload.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
     if(address == 0)
@@ -3582,6 +3976,50 @@ bool AirField::RecordMistStep(ID3D12GraphicsCommandList* commandList, UploadBuff
         ++m_emitDispatches;
     }
 
+    // Matter MP3a: the particles' aerosols since the last applied step, once a frame after the first step's emitters (none without an
+    // aerosol emitter: the Renderer passes no buffer).
+    if(step == 0 && m_frameMatterSources != UINT32_MAX)
+    {
+        AirMistConstants sourceConstants = constants;
+        sourceConstants.sourceIndex = m_frameMatterSources;
+        sourceConstants.sourceActivityIndex = m_activity.GetUAVDescriptorIndex();
+        const D3D12_GPU_VIRTUAL_ADDRESS sourceAddress = upload.Allocate(&sourceConstants, sizeof(sourceConstants),
+            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+        if(sourceAddress != 0)
+        {
+            m_mistSourcePipeline.Bind(commandList);
+            commandList->SetComputeRootConstantBufferView(0, sourceAddress);
+            commandList->Dispatch(MatterSourceSlots / 64, 1, 1);
+            UnorderedAccessBarrier(commandList);
+            ++m_matterSourceDispatches;
+        }
+    }
+
+    // AIR humidity H2: condensation, evaporation and latent heat, after the step's transport, emitters and Matter sources.
+    if(m_humidityAllocated)
+    {
+        AirMistConstants humidityConstants = constants;
+        humidityConstants.sourceActivityIndex = m_activity.GetUAVDescriptorIndex();
+        const D3D12_GPU_VIRTUAL_ADDRESS humidityAddress = upload.Allocate(&humidityConstants, sizeof(humidityConstants),
+            D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+
+        if(humidityAddress != 0)
+        {
+            m_humidityStepPipeline.Bind(commandList);
+            commandList->SetComputeRootConstantBufferView(0, humidityAddress);
+            DispatchCells(commandList, m_settings);
+            UnorderedAccessBarrier(commandList);
+            ++m_humiditySteps;
+        }
+
+        // AIR humidity H3: the surface skin, on the step's humidity and ΔT.
+        if(mist.surfaceSkin)
+        {
+            RecordSkinStep(commandList, upload, next, mist, written);
+        }
+    }
+
     // The next step (solver or mist), or a reader, sees this step's mist (already current after a conservative transport).
     if(!transported)
     {
@@ -3649,6 +4087,29 @@ void AirField::Record(ID3D12GraphicsCommandList* commandList, DescriptorHeap& de
         RetireMist(lastSubmissionFence);
     }
 
+    // AIR humidity H2: the humidity's storage follows its setting while the mist exists (never without it).
+    if(m_mistAllocated && request.mist.humidity && !m_humidityAllocated)
+    {
+        AllocateHumidity(m_settings);
+    }
+    else if((!m_mistAllocated || !request.mist.humidity) && m_humidityAllocated)
+    {
+        RetireHumidity(lastSubmissionFence);
+    }
+
+    // The ambient the humidity is relative to: its vapour density (relative humidity capped at 0.99 inside the window, so ambient air
+    // never condenses by itself), temperature, and the excess vapour's relaxation time (the air's thermal one).
+    {
+        const double temperature = std::isfinite(request.solver.ambientTemperature) ? std::clamp(double(request.solver.ambientTemperature),
+            double(AirEnvironmentSettings::MinimumAmbientTemperature), double(AirEnvironmentSettings::MaximumAmbientTemperature)) : 293.15;
+        const double humidity = std::isfinite(request.solver.ambientRelativeHumidity) ?
+            std::clamp(double(request.solver.ambientRelativeHumidity), 0.0, 0.99) : 0.6;
+        m_ambientTemperature = static_cast<float>(temperature);
+        m_ambientVaporDensity = static_cast<float>(humidity * AirHumidity::SaturationVaporDensity(temperature));
+        m_humidityRelaxationTime = std::isfinite(request.solver.temperatureRelaxationTime) ?
+            (std::max)(request.solver.temperatureRelaxationTime, 0.0f) : 0.0f;
+    }
+
     // AIR.4E.4: projection off holds no pressure storage; turned on again, the solver is allocated and rebuilt afresh.
     m_pressureDiagnostics = {};
 
@@ -3711,7 +4172,15 @@ void AirField::Record(ID3D12GraphicsCommandList* commandList, DescriptorHeap& de
     }
 
     std::uint32_t steps = TakeSteps(request);
-    const bool mistClear = m_mistAllocated && m_mistClearPending;
+    // AIR humidity H2: newly allocated humidity is zeroed by the same clear (which clears the mist too: humidity turned on mid-run
+    // restarts the mist, as turning the mist on does).
+    const bool mistClear = m_mistAllocated && (m_mistClearPending || m_humidityClearPending);
+
+    // AIR humidity H3: the skin words follow no cell through a recentre or rebuild: they start again from their base temperatures.
+    if(maintenance || mistClear)
+    {
+        m_skinResetPending = true;
+    }
 
     // AIR.4F.3 F1a: the solids this frame moves to (the first MaximumMovingSolids by object ID), and whether the overlay has work: a solid
     // to add, move or remove, or a maintenance pass that rebuilt pieces from residency alone and so must be carved again.
@@ -3853,6 +4322,7 @@ void AirField::Record(ID3D12GraphicsCommandList* commandList, DescriptorHeap& de
         }
 
         m_mistClearPending = m_mistClearPending && !mistClear;
+        m_humidityClearPending = m_humidityClearPending && !mistClear;
         Mark(commandList, "transitions, mist clear and maintenance");
 
         // AIR optimization report item 1: a reset re-initializes every cell (ΔT 0), so no air is warm until an emitter heats again.
@@ -3905,6 +4375,21 @@ void AirField::Record(ID3D12GraphicsCommandList* commandList, DescriptorHeap& de
         // AIR.4F: each solver step is followed by a mist step carried by the velocity it just wrote. The mist never feeds back:
         // no solver kernel reads it.
         bool mistStepping = m_mistAllocated && !request.mist.paused;
+        m_frameMatterSources = request.matterSources;
+        m_frameSkinBoxes.assign(request.skinBoxes.begin(), request.skinBoxes.begin() +
+            static_cast<std::ptrdiff_t>((std::min)(request.skinBoxes.size(), std::size_t(MaximumSkinBoxes))));
+        m_frameSkinDeposits = request.skinDeposits && request.mist.surfaceSkin && request.mist.skinCondense;
+        m_frameSkinWetness = request.skinWetness;
+
+        // AIR fix A (2): Matter's heating (emitters' air heating, two-way particles' heat) reaches ΔT through the source buffer, applied
+        // by this frame's first mist step, exactly like a heating mist emitter: ΔT may be non-zero from here on, and this frame's readback
+        // (its epoch was taken before) must not clear the flag. Before the fix only mist emitters did this, so the projection zeroed the
+        // buoyancy of Matter-heated air (dT 72 K, updraft 1e-4 m/s).
+        if(request.matterHeating && request.matterSources != UINT32_MAX && mistStepping && steps > 0)
+        {
+            m_warmAirPossible = true;
+            ++m_heatEpoch;
+        }
 
         // AIR.4F F2: the emitters, uploaded once for the frame's mist steps, and their origin states for the Inspector.
         D3D12_GPU_VIRTUAL_ADDRESS emitters = 0;
@@ -4052,6 +4537,8 @@ void AirField::Record(ID3D12GraphicsCommandList* commandList, DescriptorHeap& de
             {
                 ++m_lastStepCount;
                 ++m_mistOnlySteps;
+                // AIR fix A (4): no projection, no buoyancy (resting air has no ΔT).
+                m_lastStepBuoyant = false;
 
                 if(request.pressure.enabled)
                 {
@@ -4150,5 +4637,17 @@ void AirField::Record(ID3D12GraphicsCommandList* commandList, DescriptorHeap& de
         m_mistBinding.piece0Index = m_mist[m_mistCurrent].GetDescriptorIndex();
         m_mistBinding.piece1Index = m_mistPiece1[m_mistCurrent].GetDescriptorIndex();
         m_mistBinding.generation = next.generation;
+        m_mistBinding.ambientTemperature = m_ambientTemperature;
+        m_mistBinding.ambientVaporDensity = m_ambientVaporDensity;
+
+        if(m_humidityAllocated && !m_humidityClearPending)
+        {
+            m_mistBinding.humidity0Index = m_humidity[m_mistCurrent].GetDescriptorIndex();
+            m_mistBinding.humidity1Index = m_humidityPiece1[m_mistCurrent].GetDescriptorIndex();
+            m_mistBinding.skin0Index = m_skin[0].GetDescriptorIndex();
+            m_mistBinding.skin1Index = m_skin[1].GetDescriptorIndex();
+            m_mistBinding.skinListIndex = m_skinList.GetUAVDescriptorIndex();
+            m_mistBinding.skinDeposits = m_frameSkinDeposits ? 1u : 0u;
+        }
     }
 }

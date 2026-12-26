@@ -9,8 +9,9 @@
 #include <string>
 #include <vector>
 
-// Hot reload: reports changed .as files under a project's Content/Scripts folder (subfolders included) as script section names
-// ("Content/Scripts/Sub/File.as") once their writes have settled. Editor speed P4: a subscriber of the Engine's shared
+// Hot reload: reports changed .as files in any folder of a project (assets in any folder; not in the folders the Engine
+// generates) as script section names, their project-relative paths ("Gameplay/Sub/File.as"), once their writes have
+// settled. Editor speed P4: a subscriber of the Engine's shared
 // ProjectFileWatcher instead of a watch of its own (same reports). Editor only; packaged games never watch files.
 class ScriptSourceWatcher final
 {

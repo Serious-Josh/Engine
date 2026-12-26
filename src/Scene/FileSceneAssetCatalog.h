@@ -219,6 +219,54 @@ public:
         return m_generatedMeshes.size();
     }
 
+    // UV tiling per mesh and object (decisions U1-U3, Josh 2026-12-24): an object whose effective UV transform is not the
+    // identity (an Inspector override, a mesh slot default, an engine primitive's real-size UVs) draws a derived copy of its
+    // mesh with the transform baked into its texture coordinates, levels of detail included (SurfaceUV::Bake). A copy is
+    // catalog-owned like a generated mesh ("generated:" and 16 hex digits, classified Builtin), named by the hash of its base
+    // reference and bake key (DerivedMeshReference), so objects with the same mesh and the same effective tiling share one.
+    // The residency paths accept a copy wherever they accept its base mesh: ValidateMeshResidencyCandidate validates a copy's
+    // candidate against the base reference an object authors, and IsDerivedMeshOf answers the binding checks. Main thread,
+    // outside recording (the upload is synchronous). None, with `error`, for invalid geometry or in an archive catalog
+    // (cooked builds bake copies into cooked meshes).
+    static std::string DerivedMeshReference(std::string_view baseReference, std::string_view bakeKey);
+    std::optional<std::string> RegisterDerivedMesh(std::string_view baseReference, std::string_view bakeKey, ImportedMesh geometry,
+        std::string* error = nullptr);
+    bool HasDerivedMesh(std::string_view reference) const;
+    // The base reference `mesh` is a copy of; null when it is no derived copy.
+    const std::string* FindDerivedMeshBase(const Mesh* mesh) const noexcept;
+    bool IsDerivedMeshOf(const Mesh* mesh, std::string_view baseReference) const noexcept;
+    // `mesh` is what an object authoring `reference` may hold: the retained mesh of the reference or a derived copy of it.
+    bool AcceptsMeshFor(const Mesh* mesh, std::string_view reference);
+    // Releases the copies no render slot binds and `keep` does not name, once the renderer's frames that used them completed
+    // and no ray tracing membership, BLAS registry, wind pose or displacement entry names them (as warm cache eviction).
+    // `quiescent`: no residency or scene transaction is staged, so nothing is about to bind a copy the sweep sees unbound.
+    void AdvanceDerivedMeshes(Renderer& renderer, const Scene& scene, const std::set<std::string, std::less<>>& keep,
+        bool quiescent);
+    std::size_t GetDerivedMeshCount() const noexcept
+    {
+        return m_derivedMeshes.size();
+    }
+    // What the last sweep saw: copies unbound but waiting for their frames, or still used by the renderer; sweeps skipped
+    // because a transaction was staged.
+    struct DerivedMeshReleaseState
+    {
+        std::size_t waitingForFrames = 0;
+        std::size_t heldByRenderer = 0;
+        std::uint64_t skippedSweeps = 0;
+        std::uint64_t released = 0;
+    };
+    const DerivedMeshReleaseState& GetDerivedMeshReleaseState() const noexcept
+    {
+        return m_derivedRelease;
+    }
+    template<typename Visit> void ForEachDerivedMesh(Visit&& visit) const
+    {
+        for(const auto& [reference, copy] : m_derivedMeshes)
+        {
+            visit(std::string_view(reference), static_cast<const Mesh&>(copy.asset->mesh), copy.unboundFence);
+        }
+    }
+
     // Synchronous loading outside active recording. Borrows remain stable until Shutdown.
     // Changed source content requires a scene reload; live geometry is never replaced.
     Mesh* ResolveMesh(std::string_view reference) override;
@@ -983,6 +1031,19 @@ private:
         ImportedMesh geometry;
     };
     std::map<std::string, std::unique_ptr<GeneratedMesh>, std::less<>> m_generatedMeshes;
+    // RegisterDerivedMesh's copies by reference (stable addresses, as generated meshes).
+    struct DerivedMesh
+    {
+        std::string base;
+        std::unique_ptr<MeshAsset> asset;
+        // Seen unbound at this submission fence (0: bound or kept at the last sweep).
+        std::uint64_t unboundFence = 0;
+        // Sweeps that found it unbound but still used by the renderer (reported once, past a limit).
+        std::uint32_t heldSweeps = 0;
+    };
+    DerivedMeshReleaseState m_derivedRelease;
+    std::map<std::string, DerivedMesh, std::less<>> m_derivedMeshes;
+    std::unordered_map<const Mesh*, std::string> m_derivedByMesh;
     // ShareMeshGeometry's copies of built-in and generated geometry, which the catalog owns by value.
     mutable std::map<std::string, std::shared_ptr<const ImportedMesh>, std::less<>> m_sharedBuiltinGeometry;
 

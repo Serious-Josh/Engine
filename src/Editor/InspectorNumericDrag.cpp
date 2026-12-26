@@ -1,4 +1,5 @@
 #include "Editor/InspectorNumericDrag.h"
+#include "Editor/InspectorLayout.h"
 
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -72,14 +73,14 @@ InspectorDragResult InspectorDragFloats(const char* label, float* values, int co
 
     if(componentCount == 1)
     {
-        ImGui::DragScalar(label, ImGuiDataType_Float, values, spec.speed, &spec.minimum, &spec.maximum,
+        InspectorLayout::DragScalar(label, ImGuiDataType_Float, values, spec.speed, &spec.minimum, &spec.maximum,
             spec.format, flags);
     }
     else
     {
         // A group: ImGui reports the group as active, activated or deactivated whenever
         // one of its component fields is.
-        ImGui::DragScalarN(label, ImGuiDataType_Float, values, componentCount, spec.speed,
+        InspectorLayout::DragScalarN(label, ImGuiDataType_Float, values, componentCount, spec.speed,
             &spec.minimum, &spec.maximum, spec.format, flags);
     }
 
@@ -121,6 +122,17 @@ InspectorDragResult InspectorDragFloats(const char* label, float* values, int co
 
 InspectorDragResult InspectorDragFloatTransformWidth(const char* label, float& value, const InspectorDragSpec& spec)
 {
+    // Inspector rows (2026-12-25): the label sits in the row's left column and the box fills the value column. The widget ID
+    // stays PushID(label) + "##value".
+    if(InspectorLayout::Active() && ImGui::FindRenderedTextEnd(label) != label)
+    {
+        InspectorLayout::Row row(label);
+        ImGui::PushID(label);
+        const InspectorDragResult result = InspectorDragFloats("##value", &value, 1, spec);
+        ImGui::PopID();
+        return result;
+    }
+
     // Transform's DragFloat3 divides the full item width into three component boxes with
     // PushMultiItemsWidths. Ask ImGui for that same first-component width.
     constexpr int transformComponentCount = 3;

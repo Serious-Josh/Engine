@@ -135,6 +135,12 @@ class RtxdiResources
     bool RecordLightData(ID3D12Device* device, ID3D12GraphicsCommandList* commandList, UploadBuffer& upload,
         const RtxdiFrame& frame, std::uint64_t lastSubmittedFence, std::uint64_t completedFence);
 
+    // Matter MP5: copies `count` RTXDI light records (64 bytes each) from `source` at `sourceOffset` over records [firstLight,
+    // firstLight + count) of the light data RecordLightData just copied (the ember lights' GPU records), and returns it to
+    // NON_PIXEL_SHADER_RESOURCE. The source must be readable as a copy source on this list. False (nothing recorded) past the data.
+    bool RecordLightDataPatch(ID3D12GraphicsCommandList* commandList, ID3D12Resource* source, std::uint64_t sourceOffset,
+        std::uint32_t firstLight, std::uint32_t count);
+
     // Many-light M3: grows the light data, as RecordLightData would, so it can hold a frame of `lightCount` lights. The
     // renderer calls it before any consumer reads the frame's lights, so an allocation failure is found while the frame can
     // still be lit consistently without table lights. False (with `error`) while unallocated, above the 32-bit addressable
@@ -246,6 +252,8 @@ class RtxdiResources
     Buffer m_giReservoirs;
     unsigned int m_giReservoirUAVIndex = UINT_MAX;
     Buffer m_lightData;
+    // Matter MP5: the records the last RecordLightData copied (RecordLightDataPatch stays within them).
+    std::size_t m_lightDataRecords = 0;
     std::uint64_t m_lightDataCapacityBytes = 0;
     std::optional<std::uint64_t> m_lightDataCapacityLimitForTesting;
 

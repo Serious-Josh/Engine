@@ -1,4 +1,5 @@
 #include "SceneHierarchyPanel.h"
+#include "SceneCreateMenu.h"
 
 #include "Scene/SceneEcsShadow.h"
 
@@ -805,75 +806,9 @@ std::optional<std::size_t> SceneHierarchyPanel::Draw(const EditorWorkspaceRect& 
 
         if(ImGui::BeginPopup("HierarchyCreate"))
         {
-            // Top level, not a primitive: a Transform-only object with no mesh or material.
-            if(ImGui::MenuItem("Empty Object"))
+            if(const auto choice = DrawSceneCreateMenuItems())
             {
-                m_emptyObjectRequest = true;
-            }
-
-            // Top level: a meshless object carrying only a Camera component.
-            if(ImGui::MenuItem("Camera"))
-            {
-                m_cameraObjectRequest = true;
-            }
-
-            // Top level: meshless objects carrying only a Light component of the chosen type.
-            if(ImGui::BeginMenu("Light"))
-            {
-                if(ImGui::MenuItem("Point Light"))
-                {
-                    m_lightObjectRequest = LightType::Point;
-                }
-
-                if(ImGui::MenuItem("Spot Light"))
-                {
-                    m_lightObjectRequest = LightType::Spot;
-                }
-
-                if(ImGui::MenuItem("Directional Light"))
-                {
-                    m_lightObjectRequest = LightType::Directional;
-                }
-
-                // Area lights (2026-12-23): a Rectangle panel (Shape switches it to a Disk).
-                if(ImGui::MenuItem("Area Light"))
-                {
-                    m_lightObjectRequest = LightType::Area;
-                }
-
-                ImGui::EndMenu();
-            }
-
-            // Top level: a meshless object carrying only a Decal, placed with a click on a surface.
-            if(ImGui::MenuItem("Decal"))
-            {
-                m_decalObjectRequest = true;
-            }
-
-            // Top level: meshless objects carrying only a Steam Audio component.
-            if(ImGui::BeginMenu("Steam Audio"))
-            {
-                if(ImGui::MenuItem("Probe Volume"))
-                {
-                    m_probeVolumeObjectRequest = true;
-                }
-
-                ImGui::EndMenu();
-            }
-
-            if(ImGui::BeginMenu("Create Primitive"))
-            {
-                if(ImGui::MenuItem("Cube"))
-                {
-                    m_primitiveRequest = ScenePrimitive::Cube;
-                }
-
-                if(ImGui::MenuItem("Sphere"))
-                {
-                    m_primitiveRequest = ScenePrimitive::Sphere;
-                }
-
-                ImGui::EndMenu();
+                QueueCreate(*choice);
             }
 
             ImGui::EndPopup();
@@ -1150,6 +1085,19 @@ std::optional<std::size_t> SceneHierarchyPanel::Draw(const EditorWorkspaceRect& 
     ImGui::End();
     ImGui::PopStyleVar(2);
     return clickedObject;
+}
+
+void SceneHierarchyPanel::QueueCreate(const SceneCreateChoice& choice)
+{
+    switch(choice.kind)
+    {
+    case SceneCreateChoice::Kind::Empty: m_emptyObjectRequest = true; break;
+    case SceneCreateChoice::Kind::Camera: m_cameraObjectRequest = true; break;
+    case SceneCreateChoice::Kind::Light: m_lightObjectRequest = choice.light; break;
+    case SceneCreateChoice::Kind::Decal: m_decalObjectRequest = true; break;
+    case SceneCreateChoice::Kind::ProbeVolume: m_probeVolumeObjectRequest = true; break;
+    case SceneCreateChoice::Kind::Primitive: m_primitiveRequest = choice.primitive; break;
+    }
 }
 
 std::optional<ScenePrimitive> SceneHierarchyPanel::TakePrimitiveRequest()

@@ -11,9 +11,14 @@
 #include "Scene/LightComponent.h"
 #include "Scene/SceneHierarchySnapshot.h"
 
+struct SceneCreateChoice;
+
 class SceneHierarchyPanel
 {
 public:
+    // A Create menu pick (the Hierarchy's "+" or the viewport's Ctrl+right-click): sets the same request "+" sets.
+    void QueueCreate(const SceneCreateChoice& choice);
+
     void SetIcons(const EditorIcons& icons)
     {
         m_icons = &icons;

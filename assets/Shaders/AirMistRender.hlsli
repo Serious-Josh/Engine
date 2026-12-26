@@ -202,10 +202,49 @@ bool AirRenderCornersOpen(AirPathField path, AirRenderFootprint footprint)
     return open;
 }
 
+// AIR humidity H2: the field's liquid water drawn as white mist. `scale` converts g/m^3 of liquid water into mist density (the droplets'
+// extinction 3 LWC / (rho_w r_eff) over the mist's extinction per density); piece0Index AirHumidityNone: no water.
+struct AirRenderWater
+{
+    uint piece0Index;
+    uint piece1Index;
+    float scale;
+};
+
+AirRenderWater AirRenderNoWater()
+{
+    AirRenderWater water;
+    water.piece0Index = 0xFFFFFFFFu;
+    water.piece1Index = 0xFFFFFFFFu;
+    water.scale = 0.0;
+    return water;
+}
+
+// A humidity word's liquid water as white premultiplied mist.
+float4 AirRenderWaterMist(uint word, float scale)
+{
+    const float density = max(f16tof32(word >> 16), 0.0) * scale;
+    return float4(density, density, density, density);
+}
+
+// A piece's water as mist (zero outside the window).
+float4 AirRenderPieceWater(AirPathField path, AirRenderWater water, int3 cell, uint piece)
+{
+    if(!AirContains(path.field, cell))
+    {
+        return float4(0.0, 0.0, 0.0, 0.0);
+    }
+
+    AirPathBuffer values = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? water.piece0Index : water.piece1Index)];
+    return AirRenderWaterMist(values.Load(AirRenderSlotIndex(path.field, AirSlotOf(path.field, cell)) * 4), water.scale);
+}
+
 // AirSampleMistOpen.
-float4 AirRenderMistOpen(AirPathField path, AirMistField mist, AirRenderFootprint footprint, float3 fraction, float4 fallback)
+float4 AirRenderMistOpen(AirPathField path, AirMistField mist, AirRenderFootprint footprint, float3 fraction, float4 fallback,
+    AirRenderWater water)
 {
     AirPathBuffer values = ResourceDescriptorHeap[NonUniformResourceIndex(mist.piece0Index)];
+    const bool withWater = water.piece0Index != 0xFFFFFFFFu;
     float4 sum = 0.0;
     float total = 0.0;
 
@@ -218,8 +257,15 @@ float4 AirRenderMistOpen(AirPathField path, AirMistField mist, AirRenderFootprin
 
         if(weight > 0.0)
         {
-            const float4 value = footprint.inside[corner] ? asfloat(values.Load4(AirRenderSlotIndex(path.field, footprint.slot[corner]) * 16)) :
+            float4 value = footprint.inside[corner] ? asfloat(values.Load4(AirRenderSlotIndex(path.field, footprint.slot[corner]) * 16)) :
                 float4(0.0, 0.0, 0.0, 0.0);
+
+            if(withWater && footprint.inside[corner])
+            {
+                AirPathBuffer words = ResourceDescriptorHeap[NonUniformResourceIndex(water.piece0Index)];
+                value += AirRenderWaterMist(words.Load(AirRenderSlotIndex(path.field, footprint.slot[corner]) * 4), water.scale);
+            }
+
             sum += value * weight;
             total += weight;
         }
@@ -273,9 +319,10 @@ struct AirRenderSample
     float indirect;
 };
 
-AirRenderSample AirRenderMistAndVelocity(AirPathField path, AirMistField mist, float3 position, bool withVelocity,
+AirRenderSample AirRenderMistAndVelocity(AirPathField path, AirMistField mist, AirRenderWater water, float3 position, bool withVelocity,
     uint visibilityIndex = AirNoVisibility)
 {
+    const bool withWater = water.piece0Index != 0xFFFFFFFFu;
     AirRenderSample result;
     result.mist = float4(0.0, 0.0, 0.0, 0.0);
     result.velocity = float3(0.0, 0.0, 0.0);
@@ -307,7 +354,13 @@ AirRenderSample AirRenderMistAndVelocity(AirPathField path, AirMistField mist, f
     const int3 base = int3(floor(shifted));
     const float3 fraction = shifted - float3(base);
     AirPathBuffer ownMist = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? mist.piece0Index : mist.piece1Index)];
-    const float4 own = asfloat(ownMist.Load4(cellIndex * 16));
+    float4 own = asfloat(ownMist.Load4(cellIndex * 16));
+
+    if(withWater)
+    {
+        AirPathBuffer ownWater = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? water.piece0Index : water.piece1Index)];
+        own += AirRenderWaterMist(ownWater.Load(cellIndex * 4), water.scale);
+    }
     float ownVisibility = 1.0;
     float ownIndirect = 0.0;
 
@@ -325,7 +378,7 @@ AirRenderSample AirRenderMistAndVelocity(AirPathField path, AirMistField mist, f
 
     if(AirRenderCornersOpen(path, footprint))
     {
-        result.mist = AirRenderMistOpen(path, mist, footprint, fraction, own);
+        result.mist = AirRenderMistOpen(path, mist, footprint, fraction, own, water);
 
         if(withVelocity && result.mist.a > 0.0)
         {
@@ -383,7 +436,14 @@ AirRenderSample AirRenderMistAndVelocity(AirPathField path, AirMistField mist, f
 
         const int3 offset = int3(corner & 1u, (corner >> 1) & 1u, (corner >> 2) & 1u);
         const int3 cornerCell = path.field.minimum + base + offset;
-        mistSum += AirPieceMist(path, mist, cornerCell, choice.piece[corner]) * choice.weight[corner];
+        float4 cornerMist = AirPieceMist(path, mist, cornerCell, choice.piece[corner]);
+
+        if(withWater)
+        {
+            cornerMist += AirRenderPieceWater(path, water, cornerCell, choice.piece[corner]);
+        }
+
+        mistSum += cornerMist * choice.weight[corner];
 
         // Outside the window there is no air to follow (the render path's ambient is zero).
         if(withVelocity && AirContains(path.field, cornerCell))
@@ -548,7 +608,133 @@ float AirMistDensityWispFactor(Texture3D<float> filaments, SamplerState noiseSam
     return lerp(1.0, value, wisps.strength * (1.0 - strength * thickness));
 }
 
+// AIR humidity H1 (RC_Brief_H1.md, decision BD1): billows. Cloud-style erosion of the mist's thin edges by the sky's billowy detail
+// noise (SkyAtmosphere's cloud detail volume: r/g inverted-Worley fBm, b/a curl-warped fBm), stronger where the air turns. With
+// n = 1 - exp(-density x extinction x thicknessLength), the opacity across one billow tile of the simulated mist, and D the noise:
+// n' = saturate((n - e D) / (1 - e D)) and the density is scaled by n' / n, so thin edges are eaten into lobes while cores (n near 1)
+// keep their density. e = lerp(still, maximum, saturate(|curl v| x cell / U0)) (turbulenceInverse = 1 / U0). The noise rides the air
+// with its own two flow phases (EditorMistPass::BillowPhasesAt), its coordinate warped by the noise's curly b/a channels so lobes roll.
+struct AirMistBillows
+{
+    float3 offsetA;
+    // 1 / the billow tile in metres.
+    float inverseScale;
+    float3 offsetB;
+    float timeA;
+    float timeB;
+    float weightA;
+    float still;
+    float maximum;
+    float turbulenceInverse;
+    float thicknessLength;
+    uint noiseIndex;
+    uint enabled;
+};
+
+// H1b: the activity a kelvin of warmth counts as, in m/s (a plume 5 K over the ambient saturates the default 0.5 m/s threshold).
+static const float AirBillowWarmthSpeed = 0.1;
+// H1b: the share of the erosion length a dense cloud's erosion depth shrinks to (AirMistBillowFactor).
+static const float AirBillowDenseThickness = 0.05;
+
+// How far, in tile units, the curly channels move each billow lookup.
+static const float BillowWarp = 0.35;
+
+float AirMistBillowNoise(Texture3D<float4> noise, SamplerState noiseSampler, float3 coordinate)
+{
+    const float2 curl = noise.SampleLevel(noiseSampler, coordinate * 0.5 + 0.37, 0.0).ba * 2.0 - 1.0;
+    const float3 warped = coordinate + BillowWarp * float3(curl.x, curl.y, curl.y - curl.x);
+    return dot(noise.SampleLevel(noiseSampler, warped, 0.0).rg, float2(0.625, 0.375));
+}
+
+float AirMistBillowErosion(float thickness, float threshold)
+{
+    return saturate((thickness - threshold) / max(1.0 - threshold, 1.0e-3)) / thickness;
+}
+
+// The density factor (0 to 1) at a world point carried by `velocity`; `turbulence` is |curl v| in metres per second per cell.
+float AirMistBillowFactor(Texture3D<float4> noise, SamplerState noiseSampler, AirMistBillows billows, float3 world, float3 velocity,
+    float density, float extinction, float turbulence, float warmth)
+{
+    // H1b: the denseness, the opacity across the erosion length (thicknessLength, 3 m). A cloud you cannot see through (steam, a
+    // condensed plume) is eroded over AirBillowDenseThickness of it (15 cm) and at full strength wherever it is, so its edges break into
+    // lobes; thin haze, still fog and faint smoke keep the whole length and the still-air erosion (as H1), so they stay soft instead of
+    // being eaten away.
+    const float denseness = 1.0 - exp(-density * extinction * billows.thicknessLength);
+    const float thickness = 1.0 - exp(-density * extinction * billows.thicknessLength * lerp(1.0, AirBillowDenseThickness, denseness));
+
+    if(thickness <= 0.0)
+    {
+        return 1.0;
+    }
+
+    // H1b: the air's activity is the largest of its turning, its speed (half weight) and its warmth (AirBillowWarmthSpeed m/s per K over
+    // the ambient), so a warm convecting plume (steam, smoke over a fire) or a blown bank billows, not only where the air shears; still
+    // fog at the ambient temperature keeps the still-air erosion.
+    const float activity = max(max(turbulence, 0.5 * length(velocity)), AirBillowWarmthSpeed * max(warmth, 0.0));
+    const float erosion = lerp(billows.still, billows.maximum, saturate(max(activity * billows.turbulenceInverse, denseness)));
+    const float valueA = AirMistBillowNoise(noise, noiseSampler, (world - velocity * billows.timeA) * billows.inverseScale + billows.offsetA);
+    const float valueB = AirMistBillowNoise(noise, noiseSampler, (world - velocity * billows.timeB) * billows.inverseScale + billows.offsetB);
+    // Each phase eroded on its own and then crossfaded, so the crossfade never flattens the lobes into a half-contrast pattern.
+    return billows.weightA * AirMistBillowErosion(thickness, erosion * valueA) +
+        (1.0 - billows.weightA) * AirMistBillowErosion(thickness, erosion * valueB);
+}
+
+// |curl v| at a point (cell units from the window minimum), in metres per second per cell, from the trilinear gradient of the eight
+// corner velocities (AirRenderVelocityOpen's corners). 0 outside the window and where a corner is blocked (the air beside walls counts
+// as still for the billows).
+// H1b: `warmth` returns the corners' blended temperature excess over the ambient (K; the velocity words' w); 0 outside the window and
+// beside walls, like the curl.
+float AirRenderTurbulence(AirPathField path, float3 position, out float warmth)
+{
+    warmth = 0.0;
+    const int3 cell = path.field.minimum + int3(floor(position));
+
+    if(!AirContains(path.field, cell))
+    {
+        return 0.0;
+    }
+
+    const float3 shifted = position - 0.5;
+    const int3 base = int3(floor(shifted));
+    const float3 fraction = shifted - float3(base);
+    const AirRenderFootprint footprint = AirRenderFootprintOf(path.field, base);
+
+    if(!AirRenderCornersOpen(path, footprint))
+    {
+        return 0.0;
+    }
+
+    AirPathBuffer velocity = ResourceDescriptorHeap[NonUniformResourceIndex(path.velocityIndex)];
+    float3 alongX = 0.0;
+    float3 alongY = 0.0;
+    float3 alongZ = 0.0;
+
+    [unroll]
+    for(uint corner = 0; corner < 8; ++corner)
+    {
+        const float3 upper = float3(corner & 1u, (corner >> 1) & 1u, (corner >> 2) & 1u);
+        const float3 weight = lerp(1.0 - fraction, fraction, upper);
+        const float3 slope = upper * 2.0 - 1.0;
+        const float4 word = footprint.inside[corner] ? asfloat(velocity.Load4(AirRenderSlotIndex(path.field, footprint.slot[corner]) * 16)) :
+            float4(path.ambient, 0.0);
+        const float3 value = word.xyz;
+        warmth += word.w * (weight.x * weight.y * weight.z);
+        alongX += value * (slope.x * weight.y * weight.z);
+        alongY += value * (slope.y * weight.x * weight.z);
+        alongZ += value * (slope.z * weight.x * weight.y);
+    }
+
+    return length(float3(alongY.z - alongZ.y, alongZ.x - alongX.z, alongX.y - alongY.x));
+}
+
 // `position` in cell units from the window minimum.
+// Without water (the mist alone, as before H2).
+AirRenderSample AirRenderMistAndVelocity(AirPathField path, AirMistField mist, float3 position, bool withVelocity,
+    uint visibilityIndex = AirNoVisibility)
+{
+    return AirRenderMistAndVelocity(path, mist, AirRenderNoWater(), position, withVelocity, visibilityIndex);
+}
+
 float4 AirRenderMist(AirPathField path, AirMistField mist, float3 position)
 {
     return AirRenderMistAndVelocity(path, mist, position, false).mist;

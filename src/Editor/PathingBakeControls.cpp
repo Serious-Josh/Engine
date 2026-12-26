@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Core/Log.h"
@@ -90,13 +91,13 @@ namespace
     {
         if(probes == 0)
         {
-            ImGui::TextDisabled("Generate probes to see the bake estimate.");
+            InspectorLayout::TextDisabled("Generate probes to see the bake estimate.");
             return;
         }
 
         const double pairs = static_cast<double>(probes) * static_cast<double>(probes);
         const double bytes = pairs * LayerBytesPerProbePair;
-        ImGui::Text("%zu probes: about %.1f MiB of pathing data.", probes, bytes / (1024.0 * 1024.0));
+        InspectorLayout::Text("%zu probes: about %.1f MiB of pathing data.", probes, bytes / (1024.0 * 1024.0));
 
         if(ImGui::IsItemHovered())
         {
@@ -121,7 +122,7 @@ namespace
 
         if(settings.samples > 16)
         {
-            ImGui::TextDisabled("%u samples: %u rays per probe pair; bake time grows with the square of Samples.", settings.samples,
+            InspectorLayout::TextDisabled("%u samples: %u rays per probe pair; bake time grows with the square of Samples.", settings.samples,
                 settings.samples * settings.samples);
         }
     }
@@ -524,7 +525,7 @@ void Editor::DrawPathingControls(IDemoScene& scene, const ProjectPaths& paths, c
     bool enabled = volume.pathingEnabled;
     ImGui::BeginDisabled(blocked);
 
-    if(ImGui::Checkbox("Enable Pathing", &enabled))
+    if(InspectorLayout::Checkbox("Enable Pathing", &enabled))
     {
         ProbeVolumeComponent after = volume;
         after.pathingEnabled = enabled;
@@ -545,7 +546,7 @@ void Editor::DrawPathingControls(IDemoScene& scene, const ProjectPaths& paths, c
 
     if(!volume.pathingEnabled)
     {
-        ImGui::TextDisabled("Status: Disabled%s", volume.bakedPathing.empty() ? "" : " (the baked pathing is kept but not used)");
+        InspectorLayout::TextDisabled("Status: Disabled%s", volume.bakedPathing.empty() ? "" : " (the baked pathing is kept but not used)");
         return;
     }
 
@@ -554,39 +555,39 @@ void Editor::DrawPathingControls(IDemoScene& scene, const ProjectPaths& paths, c
 
     if(current)
     {
-        ImGui::Text("Status: Baking");
+        InspectorLayout::Text("Status: Baking");
     }
     else
     {
         switch(entry.status.state)
         {
         case PathingBakes::State::Valid:
-            ImGui::TextColored(ValidColor, "Status: %s", ToString(entry.status.state));
+            InspectorLayout::TextColored(ValidColor, "Status: %s", ToString(entry.status.state));
             break;
         case PathingBakes::State::Stale:
-            ImGui::TextColored(WarningColor, "Status: %s", ToString(entry.status.state));
+            InspectorLayout::TextColored(WarningColor, "Status: %s", ToString(entry.status.state));
             break;
         case PathingBakes::State::Missing:
         case PathingBakes::State::Corrupt:
-            ImGui::TextColored(ErrorColor, "Status: %s", ToString(entry.status.state));
+            InspectorLayout::TextColored(ErrorColor, "Status: %s", ToString(entry.status.state));
             break;
         default:
-            ImGui::TextDisabled("Status: %s", ToString(entry.status.state));
+            InspectorLayout::TextDisabled("Status: %s", ToString(entry.status.state));
             break;
         }
 
         if(!entry.status.message.empty() && entry.status.state != PathingBakes::State::Valid)
         {
-            ImGui::TextWrapped("%s", entry.status.message.c_str());
+            InspectorLayout::TextLine("%s", entry.status.message.c_str());
         }
 
         if(entry.status.state != PathingBakes::State::Valid && !volume.bakedPathing.empty())
         {
-            ImGui::TextDisabled("Play does not use this volume's pathing until it is baked again.");
+            InspectorLayout::TextDisabled("Play does not use this volume's pathing until it is baked again.");
         }
     }
 
-    ImGui::TextDisabled("Asset: %s", volume.bakedPathing.empty() ? "none" : volume.bakedPathing.c_str());
+    InspectorLayout::TextDisabled("Asset: %s", volume.bakedPathing.empty() ? "none" : volume.bakedPathing.c_str());
     DrawPathingGuidance(entry.probes, volume.pathingSettings);
 
     if(current)
@@ -606,12 +607,12 @@ void Editor::DrawPathingControls(IDemoScene& scene, const ProjectPaths& paths, c
             ImGui::TextWrapped("%s: waiting for Steam Audio's bake call to return. It cannot be interrupted; the result will be discarded.",
                 run.stopReason.c_str());
         }
-        else if(ImGui::Button("Cancel Bake"))
+        else if(InspectorLayout::Button("Cancel Bake"))
         {
             m_pathingBake->stopReason = "Cancelled";
         }
 
-        ImGui::TextDisabled("Cancelling, or starting Play, waits until the current bake call finishes.");
+        InspectorLayout::TextDisabled("Cancelling, or starting Play, waits until the current bake call finishes.");
     }
 
     const bool busy = m_pathingBake.has_value() || m_reflectionBake.has_value() || m_probeGeneration.has_value() ||
@@ -622,13 +623,13 @@ void Editor::DrawPathingControls(IDemoScene& scene, const ProjectPaths& paths, c
     if(notReady)
     {
         ImGui::PushStyleColor(ImGuiCol_Text, WarningColor);
-        ImGui::TextWrapped("%s", notReady->c_str());
+        InspectorLayout::TextLine("%s", notReady->c_str());
         ImGui::PopStyleColor();
     }
 
     ImGui::BeginDisabled(blocked || !canBake || busy || !volume.enabled || entry.probes == 0);
 
-    if(ImGui::Button("Bake Pathing"))
+    if(InspectorLayout::Button("Bake Pathing"))
     {
         StartPathingBake(scene, object, paths, registry);
     }
@@ -643,7 +644,7 @@ void Editor::DrawPathingControls(IDemoScene& scene, const ProjectPaths& paths, c
     ImGui::SameLine();
     ImGui::BeginDisabled(blocked || busy || volume.bakedPathing.empty());
 
-    if(ImGui::Button("Clear Pathing Bake"))
+    if(InspectorLayout::Button("Clear Pathing Bake"))
     {
         // Only the reference goes, so undo restores the bake. The file waits for Unused Probe Files.
         ProbeVolumeComponent cleared = volume;
@@ -658,34 +659,34 @@ void Editor::DrawPathingControls(IDemoScene& scene, const ProjectPaths& paths, c
 
     ImGui::EndDisabled();
 
-    if(ImGui::TreeNode("Pathing Bake Settings"))
+    if(InspectorLayout::TreeNode("Pathing Bake Settings"))
     {
         PathingBakeSettings settings = volume.pathingSettings;
         bool commit = false;
         ImGui::BeginDisabled(blocked);
         const std::uint32_t minimumSamples = PathingBakeSettings::MinimumSamples;
         const std::uint32_t maximumSamples = PathingBakeSettings::MaximumSamples;
-        ImGui::DragScalar("Samples", ImGuiDataType_U32, &settings.samples, 0.25f, &minimumSamples, &maximumSamples, "%u", ImGuiSliderFlags_AlwaysClamp);
+        InspectorLayout::DragScalar("Samples", ImGuiDataType_U32, &settings.samples, 0.25f, &minimumSamples, &maximumSamples, "%u", ImGuiSliderFlags_AlwaysClamp);
         commit = ImGui::IsItemDeactivatedAfterEdit() || commit;
-        ImGui::DragFloat("Visibility Radius (m)", &settings.radius, 0.01f, PathingBakeSettings::MinimumRadius, PathingBakeSettings::MaximumRadius,
+        InspectorLayout::DragFloat("Visibility Radius (m)", &settings.radius, 0.01f, PathingBakeSettings::MinimumRadius, PathingBakeSettings::MaximumRadius,
             "%.2f", ImGuiSliderFlags_AlwaysClamp);
         commit = ImGui::IsItemDeactivatedAfterEdit() || commit;
-        ImGui::DragFloat("Visibility Threshold", &settings.threshold, 0.005f, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        InspectorLayout::DragFloat("Visibility Threshold", &settings.threshold, 0.005f, 0.0f, 1.0f, "%.3f", ImGuiSliderFlags_AlwaysClamp);
         commit = ImGui::IsItemDeactivatedAfterEdit() || commit;
-        ImGui::DragFloat("Visibility Range (m)", &settings.visibilityRange, 0.5f, 0.0f, PathingBakeSettings::MaximumRange, "%.1f",
+        InspectorLayout::DragFloat("Visibility Range (m)", &settings.visibilityRange, 0.5f, 0.0f, PathingBakeSettings::MaximumRange, "%.1f",
             ImGuiSliderFlags_AlwaysClamp);
         commit = ImGui::IsItemDeactivatedAfterEdit() || commit;
-        ImGui::DragFloat("Path Range (m)", &settings.pathRange, 0.5f, 0.0f, PathingBakeSettings::MaximumRange, "%.1f", ImGuiSliderFlags_AlwaysClamp);
+        InspectorLayout::DragFloat("Path Range (m)", &settings.pathRange, 0.5f, 0.0f, PathingBakeSettings::MaximumRange, "%.1f", ImGuiSliderFlags_AlwaysClamp);
         commit = ImGui::IsItemDeactivatedAfterEdit() || commit;
 
-        if(ImGui::Button("Reset to Defaults"))
+        if(InspectorLayout::Button("Reset to Defaults"))
         {
             settings = PathingBakeSettings{};
             commit = true;
         }
 
         ImGui::EndDisabled();
-        ImGui::TextDisabled("Changing a setting makes the baked pathing stale. Materials never do: pathing ignores them.");
+        InspectorLayout::TextDisabled("Changing a setting makes the baked pathing stale. Materials never do: pathing ignores them.");
 
         if(commit && !(settings == volume.pathingSettings))
         {
@@ -710,7 +711,7 @@ void Editor::DrawPathingControls(IDemoScene& scene, const ProjectPaths& paths, c
         ImGui::TreePop();
     }
 
-    if(ImGui::TreeNode("Several Pathing Volumes"))
+    if(InspectorLayout::TreeNode("Several Pathing Volumes"))
     {
         ImGui::TextWrapped("Pathing never crosses between volumes. A source is pathed only while it and the listener are both inside the "
             "probes of the same volume. Where volumes overlap, the one a source is already using is kept while it still covers both; "
@@ -718,11 +719,11 @@ void Editor::DrawPathingControls(IDemoScene& scene, const ProjectPaths& paths, c
         ImGui::TreePop();
     }
 
-    ImGui::Checkbox("Show Pathing in Viewport", &m_pathingOverlay);
+    InspectorLayout::Checkbox("Show Pathing in Viewport", &m_pathingOverlay);
 
     if(!m_pathingMessage.empty())
     {
-        ImGui::TextWrapped("%s", m_pathingMessage.c_str());
+        InspectorLayout::TextLine("%s", m_pathingMessage.c_str());
     }
 }
 
@@ -733,7 +734,7 @@ void Editor::DrawAudioSourcePathingStatus(const IDemoScene& scene, const SceneOb
     const auto warn = [](const char* text)
     {
         ImGui::PushStyleColor(ImGuiCol_Text, WarningColor);
-        ImGui::TextWrapped("%s", text);
+        InspectorLayout::TextLine("%s", text);
         ImGui::PopStyleColor();
     };
 
@@ -756,7 +757,7 @@ void Editor::DrawAudioSourcePathingStatus(const IDemoScene& scene, const SceneOb
             warn("No Probe Volume has baked pathing: this source is not pathed. Enable Pathing on a Probe Volume and bake it.");
         }
 
-        ImGui::TextDisabled("%s", "Pathed only while this source and the listener are inside the probes of the same baked volume, and its "
+        InspectorLayout::TextDisabled("%s", "Pathed only while this source and the listener are inside the probes of the same baked volume, and its "
             "FMOD event's Steam Audio Spatializer has Apply Occlusion set to Simulation-Defined. Apply Pathing need not be authored. "
             "Checked during Play.");
         return;
@@ -783,7 +784,7 @@ void Editor::DrawAudioSourcePathingStatus(const IDemoScene& scene, const SceneOb
             "authored settings; change it in FMOD Studio.");
     }
 
-    ImGui::TextDisabled("Spatializer: occlusion %s, transmission %s, Apply Pathing authored %s (Engine controls it).",
+    InspectorLayout::TextDisabled("Spatializer: occlusion %s, transmission %s, Apply Pathing authored %s (Engine controls it).",
         status->occlusionApplied ? "simulated" : "not simulated", status->transmissionApplied ? "simulated" : "not simulated",
         status->authoredApplyPathing ? "on" : "off");
 
@@ -818,7 +819,7 @@ void Editor::DrawAudioSourcePathingStatus(const IDemoScene& scene, const SceneOb
     {
         const std::size_t index = static_cast<std::size_t>(status->batch);
         const std::string name = index < volumes.size() ? volumes[index].name : std::to_string(status->batch);
-        ImGui::TextColored(ValidColor, "Pathed through %s: %.0f%% of the blocked sound restored%s.", name.c_str(),
+        InspectorLayout::TextColored(ValidColor, "Pathed through %s: %.0f%% of the blocked sound restored%s.", name.c_str(),
             static_cast<double>(status->gain) * 100.0, status->applyPathing ? "" : " (Apply Pathing not yet on)");
     }
 }

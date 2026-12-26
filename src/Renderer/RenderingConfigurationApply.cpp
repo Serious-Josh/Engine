@@ -41,6 +41,7 @@ void ApplyRenderingConfiguration(const RenderingConfiguration& configuration, Re
     options.windInorganic = configuration.windInorganic;
     options.windPromotedPlants = configuration.windPromotedPlants;
     options.windPromotionThousands = configuration.windPromotionThousands;
+    options.matterPoolCapacity = configuration.matterPoolCapacity;
     options.meshLevels = configuration.meshLevels;
     options.meshLevelColors = configuration.meshLevelColors;
     options.triangleDensity = configuration.triangleDensity;

@@ -64,6 +64,12 @@ class SceneLightBuffer
         std::uint64_t completedFence, SceneLightConstants& constants, std::string* failureReason = nullptr,
         std::uint64_t contentRevision = 0, std::span<const GPULight> areaExtension = {});
 
+    // Matter MP5: copies `count` records (64 bytes each) from `source` at `sourceOffset` over records [firstRecord, firstRecord + count)
+    // of the table just recorded (after Record published it), and returns the buffer to shader read. The source must be readable as a
+    // copy source on this list (a buffer in COMMON is promoted). False (nothing recorded) when the records lie past the published table.
+    bool RecordPatch(ID3D12GraphicsCommandList* commandList, ID3D12Resource* source, std::uint64_t sourceOffset,
+        std::uint32_t firstRecord, std::uint32_t count, std::uint32_t publishedCount);
+
     // Releases every buffer. Only after the renderer's GPU drain.
     void Shutdown();
 

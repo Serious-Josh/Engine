@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/SliderInput.h"
 #include "Editor/PostProcessControls.h"
 #include "Editor/SteamAudioSettingsStatus.h"
@@ -7,6 +8,7 @@
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Engine/RenderingConfigurationResolver.h"
 #include "Engine/RenderingOverrides.h"
+#include "assets/ProjectAssetDiscovery.h"
 #include "assets/ProjectMeshDiskCache.h"
 #include "assets/TextureImportSettings.h"
 #include "imgui.h"
@@ -52,7 +54,7 @@ namespace
     {
         int selection = static_cast<int>(value);
 
-        if(!ImGui::Combo(label, &selection, items, static_cast<int>(Count)))
+        if(!InspectorLayout::Combo(label, &selection, items, static_cast<int>(Count)))
         {
             return false;
         }
@@ -91,7 +93,7 @@ namespace
         }
 
         ImGui::SameLine();
-        ImGui::TextDisabled("(session override)");
+        InspectorLayout::TextDisabled("(session override)");
         Tooltip("The Debug panel overrides this setting for this session, so the renderer uses its value instead. "
             "Saving a different value here clears that override.");
     }
@@ -112,7 +114,7 @@ namespace
             Tooltip("DLSS Frame Generation requires NVIDIA Reflex, so it stays On while Frame Generation is on.\n"
                 "The saved choice applies again when Frame Generation is off.");
             ImGui::SameLine();
-            ImGui::TextDisabled("(set by Frame Generation)");
+            InspectorLayout::TextDisabled("(set by Frame Generation)");
         }
         else
         {
@@ -129,7 +131,7 @@ namespace
         if(unavailableHere)
         {
             ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextDisabled("Not available on this PC: %s. Built games use the saved mode wherever Reflex is supported.",
+            InspectorLayout::TextDisabled("Not available on this PC: %s. Built games use the saved mode wherever Reflex is supported.",
                 ReflexAvailabilityName(availability));
             ImGui::PopTextWrapPos();
         }
@@ -202,28 +204,22 @@ void Editor::ListStartupSceneCandidates()
         return;
     }
 
-    // File names only: scene documents are validated when one is chosen, not while listing.
-    std::error_code error;
-    const auto options = std::filesystem::directory_options::skip_permission_denied;
-    std::filesystem::recursive_directory_iterator entry(m_activeProject->GetPaths().GetScenesDirectory(), options, error);
-    const std::filesystem::recursive_directory_iterator end;
+    // File names only: scene documents are validated when one is chosen, not while listing. Assets in any folder: scenes
+    // anywhere in the project outside the Engine's reserved folders (links not followed; containment is checked again on
+    // selection).
+    const auto& root = m_activeProject->GetPaths().GetRoot();
 
-    while(!error && entry != end && m_startupSceneCandidates.size() < kMaximumListedScenes)
+    for(const auto& relative : ProjectAssetDiscovery::WalkProject(root))
     {
-        std::error_code entryError;
-        const auto type = entry->symlink_status(entryError).type();
-
-        if(type == std::filesystem::file_type::symlink || type == std::filesystem::file_type::junction)
+        if(m_startupSceneCandidates.size() >= kMaximumListedScenes)
         {
-            // Links and junctions are not followed; containment is checked again on selection.
-            entry.disable_recursion_pending();
-        }
-        else if(type == std::filesystem::file_type::regular && IsSceneFile(entry->path()))
-        {
-            m_startupSceneCandidates.push_back(entry->path());
+            break;
         }
 
-        entry.increment(error);
+        if(IsSceneFile(relative))
+        {
+            m_startupSceneCandidates.push_back(root / relative);
+        }
     }
 
     std::sort(m_startupSceneCandidates.begin(), m_startupSceneCandidates.end());
@@ -371,11 +367,14 @@ void Editor::DrawProjectSettings(const IDemoScene& demoScene, const DebugUI& deb
         const char* name;
         void (Editor::*draw)(const DebugUI&, bool);
     };
-    static constexpr std::array<Category, 5> categories{{{"Rendering", &Editor::DrawRenderingSettingsCategory},
-        {"Features", &Editor::DrawFeatureSettingsCategory}, {"Audio", &Editor::DrawAudioSettingsCategory},
-        {"Textures", &Editor::DrawTextureSettingsCategory}, {"Meshes", &Editor::DrawMeshSettingsCategory}}};
+    static constexpr std::array<Category, 6> categories{{{"Rendering", &Editor::DrawRenderingSettingsCategory},
+        {"Features", &Editor::DrawFeatureSettingsCategory}, {"Matter", &Editor::DrawMatterSettingsCategory},
+        {"Audio", &Editor::DrawAudioSettingsCategory}, {"Textures", &Editor::DrawTextureSettingsCategory},
+        {"Meshes", &Editor::DrawMeshSettingsCategory}}};
     const std::size_t categoryIndex = (std::min)(m_projectSettingsCategory, categories.size() - 1);
     const bool audioCategory = categories[categoryIndex].draw == &Editor::DrawAudioSettingsCategory;
+    // MP6 feedback 2: Matter's draft is part of the Rendering draft; its revert resets only rendering.matter.
+    const bool matterCategory = categories[categoryIndex].draw == &Editor::DrawMatterSettingsCategory;
     // M-13 / mesh loading P3: Textures and Meshes have no saved settings yet, so they have nothing to revert.
     const bool cacheOnlyCategory = categories[categoryIndex].draw == &Editor::DrawTextureSettingsCategory ||
         categories[categoryIndex].draw == &Editor::DrawMeshSettingsCategory;
@@ -383,6 +382,7 @@ void Editor::DrawProjectSettings(const IDemoScene& demoScene, const DebugUI& deb
     ImGui::SetNextWindowSize(ImVec2(860, 660), ImGuiCond_FirstUseEver);
     bool open = true;
     const bool visible = ImGui::Begin("Project Settings", &open);
+    InspectorLayout::Scope propertyRows;
 
     // The close button with unsaved changes asks first; without changes it closes at once.
     if(!open)
@@ -414,7 +414,7 @@ void Editor::DrawProjectSettings(const IDemoScene& demoScene, const DebugUI& deb
 
     // Legacy section: project identity and the game startup scene, saved immediately to .engineproj. It is not
     // part of the draft below.
-    if(ImGui::CollapsingHeader("Project and game startup scene"))
+    if(InspectorLayout::CollapsingHeader("Project and game startup scene"))
     {
         DrawStartupSceneSection(demoScene);
     }
@@ -446,16 +446,16 @@ void Editor::DrawProjectSettings(const IDemoScene& demoScene, const DebugUI& deb
 
     if(dirty)
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Unsaved changes");
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Unsaved changes");
     }
     else
     {
-        ImGui::TextDisabled("No unsaved changes");
+        InspectorLayout::TextDisabled("No unsaved changes");
     }
 
     ImGui::BeginDisabled(!blocker.empty());
 
-    if(ImGui::Button("Save"))
+    if(InspectorLayout::Button("Save"))
     {
         RequestProjectSettingsSave(ProjectSettingsCloseAction::None);
     }
@@ -464,7 +464,7 @@ void Editor::DrawProjectSettings(const IDemoScene& demoScene, const DebugUI& deb
     ImGui::SameLine();
     ImGui::BeginDisabled(m_projectSettingsSavePending);
 
-    if(ImGui::Button("Cancel"))
+    if(InspectorLayout::Button("Cancel"))
     {
         CloseProjectSettings();
     }
@@ -474,11 +474,15 @@ void Editor::DrawProjectSettings(const IDemoScene& demoScene, const DebugUI& deb
     ImGui::BeginDisabled(!editable || cacheOnlyCategory);
 
     // Resets only the category on screen, so reverting Audio never touches the Rendering draft or the reverse.
-    if(ImGui::Button("Revert to Defaults"))
+    if(InspectorLayout::Button("Revert to Defaults"))
     {
         if(audioCategory)
         {
             m_projectSettingsDraft->audio = AudioSettings{};
+        }
+        else if(matterCategory)
+        {
+            m_projectSettingsDraft->rendering.matter = MatterRenderingSettings{};
         }
         else
         {
@@ -486,7 +490,8 @@ void Editor::DrawProjectSettings(const IDemoScene& demoScene, const DebugUI& deb
         }
     }
 
-    Tooltip(audioCategory ? "Resets the Audio draft to the Engine defaults. Nothing changes until you save." :
+    Tooltip(audioCategory ? "Resets the Audio draft to the Engine defaults. Nothing changes until you save." : matterCategory ?
+        "Resets the Matter draft to the Engine defaults. Nothing changes until you save." :
         "Resets the Rendering draft to the Engine defaults. Nothing changes until you save.");
     ImGui::EndDisabled();
 
@@ -533,11 +538,11 @@ void Editor::DrawProjectSettingsCloseConfirmation()
     }
 
     const ProjectSettingsCloseAction action = m_projectSettingsCloseAction;
-    ImGui::TextUnformatted("Project Settings has unsaved changes.");
+    InspectorLayout::TextUnformatted("Project Settings has unsaved changes.");
     const std::string blocker = ProjectSettingsSaveBlocker();
     ImGui::BeginDisabled(!blocker.empty());
 
-    if(ImGui::Button("Save"))
+    if(InspectorLayout::Button("Save"))
     {
         m_projectSettingsCloseAction = ProjectSettingsCloseAction::None;
         RequestProjectSettingsSave(action);
@@ -547,7 +552,7 @@ void Editor::DrawProjectSettingsCloseConfirmation()
     ImGui::EndDisabled();
     ImGui::SameLine();
 
-    if(ImGui::Button("Discard"))
+    if(InspectorLayout::Button("Discard"))
     {
         // A held project transition proceeds once the draft is gone.
         CloseProjectSettings();
@@ -556,7 +561,7 @@ void Editor::DrawProjectSettingsCloseConfirmation()
 
     ImGui::SameLine();
 
-    if(ImGui::Button("Keep Editing"))
+    if(InspectorLayout::Button("Keep Editing"))
     {
         if(action == ProjectSettingsCloseAction::LeaveProject)
         {
@@ -583,7 +588,7 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
     using PathTracing = PathTracingRenderingSettings;
 
     ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("Saved in ProjectSettings.json and packaged by Build Game, which renders every lighting mode.");
+    InspectorLayout::TextDisabled("Saved in ProjectSettings.json and packaged by Build Game, which renders every lighting mode.");
     ImGui::PopTextWrapPos();
     const std::size_t overrides = CountOverrides(debugUI.GetRenderingOverrides());
 
@@ -614,7 +619,7 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
         debugUI.GetPathTracingAvailability().availability == PathTraceRasterPrimaryAvailability::Unavailable)
     {
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Path Tracing is unavailable on this PC, rendering Ray Tracing: %s",
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Path Tracing is unavailable on this PC, rendering Ray Tracing: %s",
             debugUI.GetPathTracingAvailability().reason.c_str());
         ImGui::PopTextWrapPos();
     }
@@ -634,25 +639,25 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
 
     if(static_cast<int>(draft.workingColorSpace) != static_cast<int>(ColorSpace::Working()))
     {
-        ImGui::TextDisabled("Switches when applied; this session renders in %s.", ColorSpace::DisplayName(ColorSpace::Working()));
+        InspectorLayout::TextDisabled("Switches when applied; this session renders in %s.", ColorSpace::DisplayName(ColorSpace::Working()));
     }
     else if(!debugUI.GetWorkingColorSpaceStatus().empty())
     {
-        ImGui::TextDisabled("%s", debugUI.GetWorkingColorSpaceStatus().c_str());
+        InspectorLayout::TextDisabled("%s", debugUI.GetWorkingColorSpaceStatus().c_str());
     }
 
     // F-08 HDR display output (Josh, 2026-12-15): scRGB output, GT7's HDR mode, brightness from the display or set here.
     ImGui::SeparatorText("Display");
-    ImGui::Checkbox("HDR output", &draft.display.hdrOutput);
+    InspectorLayout::Checkbox("HDR output", &draft.display.hdrOutput);
     Tooltip("Shows the image in HDR on a display that has HDR on in Windows (Settings > Display > Use HDR): brighter\n"
         "highlights and GT7's wider colors. The Editor UI stays at the brightness of the Windows desktop. Elsewhere output\n"
         "is SDR, unchanged. Applies at once, in the Editor and in built games.");
     ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("Status: %s", debugUI.GetDisplayOutputState().c_str());
+    InspectorLayout::TextDisabled("Status: %s", debugUI.GetDisplayOutputState().c_str());
 
     if(draft.display.hdrOutput && draft.toneMapper == ProjectToneMapper::AgX)
     {
-        ImGui::TextDisabled("AgX has no HDR form: while HDR output runs the image is tone mapped with GT7 (HDR). AgX applies "
+        InspectorLayout::TextDisabled("AgX has no HDR form: while HDR output runs the image is tone mapped with GT7 (HDR). AgX applies "
             "again in SDR.");
     }
 
@@ -697,9 +702,9 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
     DraftCombo("Post quality", draft.postProcessing.quality, postQualities);
     Tooltip("Samples per pixel of motion blur and depth of field (when a Camera turns them on).");
 
-    if(ImGui::TreeNode("Project look"))
+    if(InspectorLayout::TreeNode("Project look"))
     {
-        ImGui::TextDisabled("Levels without their own look (Scene Inspector > Post Processing) use this one.");
+        InspectorLayout::TextDisabled("Levels without their own look (Scene Inspector > Post Processing) use this one.");
         PostProcessControls::DrawLook(draft.postProcessing.look, true);
         ImGui::TreePop();
     }
@@ -721,14 +726,14 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
         "that. Lighting and importance sampling always use the sky's 1024 environment. The memory is allocated once at\n"
         "startup and never released during a session, so a change applies from the next launch, in the Editor and in built\n"
         "games.");
-    ImGui::TextDisabled("Applies from the next launch.");
+    InspectorLayout::TextDisabled("Applies from the next launch.");
 
     ImGui::SeparatorText("Levels of detail");
     DraftSliderFloat("LOD bias", draft.levelsOfDetail.bias, -LevelOfDetailRenderingSettings::MaximumBias,
         LevelOfDetailRenderingSettings::MaximumBias, "%.1f");
     Tooltip("+1 switches every mesh to coarser levels at half the distance, -1 at twice the distance. A mesh's own levels and bias\n"
         "are in its Asset Browser import settings.");
-    ImGui::Checkbox("RTX Mega Geometry (experimental)", &draft.levelsOfDetail.megaGeometry);
+    InspectorLayout::Checkbox("RTX Mega Geometry (experimental)", &draft.levelsOfDetail.megaGeometry);
     Tooltip("Builds the geometry that rays trace from clusters of triangles, on NVIDIA GPUs that support it. It builds faster\n"
         "but traces slower. Editor only, from the next launch.");
 
@@ -757,7 +762,7 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
 
     // FG.3: DLSS Frame Generation (2x), in every lighting mode, Editor viewport only for now.
     ImGui::SeparatorText("DLSS Frame Generation");
-    ImGui::Checkbox("Frame Generation (2x)", &draft.frameGeneration.enabled);
+    InspectorLayout::Checkbox("Frame Generation (2x)", &draft.frameGeneration.enabled);
     Tooltip("Frame Generation boosts frame rates by using AI to render additional frames: one between each pair of\n"
         "rendered frames. Needs a GeForce RTX 40 Series GPU or newer, turns NVIDIA Reflex Low Latency on, and adds some\n"
         "latency. Editor viewport only for now: built games keep the setting and ignore it.");
@@ -765,7 +770,7 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
     if(!debugUI.IsFrameGenerationAvailable())
     {
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("Frame Generation: %s", debugUI.GetFrameGenerationState().c_str());
+        InspectorLayout::TextDisabled("Frame Generation: %s", debugUI.GetFrameGenerationState().c_str());
         ImGui::PopTextWrapPos();
     }
 
@@ -777,11 +782,11 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
     {
         ImGui::SeparatorText("Ray Tracing");
         // D8: NRD is the only reflection denoiser (the setting stays readable, without a choice).
-        ImGui::Checkbox("NRD contribution limiter", &draft.legacy.contributionLimiter);
+        InspectorLayout::Checkbox("NRD contribution limiter", &draft.legacy.contributionLimiter);
         SessionOverrideNote(debugUI, Field::contributionLimiter);
-        ImGui::Checkbox("Ray-traced sun shadows (High)", &draft.legacy.rayTracedSunShadows);
+        InspectorLayout::Checkbox("Ray-traced sun shadows (High)", &draft.legacy.rayTracedSunShadows);
         SessionOverrideNote(debugUI, Field::rayTracedSunShadows);
-        ImGui::Checkbox("Enable RTGI", &draft.legacy.rtgi);
+        InspectorLayout::Checkbox("Enable RTGI", &draft.legacy.rtgi);
         SessionOverrideNote(debugUI, Field::rtgi);
         DraftSliderFloat("RTGI Contact AO Strength", draft.legacy.rtgiContactAOStrength, Legacy::MinimumContactAOStrength,
             Legacy::MaximumContactAOStrength, "%.2f");
@@ -815,7 +820,7 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
 
         if(pathTracing.sampleTarget < pathTracing.samplesPerFrame)
         {
-            ImGui::TextDisabled("Saved as %u: the sample target is at least the samples per frame.",
+            InspectorLayout::TextDisabled("Saved as %u: the sample target is at least the samples per frame.",
                 pathTracing.samplesPerFrame);
         }
 
@@ -827,11 +832,11 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
 
         if(pathTracing.psrMode == ProjectPsrMode::TwoBounce && pathTracing.maxPathDepth < 3)
         {
-            ImGui::TextDisabled("Two-bounce needs max path depth 3 or more; single-bounce is used meanwhile.");
+            InspectorLayout::TextDisabled("Two-bounce needs max path depth 3 or more; single-bounce is used meanwhile.");
         }
 
         ImGui::SeparatorText("DLSS Super Resolution");
-        ImGui::Checkbox("Enable DLSS", &pathTracing.dlss);
+        InspectorLayout::Checkbox("Enable DLSS", &pathTracing.dlss);
         Tooltip("Selects DLSS Ray Reconstruction's quality: off renders DLAA (native), on the preset. Ray Tracing uses it for\n"
             "DLSS Super Resolution.");
         SessionOverrideNote(debugUI, Field::dlss);
@@ -843,14 +848,14 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
 
         // The estimator is chosen by the Lighting Mode entry above.
         ImGui::SeparatorText("Path tracing and denoising");
-        ImGui::Checkbox("PT camera jitter (experimental)", &pathTracing.cameraJitter);
+        InspectorLayout::Checkbox("PT camera jitter (experimental)", &pathTracing.cameraJitter);
         SessionOverrideNote(debugUI, Field::cameraJitter);
-        ImGui::Checkbox("Path-traced transparency (experimental)", &pathTracing.pathTracedTransparency);
+        InspectorLayout::Checkbox("Path-traced transparency (experimental)", &pathTracing.pathTracedTransparency);
         Tooltip("Glass materials with \"Path-traced transmission\" are traced by the path tracer (real refraction, tinted shadows)\n"
             "instead of drawn over the image by the forward layer. Other glass, and every other lighting mode, keep the forward\n"
             "layer. Off: no path-traced glass code is built or run.");
         SessionOverrideNote(debugUI, Field::pathTracedTransparency);
-        ImGui::TextDisabled("PT denoiser: DLSS Ray Reconstruction (the only one; its quality is the DLSS setting above).");
+        InspectorLayout::TextDisabled("PT denoiser: DLSS Ray Reconstruction (the only one; its quality is the DLSS setting above).");
         const char* denoiserViews[] = {"Normal", "Temporal (demodulated)", "Spatial (demodulated)",
             "Spatial - temporal difference", "Estimated uncertainty", "History length", "Raw extraction"};
         DraftCombo("PT denoiser view", pathTracing.denoiserView, denoiserViews);
@@ -871,7 +876,7 @@ void Editor::DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable
         SessionOverrideNote(debugUI, Field::uncertaintyFloorLog10);
 
         ImGui::SeparatorText("SHARC");
-        ImGui::TextDisabled("Path Tracing uses the SHARC radiance cache at the third path vertex (Debug panel, on by default).");
+        InspectorLayout::TextDisabled("Path Tracing uses the SHARC radiance cache at the third path vertex (Debug panel, on by default).");
     }
 
     ImGui::EndDisabled();
@@ -892,7 +897,7 @@ void Editor::DrawTextureSettingsCategory(const DebugUI&, bool editable)
 
     ImGui::BeginDisabled(!editable);
 
-    if(ImGui::Button("Clear texture cache"))
+    if(InspectorLayout::Button("Clear texture cache"))
     {
         std::error_code error;
         const auto removed = std::filesystem::remove_all(cache, error);
@@ -915,7 +920,7 @@ void Editor::DrawFeatureSettingsCategory(const DebugUI&, bool editable)
     RenderingSettings& draft = m_projectSettingsDraft->rendering;
 
     ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("Saved in ProjectSettings.json and packaged by Build Game.");
+    InspectorLayout::TextDisabled("Saved in ProjectSettings.json and packaged by Build Game.");
     ImGui::PopTextWrapPos();
     ImGui::BeginDisabled(!editable);
 
@@ -932,6 +937,29 @@ void Editor::DrawFeatureSettingsCategory(const DebugUI&, bool editable)
     ImGui::EndDisabled();
 }
 
+// MP6 feedback 2 (Josh): the global particle pool every Matter Volume reserves its cap from, with its GPU memory.
+void Editor::DrawMatterSettingsCategory(const DebugUI&, bool editable)
+{
+    MatterRenderingSettings& draft = m_projectSettingsDraft->rendering.matter;
+
+    ImGui::PushTextWrapPos(0.0f);
+    InspectorLayout::TextDisabled("Saved in ProjectSettings.json and packaged by Build Game.");
+    ImGui::PopTextWrapPos();
+    ImGui::BeginDisabled(!editable);
+
+    ImGui::SeparatorText("Particle Pool");
+    DraftSliderUInt("Global particle pool", draft.poolCapacity, MatterRenderingSettings::MinimumPoolCapacity,
+        MatterRenderingSettings::MaximumPoolCapacity, ImGuiSliderFlags_Logarithmic);
+    Tooltip("The most Matter particles alive at once, across every Matter Volume. Each volume reserves its cap from it; a cap\n"
+        "larger than the pool holds the whole pool. Saving a new size reallocates the pool at once: the particles alive then\n"
+        "are dropped and the emitters fill it again. The Matter Volume's Budgets panel shows how full it is (orange from 80%).");
+    const double mebibytes = double(draft.poolCapacity) * double(MatterRenderingSettings::BytesPerParticle) / (1024.0 * 1024.0);
+    InspectorLayout::TextDisabled("GPU memory: %.1f MiB (%u B a particle), plus about 4 MiB of fixed buffers.", mebibytes,
+        MatterRenderingSettings::BytesPerParticle);
+
+    ImGui::EndDisabled();
+}
+
 void Editor::DrawMeshSettingsCategory(const DebugUI&, bool editable)
 {
     ImGui::SeparatorText("Mesh cache");
@@ -941,7 +969,7 @@ void Editor::DrawMeshSettingsCategory(const DebugUI&, bool editable)
 
     ImGui::BeginDisabled(!editable);
 
-    if(ImGui::Button("Clear mesh cache"))
+    if(InspectorLayout::Button("Clear mesh cache"))
     {
         std::error_code error;
         const auto removed = std::filesystem::remove_all(cache, error);
@@ -962,26 +990,26 @@ void Editor::DrawAudioSettingsCategory(const DebugUI&, bool editable)
     AudioSettings& draft = m_projectSettingsDraft->audio;
 
     ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("Saved in ProjectSettings.json. Built games do not ship Steam Audio yet and run FMOD only.");
+    InspectorLayout::TextDisabled("Saved in ProjectSettings.json. Built games do not ship Steam Audio yet and run FMOD only.");
     ImGui::PopTextWrapPos();
 
     ImGui::SeparatorText("Steam Audio");
     ImGui::BeginDisabled(!editable);
-    ImGui::Checkbox("Enable Steam Audio", &draft.steamAudio);
+    InspectorLayout::Checkbox("Enable Steam Audio", &draft.steamAudio);
     static constexpr const char* rayTracers[] = {"Default", "Embree"};
     DraftCombo("Ray Tracer", draft.steamAudioRayTracer, rayTracers);
     static constexpr const char* bounceChoices[] = {"8", "16", "32", "64"};
     int bounceChoice = draft.steamAudioReflectionBounces == 64 ? 3 : draft.steamAudioReflectionBounces == 32 ? 2 : draft.steamAudioReflectionBounces == 16 ? 1 : 0;
 
-    if(ImGui::Combo("Reflection Bounces", &bounceChoice, bounceChoices, IM_ARRAYSIZE(bounceChoices)))
+    if(InspectorLayout::Combo("Reflection Bounces", &bounceChoice, bounceChoices, IM_ARRAYSIZE(bounceChoices)))
     {
         draft.steamAudioReflectionBounces = 8u << bounceChoice;
     }
 
-    ImGui::TextDisabled("More bounces give longer tails and more reflected level, at more simulation cost. Applies from the next Play.");
+    InspectorLayout::TextDisabled("More bounces give longer tails and more reflected level, at more simulation cost. Applies from the next Play.");
     ImGui::EndDisabled();
     ImGui::PushTextWrapPos(0.0f);
-    ImGui::TextDisabled("Enables Steam Audio spatialization for FMOD Studio events configured with Steam Audio effects.");
+    InspectorLayout::TextDisabled("Enables Steam Audio spatialization for FMOD Studio events configured with Steam Audio effects.");
     ImGui::PopTextWrapPos();
 
     // The runtime state comes from the audio system, never from the checkbox: Steam Audio starts (or not) once, when
@@ -990,13 +1018,13 @@ void Editor::DrawAudioSettingsCategory(const DebugUI&, bool editable)
     const SteamAudioSettingsStatus status = DescribeSteamAudioSettings(savedEnabled, m_audioSystem);
 
     ImGui::Spacing();
-    ImGui::Text("Saved setting: %s", savedEnabled ? "enabled" : "disabled");
+    InspectorLayout::Text("Saved setting: %s", savedEnabled ? "enabled" : "disabled");
     ImGui::TextWrapped("This session: %s", status.summary.c_str());
 
     if(!status.detail.empty())
     {
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("%s", status.detail.c_str());
+        InspectorLayout::TextDisabled("%s", status.detail.c_str());
         ImGui::PopTextWrapPos();
     }
 
@@ -1007,12 +1035,12 @@ void Editor::DrawAudioSettingsCategory(const DebugUI&, bool editable)
     if(m_audioSystem && status.state == SteamAudioSettingsStatus::State::Active)
     {
         const Audio::SteamAudioSimulationStats stats = m_audioSystem->GetSteamAudioSimulationStats();
-        ImGui::Text("Ray tracer this session: %s (requested %s)", Audio::ToString(stats.activeRayTracer), Audio::ToString(stats.requestedRayTracer));
+        InspectorLayout::Text("Ray tracer this session: %s (requested %s)", Audio::ToString(stats.activeRayTracer), Audio::ToString(stats.requestedRayTracer));
 
         if(!stats.rayTracerDetail.empty())
         {
             ImGui::PushTextWrapPos(0.0f);
-            ImGui::TextDisabled("%s", stats.rayTracerDetail.c_str());
+            InspectorLayout::TextDisabled("%s", stats.rayTracerDetail.c_str());
             ImGui::PopTextWrapPos();
         }
 
@@ -1022,15 +1050,15 @@ void Editor::DrawAudioSettingsCategory(const DebugUI&, bool editable)
 
     if(draft.steamAudio != savedEnabled || draft.steamAudioRayTracer != savedRayTracer)
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Save, then reload the project to apply the Steam Audio setting.");
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Save, then reload the project to apply the Steam Audio setting.");
     }
     else if(rayTracerReloadRequired)
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Reload the project to apply the Ray Tracer setting.");
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Reload the project to apply the Ray Tracer setting.");
     }
     else if(status.reloadRequired)
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Reload the project to apply the Steam Audio setting.");
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Reload the project to apply the Steam Audio setting.");
     }
 }
 
@@ -1038,19 +1066,19 @@ void Editor::DrawRenderingRuntimeStatus(const DebugUI& debugUI)
 {
     ImGui::Spacing();
 
-    if(!ImGui::CollapsingHeader("Runtime status (not saved)"))
+    if(!InspectorLayout::CollapsingHeader("Runtime status (not saved)"))
     {
         return;
     }
 
     // The renderer's publications of the last frame, as the Debug panel shows them.
     const DebugUI::RenderingStatus status = debugUI.GetRenderingStatus();
-    ImGui::Text("Lighting mode: requested %s, rendering %s (%s)", GetLightingModeDisplayName(status.transition.requested),
+    InspectorLayout::Text("Lighting mode: requested %s, rendering %s (%s)", GetLightingModeDisplayName(status.transition.requested),
         GetLightingModeDisplayName(status.transition.active), GetLightingModeStageLabel(status.transition.stage));
 
     if(status.transition.requested == RendererLightingMode::PathTracedRasterPrimaryReSTIRPT)
     {
-        ImGui::Text("PSR: %s active", PsrChainName(status.psrActiveChain));
+        InspectorLayout::Text("PSR: %s active", PsrChainName(status.psrActiveChain));
 
         if(status.psrRequested && !status.psrUnavailable.empty())
         {
@@ -1076,18 +1104,18 @@ void Editor::DrawRenderingRuntimeStatus(const DebugUI& debugUI)
 
     if(reflex.latencyValid)
     {
-        ImGui::Text("Render latency %.1f ms (simulation start to GPU end, %u frames); GPU frame %.1f ms; last sleep %.2f ms",
+        InspectorLayout::Text("Render latency %.1f ms (simulation start to GPU end, %u frames); GPU frame %.1f ms; last sleep %.2f ms",
             reflex.averageRenderLatencyMilliseconds, reflex.latencyFrames, reflex.averageGpuFrameMilliseconds,
             reflex.lastSleepMilliseconds);
     }
 
     if(status.pathTraceActiveLastFrame)
     {
-        ImGui::Text("Accumulated %u samples per pixel (%.2f MiB)", status.accumulatedSamples,
+        InspectorLayout::Text("Accumulated %u samples per pixel (%.2f MiB)", status.accumulatedSamples,
             static_cast<double>(status.accumulationBytes) / (1024.0 * 1024.0));
     }
 
-    ImGui::Text("SHARC: %s (%.1f MiB)", status.sharc.active ? "active" : "inactive",
+    InspectorLayout::Text("SHARC: %s (%.1f MiB)", status.sharc.active ? "active" : "inactive",
         static_cast<double>(status.sharc.cacheBytes) / (1024.0 * 1024.0));
 
     if(!status.sharc.preparation.empty())
@@ -1101,13 +1129,13 @@ void Editor::DrawStartupSceneSection(const IDemoScene& demoScene)
     const auto* manifest = m_activeProject->GetManifest();
     const auto& root = m_activeProject->GetRoot();
 
-    ImGui::TextDisabled("Shared project settings, stored in the project's .engineproj file");
+    InspectorLayout::TextDisabled("Shared project settings, stored in the project's .engineproj file");
     ImGui::TextWrapped("Name: %s", manifest ? manifest->GetDisplayName().c_str() : "Legacy project");
     ImGui::TextWrapped("Location: %s", PathText(root).c_str());
     ImGui::TextWrapped("Project ID: %s", manifest ? manifest->GetProjectID().ToString().c_str() : "manifestless");
 
     ImGui::Separator();
-    ImGui::TextUnformatted("Game Startup Scene");
+    InspectorLayout::TextUnformatted("Game Startup Scene");
 
     const auto configured = manifest ? manifest->GetStartupScene() : std::filesystem::path{};
 
@@ -1131,7 +1159,7 @@ void Editor::DrawStartupSceneSection(const IDemoScene& demoScene)
 
     const std::string preview = configured.empty() ? "Use active saved scene" : PathText(configured);
 
-    if(ImGui::BeginCombo("Startup scene", preview.c_str()))
+    if(InspectorLayout::BeginCombo("Startup scene", preview.c_str()))
     {
         if(ImGui::Selectable("Use active saved scene", configured.empty()) && !configured.empty())
         {
@@ -1154,7 +1182,7 @@ void Editor::DrawStartupSceneSection(const IDemoScene& demoScene)
 
     ImGui::BeginDisabled(!activeScene);
 
-    if(ImGui::Button("Use Active Scene"))
+    if(InspectorLayout::Button("Use Active Scene"))
     {
         m_startupSceneRequest = activeScene->GetScenePath();
     }
@@ -1163,7 +1191,7 @@ void Editor::DrawStartupSceneSection(const IDemoScene& demoScene)
     ImGui::SameLine();
     ImGui::BeginDisabled(configured.empty());
 
-    if(ImGui::Button("Clear"))
+    if(InspectorLayout::Button("Clear"))
     {
         m_startupSceneRequest = std::filesystem::path{};
     }
@@ -1171,7 +1199,7 @@ void Editor::DrawStartupSceneSection(const IDemoScene& demoScene)
     ImGui::EndDisabled();
     ImGui::SameLine();
 
-    if(ImGui::Button("Refresh List"))
+    if(InspectorLayout::Button("Refresh List"))
     {
         ListStartupSceneCandidates();
     }
@@ -1229,6 +1257,8 @@ void Editor::DrawFileAssociation()
         return;
     }
 
+    InspectorLayout::Scope propertyRows;
+
     if(!m_fileAssociationStatusRead)
     {
         RefreshFileAssociationStatus();
@@ -1236,7 +1266,7 @@ void Editor::DrawFileAssociation()
 
     const auto executable = ProjectFileAssociation::CurrentExecutable();
 
-    ImGui::TextDisabled("Personal Windows preference for this user; not stored in any project");
+    InspectorLayout::TextDisabled("Personal Windows preference for this user; not stored in any project");
     ImGui::TextWrapped("Status: %s", ProjectFileAssociation::Describe(m_fileAssociationStatus).c_str());
 
     const auto effective = m_fileAssociationEffectiveExecutable.empty() ?
@@ -1248,7 +1278,7 @@ void Editor::DrawFileAssociation()
     ImGui::Separator();
     ImGui::BeginDisabled(m_fileAssociationConfirmReplace);
 
-    if(ImGui::Button("Register .engineproj with this Editor"))
+    if(InspectorLayout::Button("Register .engineproj with this Editor"))
     {
         const auto result = ProjectFileAssociation::Register(FileAssociationLocation(), executable, false,
             m_fileAssociationMessage);
@@ -1262,7 +1292,7 @@ void Editor::DrawFileAssociation()
 
     const bool stale = m_fileAssociationStatus.state == ProjectFileAssociation::State::StaleRegistration;
 
-    if(ImGui::Button(stale ? "Remove Stale Registration" : "Unregister"))
+    if(InspectorLayout::Button(stale ? "Remove Stale Registration" : "Unregister"))
     {
         ProjectFileAssociation::Unregister(FileAssociationLocation(), executable, m_fileAssociationMessage);
         RefreshFileAssociationStatus();
@@ -1271,7 +1301,7 @@ void Editor::DrawFileAssociation()
     ImGui::EndDisabled();
     ImGui::SameLine();
 
-    if(ImGui::Button("Refresh"))
+    if(InspectorLayout::Button("Refresh"))
     {
         RefreshFileAssociationStatus();
     }
@@ -1281,7 +1311,7 @@ void Editor::DrawFileAssociation()
         ImGui::Separator();
         ImGui::TextWrapped("%s", m_fileAssociationMessage.c_str());
 
-        if(ImGui::Button("Replace for This User"))
+        if(InspectorLayout::Button("Replace for This User"))
         {
             ProjectFileAssociation::Register(FileAssociationLocation(), executable, true,
                 m_fileAssociationMessage);
@@ -1291,7 +1321,7 @@ void Editor::DrawFileAssociation()
 
         ImGui::SameLine();
 
-        if(ImGui::Button("Keep Existing"))
+        if(InspectorLayout::Button("Keep Existing"))
         {
             m_fileAssociationConfirmReplace = false;
             m_fileAssociationMessage = "The existing association was kept.";
@@ -1329,23 +1359,23 @@ void Editor::DrawProjectOwnershipLost()
     if(ImGui::BeginPopupModal(popupName, nullptr, ImGuiWindowFlags_AlwaysAutoResize))
     {
         ImGui::PushTextWrapPos(530);
-        ImGui::TextUnformatted("The Editor can no longer verify that it exclusively owns this project's manifest. "
+        InspectorLayout::TextUnformatted("The Editor can no longer verify that it exclusively owns this project's manifest. "
             "Saving, building and other project changes are disabled. Other Editors are still kept out.");
         ImGui::Separator();
-        ImGui::TextUnformatted(m_projectOwnershipMessage.c_str());
+        InspectorLayout::TextUnformatted(m_projectOwnershipMessage.c_str());
         ImGui::Separator();
-        ImGui::TextUnformatted("Retry checks ownership again. Close Editor shuts down without writing to the "
+        InspectorLayout::TextUnformatted("Retry checks ownership again. Close Editor shuts down without writing to the "
             "project; unsaved scene changes cannot be saved in this state.");
         ImGui::PopTextWrapPos();
 
-        if(ImGui::Button("Retry"))
+        if(InspectorLayout::Button("Retry"))
         {
             m_ownershipAction = OwnershipAction::Retry;
         }
 
         ImGui::SameLine();
 
-        if(ImGui::Button("Close Editor"))
+        if(InspectorLayout::Button("Close Editor"))
         {
             m_ownershipAction = OwnershipAction::Close;
         }

@@ -243,7 +243,7 @@ endif()
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Audio/tests/SteamAudioTests.cpp")
     add_executable(SteamAudioTests src/Audio/tests/SteamAudioTests.cpp src/Engine/GameAudioSession.cpp src/Core/Log.cpp
         src/Engine/AcousticGeometry.cpp src/Engine/ProbeVolumes.cpp src/assets/ProbeBatchAsset.cpp src/assets/AcousticMaterial.cpp src/assets/AssetID.cpp src/assets/AssetRecord.cpp
-        src/assets/ProjectAssetRegistry.cpp src/assets/ProjectAssetResolver.cpp src/assets/AssetRegistrySerializer.cpp
+        src/assets/ProjectAssetRegistry.cpp src/assets/ProjectAssetResolver.cpp src/assets/AssetRegistrySerializer.cpp src/assets/AssetMeta.cpp
         src/Project/ProjectPaths.cpp)
     target_include_directories(SteamAudioTests PRIVATE src)
     target_link_libraries(SteamAudioTests PRIVATE EngineAudio EngineScripting EngineScriptString psapi nlohmann_json ole32)
@@ -287,7 +287,7 @@ endif()
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/ScriptAssetTests.cpp")
     add_executable(ScriptAssetTests src/assets/tests/ScriptAssetTests.cpp
         src/Project/ProjectPaths.cpp src/assets/AssetID.cpp src/assets/AssetRecord.cpp
-        src/assets/ProjectAssetRegistry.cpp src/assets/AssetRegistrySerializer.cpp
+        src/assets/ProjectAssetRegistry.cpp src/assets/AssetRegistrySerializer.cpp src/assets/AssetMeta.cpp
         src/assets/ProjectAssetResolver.cpp src/assets/ProjectAssetReconciliation.cpp
         src/assets/AssetReconciliationTransaction.cpp src/assets/ProjectAssetRename.cpp
         src/assets/ProjectAssetDeletion.cpp src/assets/MaterialAssetSerializer.cpp src/Core/Log.cpp)
@@ -307,7 +307,7 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/t
     add_executable(AudioBankAssetTests src/assets/tests/AudioBankAssetTests.cpp src/assets/ProjectAudioBankAssets.cpp
         src/Engine/PackagedAudioBanks.cpp
         src/Project/ProjectPaths.cpp src/assets/AssetID.cpp src/assets/AssetRecord.cpp
-        src/assets/ProjectAssetRegistry.cpp src/assets/AssetRegistrySerializer.cpp
+        src/assets/ProjectAssetRegistry.cpp src/assets/AssetRegistrySerializer.cpp src/assets/AssetMeta.cpp
         src/assets/ProjectAssetResolver.cpp src/assets/ProjectAssetReconciliation.cpp
         src/assets/AssetReconciliationTransaction.cpp src/assets/ProjectAssetRename.cpp
         src/assets/ProjectAssetDeletion.cpp src/assets/MaterialAssetSerializer.cpp src/Core/Log.cpp)
@@ -378,7 +378,7 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer
     add_executable(DecalTests src/Renderer/tests/DecalTests.cpp src/Renderer/Decals/DecalCellHash.cpp
         src/Renderer/Decals/DecalScene.cpp src/Renderer/Decals/DecalLights.cpp src/assets/DecalMaterialAsset.cpp
         src/assets/AssetID.cpp
-        src/assets/AssetRecord.cpp src/assets/ProjectAssetRegistry.cpp src/assets/AssetRegistrySerializer.cpp
+        src/assets/AssetRecord.cpp src/assets/ProjectAssetRegistry.cpp src/assets/AssetRegistrySerializer.cpp src/assets/AssetMeta.cpp
         src/Project/ProjectPaths.cpp src/Scene/DecalComponent.cpp src/Scene/Accumulation/AccumulationBricks.cpp
         src/Scene/Accumulation/PaintCanvas.cpp
         src/assets/AssetReferenceScan.cpp src/Editor/AccumulationBrushShapes.cpp src/Editor/Brush/BrushStroke.cpp
@@ -628,6 +628,7 @@ add_library(EngineCore OBJECT
     src/Editor/MeshDetailsPanel.cpp
     src/Editor/MeshImportUnitsEditor.cpp
     src/Editor/InspectorNumericDrag.cpp
+    src/Editor/InspectorLayout.cpp
     src/assets/ProjectAssetDeletion.cpp
     src/assets/ProjectAssetRename.cpp
     src/assets/AssetReconciliationTransaction.cpp
@@ -636,6 +637,17 @@ add_library(EngineCore OBJECT
     src/assets/AcousticMaterial.cpp
     src/assets/DecalMaterialAsset.cpp
     src/Scene/DecalComponent.cpp
+    src/assets/SubstanceAsset.cpp
+    src/Scene/Matter/MatterComponents.cpp
+    src/Renderer/Matter/MatterReference.cpp
+    src/Renderer/Matter/MatterSystem.cpp
+    src/Scene/SceneMatterCapture.cpp
+    src/Engine/EngineMatterSurfaces.cpp
+    src/Engine/EngineMatterAudio.cpp
+    src/Engine/EngineMatterSave.cpp
+    src/Engine/EngineMatterWeather.cpp
+    src/Engine/MatterScripting.cpp
+    src/Scene/Matter/MatterSubstanceRows.cpp
     src/Renderer/Decals/DecalCellHash.cpp
     src/Renderer/Decals/DecalScene.cpp
     src/Renderer/Decals/DecalLights.cpp
@@ -645,6 +657,8 @@ add_library(EngineCore OBJECT
     src/Renderer/Decals/DecalSpawnQueue.cpp
     src/Scene/SceneDecalCapture.cpp
     src/Editor/DecalControls.cpp
+    src/Editor/MatterControls.cpp
+    src/Editor/SubstanceEditorPanel.cpp
     src/Editor/PostProcessControls.cpp
     src/Editor/PostVolumeControls.cpp
     src/Editor/AccumulationBrushControls.cpp
@@ -666,6 +680,8 @@ add_library(EngineCore OBJECT
     src/Editor/TextureThumbnailCache.cpp
     src/Editor/TextureThumbnailDiskCache.cpp
     src/Editor/AssetBrowser.cpp
+    src/Editor/AssetPicker.cpp
+    src/Editor/MissingAssetCleanupDialog.cpp
     src/Editor/SceneMembershipPanel.cpp
     src/Editor/EnvironmentOverrideControls.cpp
     src/Editor/SkyControls.cpp
@@ -691,6 +707,7 @@ add_library(EngineCore OBJECT
     src/Renderer/FrameLighting.cpp
     src/Renderer/SceneLightBuffer.cpp
     src/Renderer/AreaLightTextures.cpp
+    src/Renderer/CelestialDisk.cpp
     src/Renderer/RendererAreaLights.cpp
     src/Renderer/MeshLights.cpp
     src/Renderer/LightSampling/LightSamplingData.cpp
@@ -729,6 +746,9 @@ add_library(EngineCore OBJECT
     src/Scene/ThreadStrands.cpp
     src/Scene/ThreadSetEditing.cpp
     src/Scene/ThreadCellPresenter.cpp
+    src/Scene/SurfaceUVPresenter.cpp
+    src/Scene/SurfaceUVDocument.cpp
+    src/Scene/FileSceneDerivedMeshes.cpp
     src/Voxel/VoxelAcceleration.cpp
     src/Voxel/VoxelAssetStore.cpp
     src/Voxel/VoxelBake.cpp
@@ -833,6 +853,7 @@ add_library(EngineCore OBJECT
     src/Editor/ScriptControls.cpp
     src/Editor/ScriptSourceWatcher.cpp
     src/Engine/ProjectFileWatcher.cpp
+    src/Engine/ProjectAssetWatcher.cpp
     src/Editor/AudioControls.cpp
     src/Editor/AcousticControls.cpp
     src/Editor/VoxelControls.cpp
@@ -873,18 +894,25 @@ add_library(EngineCore OBJECT
     src/assets/AssetRecord.cpp
     src/assets/ProjectAssetRegistry.cpp
     src/assets/AssetRegistrySerializer.cpp
+    src/assets/AssetMeta.cpp
+    src/assets/ProjectAssetDiscovery.cpp
+    src/assets/ProjectMissingAssetCleanup.cpp
     src/assets/ProjectAssetResolver.cpp
     src/assets/MaterialAssetSerializer.cpp
     src/assets/ProjectTextureImportService.cpp
     src/assets/PrimitiveMeshAssets.cpp
+    src/assets/SurfaceUV.cpp
+    src/Editor/UVTransformControls.cpp
+    src/Editor/SurfaceUVControls.cpp
+    src/Editor/UVTilingMigration.cpp
     src/Editor/ScenePrimitiveCreation.cpp
     src/assets/ProjectMeshImportService.cpp
     src/assets/ProjectMeshCPUCache.cpp
     src/assets/ProjectMaterialAssetService.cpp
 )
-# Engine.cpp exceeds the default COFF section limit in Debug (C1128).
+# Engine.cpp exceeds the default COFF section limit (C1128): in Debug, and since AIR humidity H3 in the diagnostics-on Release too.
 if(MSVC)
-    set_source_files_properties(src/Engine/Engine.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:/bigobj>")
+    set_source_files_properties(src/Engine/Engine.cpp PROPERTIES COMPILE_OPTIONS "/bigobj")
 endif()
 
 target_compile_definitions(EngineCore PRIVATE
@@ -981,6 +1009,8 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Debug/te
 endif()
 
 add_executable(Engine src/main.cpp)
+# main.cpp exceeds the Debug section limit in diagnostics-on builds (C1128), as Engine.cpp does.
+set_source_files_properties(src/main.cpp PROPERTIES COMPILE_OPTIONS "$<$<CONFIG:Debug>:/bigobj>")
 # M0b.1: the Editor alone links the real GPU memory registry. As an object file it takes precedence over the
 # EngineMemoryRegistryDisabled library member that every other EngineCore consumer (EngineRuntime, tests) resolves.
 target_sources(Engine PRIVATE src/Debug/MemoryRegistry.cpp src/Debug/MemoryMonitor.cpp src/Debug/MemoryProfilerWindow.cpp)
@@ -1074,6 +1104,14 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/te
     target_link_options(DescriptorBinaryTests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
 endif()
 
+# Matter MP0, local-only CPU tests (substances, Matter components, the pool's ranges and eviction, edges, drag, spawn clocks).
+# Usage: MatterTests, or MatterTests --write-presets <dir>
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Renderer/tests/MatterTests.cpp")
+    add_executable(MatterTests src/Renderer/tests/MatterTests.cpp)
+    target_link_libraries(MatterTests PRIVATE EngineCore)
+    target_link_options(MatterTests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
+endif()
+
 # World streaming, local-only test of saved games (SaveGames): round trip, an older version, refusals, slots. Usage: SaveGameTests <output dir>
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Scene/tests/SaveGameTests.cpp")
     add_executable(SaveGameTests src/Scene/tests/SaveGameTests.cpp)
@@ -1095,6 +1133,13 @@ if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/t
     target_link_libraries(CookedLevelTests PRIVATE EngineCore)
     # No incremental link file (about 260 MB per Debug test exe).
     target_link_options(CookedLevelTests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
+endif()
+
+# UV tiling per mesh and object (U1-U3): data, resolution, primitive and bake checks (no GPU). Usage: SurfaceUVTests
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/SurfaceUVTests.cpp")
+    add_executable(SurfaceUVTests src/assets/tests/SurfaceUVTests.cpp)
+    target_link_libraries(SurfaceUVTests PRIVATE EngineCore)
+    target_link_options(SurfaceUVTests PRIVATE "$<$<CONFIG:Debug>:/INCREMENTAL:NO>")
 endif()
 
 # M-14 local-only: the cook's source material key check (CookedSurface::ReadSourceMaterial). Usage: <exe>
@@ -1129,6 +1174,33 @@ endif()
 if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/SceneAssetTests.cpp")
     add_executable(SceneAssetTests src/assets/tests/SceneAssetTests.cpp)
     target_link_libraries(SceneAssetTests PRIVATE EngineCore)
+endif()
+
+# Assets in any folder local-only regression: materials, meshes and scripts in any folder, reserved Engine folders, registry
+# schema 12. Run with an output directory and a fixture .fbx.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/AssetFoldersTests.cpp")
+    add_executable(AssetFoldersTests src/assets/tests/AssetFoldersTests.cpp)
+    target_link_libraries(AssetFoldersTests PRIVATE EngineCore)
+endif()
+
+# Assets in any folder stage B+C local-only regression: .meta sidecars, migration, discovery (moves, deletes, duplicates, D7
+# relinks), registry rebuilt from .meta files and the live watcher. Run with an output directory.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/AssetMetaTests.cpp")
+    add_executable(AssetMetaTests src/assets/tests/AssetMetaTests.cpp)
+    target_link_libraries(AssetMetaTests PRIVATE EngineCore)
+endif()
+
+# Assets in any folder stage D local-only regression: the shared flat asset picker on a headless ImGui context.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/Editor/tests/AssetPickerTests.cpp")
+    add_executable(AssetPickerTests src/Editor/tests/AssetPickerTests.cpp)
+    target_link_libraries(AssetPickerTests PRIVATE EngineCore)
+endif()
+
+# Assets in any folder follow-up F2 local-only regression: "Clean up missing assets" (module + confirmation dialog on a headless
+# ImGui context). Run with an output directory.
+if(ENGINE_BUILD_DIAGNOSTICS AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/src/assets/tests/MissingAssetCleanupTests.cpp")
+    add_executable(MissingAssetCleanupTests src/assets/tests/MissingAssetCleanupTests.cpp)
+    target_link_libraries(MissingAssetCleanupTests PRIVATE EngineCore)
 endif()
 
 # W2 local-only regression: World/Local membership schema, ProjectSceneMembership operations, invariants and recovery.

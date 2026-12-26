@@ -322,8 +322,14 @@ const Mesh* FileSceneAssetCatalog::FindBuiltinMesh(std::string_view reference) c
 {
     if(IsGeneratedMeshReference(reference))
     {
-        const auto found = m_generatedMeshes.find(reference);
-        return found != m_generatedMeshes.end() ? &found->second->mesh : nullptr;
+        if(const auto found = m_generatedMeshes.find(reference); found != m_generatedMeshes.end())
+        {
+            return &found->second->mesh;
+        }
+
+        // UV tiling per object: a derived copy shares the generated reference form.
+        const auto derived = m_derivedMeshes.find(reference);
+        return derived != m_derivedMeshes.end() ? &derived->second.asset->mesh : nullptr;
     }
 
     if (reference == "builtin:sphere")
@@ -559,6 +565,12 @@ const ImportedMesh* FileSceneAssetCatalog::GetMeshGeometry(const Mesh& mesh) con
         }
     }
 
+    if(const auto derived = m_derivedByMesh.find(&mesh); derived != m_derivedByMesh.end())
+    {
+        const auto found = m_derivedMeshes.find(derived->second);
+        return found != m_derivedMeshes.end() ? found->second.asset->geometry.get() : nullptr;
+    }
+
     for(const auto& [key, asset] : m_projectMeshes)
     {
         if(&asset->mesh == &mesh)
@@ -579,6 +591,12 @@ std::shared_ptr<const ImportedMesh> FileSceneAssetCatalog::ShareMeshGeometry(std
 
     if(ClassifyMeshReference(reference) == MeshReferenceKind::Builtin)
     {
+        // A derived copy (UV tiling per object) already holds its geometry shared.
+        if(const auto derived = m_derivedMeshes.find(reference); derived != m_derivedMeshes.end())
+        {
+            return derived->second.asset->geometry;
+        }
+
         if(const auto shared = m_sharedBuiltinGeometry.find(reference); shared != m_sharedBuiltinGeometry.end())
         {
             return shared->second;
@@ -1321,6 +1339,15 @@ void FileSceneAssetCatalog::Shutdown()
     }
 
     m_generatedMeshes.clear();
+
+    for(auto& [reference, derived] : m_derivedMeshes)
+    {
+        derived.asset->mesh.Shutdown();
+        derived.asset->published = false;
+    }
+
+    m_derivedMeshes.clear();
+    m_derivedByMesh.clear();
     m_sharedBuiltinGeometry.clear();
     m_pipeline.Shutdown();
 
@@ -2836,7 +2863,8 @@ bool FileSceneAssetCatalog::ValidateEditorBindings(const SceneDocument& document
         const auto& authored = document.objects[index];
         auto& runtime = object.renderObject;
 
-        if (runtime.GetMesh() && runtime.GetMesh() != FindRetainedMesh(authored.meshReference))
+        // UV tiling per object: a derived copy of the authored mesh is that mesh's binding too.
+        if (runtime.GetMesh() && !AcceptsMeshFor(runtime.GetMesh(), authored.meshReference))
         {
             // Never dereference/transfer an incompatible old mesh borrow. Resolve
             // only this object's metadata; absence of retained geometry stays pending.

@@ -232,6 +232,23 @@ bool RtxdiResources::RecordLightData(ID3D12Device* device, ID3D12GraphicsCommand
     m_lightData.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
     commandList->CopyBufferRegion(m_lightData.GetResource(), 0, source.resource, source.offset, neededBytes);
     m_lightData.Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    m_lightDataRecords = frame.lightRecords.size();
+    return true;
+}
+
+bool RtxdiResources::RecordLightDataPatch(ID3D12GraphicsCommandList* commandList, ID3D12Resource* source, std::uint64_t sourceOffset,
+    std::uint32_t firstLight, std::uint32_t count)
+{
+    if(!m_initialized || commandList == nullptr || source == nullptr || count == 0 || m_lightData.GetResource() == nullptr ||
+        std::uint64_t{firstLight} + count > m_lightDataRecords)
+    {
+        return false;
+    }
+
+    m_lightData.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+    commandList->CopyBufferRegion(m_lightData.GetResource(), RtxdiLightDataLayout::Bytes(firstLight), source, sourceOffset,
+        RtxdiLightDataLayout::Bytes(count));
+    m_lightData.Transition(commandList, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     return true;
 }
 

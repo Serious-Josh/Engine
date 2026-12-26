@@ -84,4 +84,45 @@ namespace SkyAtmosphereModel
     // Transmittance.
     Rgb DiskTransmittance(const PhysicalSkySettings& settings, double altitudeMeters, const Vector3& direction,
         double angularRadius, int steps = DefaultSteps);
+
+    // Custom sky SK-3 (Custom Planet > Air > Sky Color): the sky's radiance as the GPU bakes it (SkyRadianceFromAltitudeFor: single
+    // scattering through the transmittance LUT plus the multiple-scattering LUT's approximation, with the ground), in double, in the
+    // working color space. ZenithSkyRadiance: straight up from 0.5 m for a white sun of unit irradiance at SkyColorSunElevationDegrees.
+    inline constexpr double SkyColorSunElevationDegrees = 45.0;
+    Rgb ZenithSkyRadiance(const PhysicalSkySettings& settings);
+
+    // Thickness: the stored Rayleigh coefficients' luminance-weighted sum (Rec.709 weights) relative to Earth's (1 = Earth).
+    inline constexpr double MinimumSkyThickness = 0.05;
+    inline constexpr double MaximumSkyThickness = 20.0;
+    double SkyThickness(const PhysicalSkySettings& settings);
+
+    // The Rayleigh scattering (stored, per metre) whose zenith sky (ZenithSkyRadiance) has the chromaticity of `target` (working space,
+    // any luminance) at `thickness`: each channel scaled toward the target's share (damped), then rescaled to the thickness, for at
+    // most SkyColorIterations. A color scattering cannot make (a channel at or below 0, or beyond what the air's balance can reach)
+    // ends at the nearest found: reachable false, achieved the chromaticity it gives (unit working luminance).
+    inline constexpr int SkyColorIterations = 40;
+    inline constexpr double SkyColorTolerance = 0.01;
+
+    struct SkyColorSolution
+    {
+        std::array<float, 3> rayleighScattering{};
+        bool reachable = false;
+        Rgb achieved{};
+        double error = 0.0;
+        int iterations = 0;
+    };
+
+    SkyColorSolution SolveSkyColor(const PhysicalSkySettings& settings, const Rgb& target, double thickness);
+
+    // Custom sky CK4 (the Absorber, every model's former Ozone section): a view of ozoneAbsorption. color is the absorption's shape
+    // (its largest channel 1), density its largest channel over Earth ozone's (green, 1.881e-6 per metre). Earth's color at density 1
+    // gives EarthOzoneAbsorption exactly.
+    struct Absorber
+    {
+        std::array<float, 3> color{};
+        float density = 0.0f;
+    };
+
+    Absorber AbsorberFromOzone(const std::array<float, 3>& ozone);
+    std::array<float, 3> OzoneFromAbsorber(const Absorber& absorber);
 }

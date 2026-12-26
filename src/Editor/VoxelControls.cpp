@@ -7,6 +7,7 @@
 // dirty, undoable and saved like any edit; cancelling or failing never touches the scene's manifest.
 
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/SliderInput.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
@@ -300,7 +301,7 @@ void Editor::DrawObjectVoxelControls(IDemoScene& scene)
     ImGui::PushID(static_cast<int>(m_historyEpoch));
     ImGui::PushID("Voxels");
 
-    if(!ImGui::CollapsingHeader("Voxels", ImGuiTreeNodeFlags_DefaultOpen))
+    if(!InspectorLayout::CollapsingHeader("Voxels", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::PopID();
         ImGui::PopID();
@@ -309,7 +310,7 @@ void Editor::DrawObjectVoxelControls(IDemoScene& scene)
 
     if(targets.size() > 1)
     {
-        ImGui::TextDisabled("%zu selected mesh objects", targets.size());
+        InspectorLayout::TextDisabled("%zu selected mesh objects", targets.size());
     }
 
     const bool blocked = IsSceneEditingLocked() || !ResolveComponentEditTarget(scene, targets.front().metadata);
@@ -332,7 +333,7 @@ void Editor::DrawObjectVoxelControls(IDemoScene& scene)
         [&](const Target& t) { return t.object.voxel.value_or(VoxelSettings{}).participation != participation; });
     const int participationIndex = static_cast<int>(participation);
 
-    if(ImGui::BeginCombo("Participation", participationMixed ? "(mixed)" : ParticipationLabels[participationIndex]))
+    if(InspectorLayout::BeginCombo("Participation", participationMixed ? "(mixed)" : ParticipationLabels[participationIndex]))
     {
         for(int index = 0; index < 3; ++index)
         {
@@ -349,7 +350,7 @@ void Editor::DrawObjectVoxelControls(IDemoScene& scene)
         [&](const Target& t) { return t.object.voxel.value_or(VoxelSettings{}).orientation != orientation; });
     const int orientationIndex = static_cast<int>(orientation);
 
-    if(ImGui::BeginCombo("Orientation", orientationMixed ? "(mixed)" : OrientationLabels[orientationIndex]))
+    if(InspectorLayout::BeginCombo("Orientation", orientationMixed ? "(mixed)" : OrientationLabels[orientationIndex]))
     {
         for(int index = 0; index < 3; ++index)
         {
@@ -374,11 +375,11 @@ void Editor::DrawObjectVoxelControls(IDemoScene& scene)
     if(targets.size() == 1)
     {
         const VoxelScene::ParticipationDecision decision = VoxelScene::ResolveParticipation(targets.front().object);
-        ImGui::TextColored(decision.participates ? GoodColor : DimColor, "%s: %s", decision.participates ? "Bakes" : "Not baked",
+        InspectorLayout::TextColored(decision.participates ? GoodColor : DimColor, "%s: %s", decision.participates ? "Bakes" : "Not baked",
             VoxelScene::ParticipationReasonToString(decision.reason));
         if(decision.warning)
         {
-            ImGui::TextColored(WarningColor, "Marked Static, but a moving body is never baked.");
+            InspectorLayout::TextColored(WarningColor, "Marked Static, but a moving body is never baked.");
         }
     }
     else
@@ -391,16 +392,16 @@ void Editor::DrawObjectVoxelControls(IDemoScene& scene)
             participating += decision.participates;
             warnings += decision.warning;
         }
-        ImGui::TextColored(participating > 0 ? GoodColor : DimColor, "%zu of %zu bake", participating, targets.size());
+        InspectorLayout::TextColored(participating > 0 ? GoodColor : DimColor, "%zu of %zu bake", participating, targets.size());
         if(warnings > 0)
         {
-            ImGui::TextColored(WarningColor, "%zu marked Static on a moving body (not baked).", warnings);
+            InspectorLayout::TextColored(WarningColor, "%zu marked Static on a moving body (not baked).", warnings);
         }
     }
 
     if(!m_voxelEditStatus.empty())
     {
-        ImGui::TextColored(WarningColor, "%s", m_voxelEditStatus.c_str());
+        InspectorLayout::TextColored(WarningColor, "%s", m_voxelEditStatus.c_str());
     }
 
     ImGui::PopID();
@@ -688,7 +689,7 @@ void Editor::DrawWorldVoxelStatus()
         text += "not checked";
     }
 
-    ImGui::TextDisabled("%s", text.c_str());
+    InspectorLayout::TextDisabled("%s", text.c_str());
     const std::string& detail = m_voxelMessageIsError || !m_voxelStatus ? m_voxelMessage : m_voxelStatus->detail;
 
     if(!detail.empty())
@@ -727,7 +728,7 @@ void Editor::DrawVoxelWindow(IDemoScene& scene)
 
     if(!owner || !owner->m_runtime)
     {
-        ImGui::TextDisabled("Open a project scene to bake voxels.");
+        InspectorLayout::TextDisabled("Open a project scene to bake voxels.");
         ImGui::End();
         return;
     }
@@ -753,7 +754,7 @@ void Editor::DrawVoxelWindow(IDemoScene& scene)
         }
     };
 
-    if(ImGui::BeginCombo("Voxel size", MetresText(settings.baseExponent).c_str()))
+    if(InspectorLayout::BeginCombo("Voxel size", MetresText(settings.baseExponent).c_str()))
     {
         for(int exponent = -7; exponent <= 4; ++exponent)
         {
@@ -771,7 +772,7 @@ void Editor::DrawVoxelWindow(IDemoScene& scene)
         return std::string(text);
     };
 
-    if(ImGui::BeginCombo("Region size", regionText(settings.regionBricks).c_str()))
+    if(InspectorLayout::BeginCombo("Region size", regionText(settings.regionBricks).c_str()))
     {
         for(const std::uint32_t bricks : {16u, 32u, 64u})
         {
@@ -806,7 +807,7 @@ void Editor::DrawVoxelWindow(IDemoScene& scene)
     if(!baking)
     {
         ImGui::BeginDisabled(editingBlocked || m_voxelBakeRequested);
-        if(ImGui::Button("Bake Voxels"))
+        if(InspectorLayout::Button("Bake Voxels"))
         {
             m_voxelBakeRequested = true;
         }
@@ -835,7 +836,7 @@ void Editor::DrawVoxelWindow(IDemoScene& scene)
             std::snprintf(overlay, sizeof(overlay), "%zu / %zu regions, %.1f s", done, total, seconds);
         }
         ImGui::ProgressBar(m_compositePreview ? -static_cast<float>(ImGui::GetTime()) : total > 0 ? static_cast<float>(done) / static_cast<float>(total) : 0.0f, ImVec2(-1.0f, 0.0f), overlay);
-        if(ImGui::Button("Cancel"))
+        if(InspectorLayout::Button("Cancel"))
         {
             m_voxelBake->job->Cancel();
         }
@@ -844,7 +845,7 @@ void Editor::DrawVoxelWindow(IDemoScene& scene)
     if(!m_voxelMessage.empty())
     {
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextColored(m_voxelMessageIsError ? ErrorColor : GoodColor, "%s", m_voxelMessage.c_str());
+        InspectorLayout::TextColored(m_voxelMessageIsError ? ErrorColor : GoodColor, "%s", m_voxelMessage.c_str());
         ImGui::PopTextWrapPos();
     }
 
@@ -853,35 +854,35 @@ void Editor::DrawVoxelWindow(IDemoScene& scene)
 
     if(settings.manifestReference.empty())
     {
-        ImGui::TextDisabled("Not baked.");
+        InspectorLayout::TextDisabled("Not baked.");
     }
     else
     {
-        ImGui::TextUnformatted(settings.manifestReference.c_str());
+        InspectorLayout::TextUnformatted(settings.manifestReference.c_str());
     }
 
     if(m_voxelStatusCheck)
     {
-        ImGui::TextDisabled("Checking...");
+        InspectorLayout::TextDisabled("Checking...");
     }
     else if(m_voxelStatusPending)
     {
-        ImGui::TextDisabled("Waiting for scene geometry to load...");
+        InspectorLayout::TextDisabled("Waiting for scene geometry to load...");
     }
     else if(m_voxelStatus && m_voxelStatus->manifestReference == settings.manifestReference)
     {
         const VoxelScene::BakeStatus& status = *m_voxelStatus;
-        ImGui::TextColored(StateColor(status.state), "%s", VoxelScene::BakeStateToString(status.state));
+        InspectorLayout::TextColored(StateColor(status.state), "%s", VoxelScene::BakeStateToString(status.state));
         if(status.contentHash)
         {
-            ImGui::Text("Content %s, %zu populated and %zu solid regions", HashText(*status.contentHash).c_str(), status.populated, status.uniformInside);
+            InspectorLayout::Text("Content %s, %zu populated and %zu solid regions", HashText(*status.contentHash).c_str(), status.populated, status.uniformInside);
         }
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("%s", status.detail.c_str());
+        InspectorLayout::TextDisabled("%s", status.detail.c_str());
         ImGui::PopTextWrapPos();
     }
 
-    if(ImGui::Button("Check Status"))
+    if(InspectorLayout::Button("Check Status"))
     {
         m_voxelStatusRequested = true;
     }
@@ -905,10 +906,10 @@ void Editor::DrawVoxelWindow(IDemoScene& scene)
         decisions.emplace_back(&object, decision);
     }
 
-    ImGui::Text("%zu of %zu mesh objects bake", participating, decisions.size());
+    InspectorLayout::Text("%zu of %zu mesh objects bake", participating, decisions.size());
     if(warnings > 0)
     {
-        ImGui::TextColored(WarningColor, "%zu marked Static on a moving body (not baked)", warnings);
+        InspectorLayout::TextColored(WarningColor, "%zu marked Static on a moving body (not baked)", warnings);
     }
 
     if(ImGui::BeginTable("VoxelParticipation", 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY | ImGuiTableFlags_BordersInnerV,
@@ -923,9 +924,9 @@ void Editor::DrawVoxelWindow(IDemoScene& scene)
         {
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(object->name.c_str());
+            InspectorLayout::TextUnformatted(object->name.c_str());
             ImGui::TableNextColumn();
-            ImGui::TextColored(decision.warning ? WarningColor : (decision.participates ? GoodColor : DimColor), "%s%s",
+            InspectorLayout::TextColored(decision.warning ? WarningColor : (decision.participates ? GoodColor : DimColor), "%s%s",
                 decision.participates ? "Bakes: " : "", VoxelScene::ParticipationReasonToString(decision.reason));
         }
 
@@ -1086,33 +1087,32 @@ std::optional<EditorVoxelOverlay::Request> Editor::GetVoxelOverlayRequest() cons
 void Editor::DrawVoxelOverlayControls()
 {
     ImGui::SeparatorText("Visualization");
-    ImGui::Checkbox("Show voxels", &m_voxelOverlayVisible);
-    ImGui::SameLine();
-    ImGui::Checkbox("Region boxes", &m_voxelOverlayBoxes);
+    InspectorLayout::Checkbox("Show voxels", &m_voxelOverlayVisible);
+    InspectorLayout::Checkbox("Region boxes", &m_voxelOverlayBoxes);
 
     if(!m_voxelOverlayVisible)
     {
-        ImGui::TextDisabled("Shows the published bake in the viewport.");
+        InspectorLayout::TextDisabled("Shows the published bake in the viewport.");
         return;
     }
 
-    ImGui::TextDisabled("Cubes: orange surface, blue interior. Boxes: grey populated, blue uniform inside, red error.");
+    InspectorLayout::TextDisabled("Cubes: orange surface, blue interior. Boxes: grey populated, blue uniform inside, red error.");
 
     if(m_voxelOverlayJob)
     {
-        ImGui::TextUnformatted("Building the voxel overlay...");
+        InspectorLayout::TextUnformatted("Building the voxel overlay...");
     }
 
     if(!m_voxelOverlayError.empty())
     {
-        ImGui::TextColored(ErrorColor, "%s", m_voxelOverlayError.c_str());
+        InspectorLayout::TextColored(ErrorColor, "%s", m_voxelOverlayError.c_str());
     }
 
     if(!m_voxelOverlayResult)
     {
         if(!m_voxelOverlayJob)
         {
-            ImGui::TextDisabled("The scene has no published voxel bake.");
+            InspectorLayout::TextDisabled("The scene has no published voxel bake.");
         }
 
         return;
@@ -1122,14 +1122,14 @@ void Editor::DrawVoxelOverlayControls()
 
     if(!result.error.empty())
     {
-        ImGui::TextColored(ErrorColor, "%s", result.error.c_str());
+        InspectorLayout::TextColored(ErrorColor, "%s", result.error.c_str());
         return;
     }
 
     // Region selection: all regions, or one isolated. The list is clipped, so a large manifest stays responsive.
     const std::string current = m_voxelOverlayIsolate ? "Region " + RegionKeyText(*m_voxelOverlayIsolate) : std::string("All regions");
 
-    if(ImGui::BeginCombo("Regions", current.c_str(), ImGuiComboFlags_HeightLarge))
+    if(InspectorLayout::BeginCombo("Regions", current.c_str(), ImGuiComboFlags_HeightLarge))
     {
         if(ImGui::Selectable("All regions", !m_voxelOverlayIsolate))
         {
@@ -1162,29 +1162,29 @@ void Editor::DrawVoxelOverlayControls()
         ImGui::EndCombo();
     }
 
-    ImGui::Text("%zu of %zu regions drawn: %llu surface and %llu interior voxels.", result.data.regions.size(), result.regions.size(),
+    InspectorLayout::Text("%zu of %zu regions drawn: %llu surface and %llu interior voxels.", result.data.regions.size(), result.regions.size(),
         static_cast<unsigned long long>(result.surfaceVoxels), static_cast<unsigned long long>(result.interiorVoxels));
 
     if(result.truncated)
     {
         const VoxelVisualization::RegionSummary& first = result.regions[result.firstUndrawnRegion];
-        ImGui::TextColored(WarningColor, "Cube limit (%zu) reached: from region %s on, regions are boxed but not fully drawn.",
+        InspectorLayout::TextColored(WarningColor, "Cube limit (%zu) reached: from region %s on, regions are boxed but not fully drawn.",
             EditorVoxelOverlay::MaximumCells, RegionKeyText(first.key).c_str());
 
         if(!m_voxelOverlayIsolate)
         {
-            ImGui::TextColored(WarningColor, "Isolate a region to see it completely.");
+            InspectorLayout::TextColored(WarningColor, "Isolate a region to see it completely.");
         }
     }
 
     if(!result.regionErrors.empty())
     {
-        ImGui::TextColored(ErrorColor, "%zu regions could not be shown (red boxes):", result.regionErrors.size());
+        InspectorLayout::TextColored(ErrorColor, "%zu regions could not be shown (red boxes):", result.regionErrors.size());
 
         for(std::size_t index = 0; index < result.regionErrors.size() && index < ListedRegionErrors; ++index)
         {
             const VoxelVisualization::RegionError& regionError = result.regionErrors[index];
-            ImGui::TextColored(ErrorColor, "  %s: %s", RegionKeyText(regionError.key).c_str(), regionError.message.c_str());
+            InspectorLayout::TextColored(ErrorColor, "  %s: %s", RegionKeyText(regionError.key).c_str(), regionError.message.c_str());
         }
     }
 }

@@ -400,25 +400,103 @@ RTXDI_DIInitialSamplingParameters RtxdiBridgeInitialSamplingParameters(uint loca
 static const uint RTXDI_BRIDGE_REGIR_HEADER_BYTES = 64u;
 static const uint RTXDI_BRIDGE_REGIR_MAGIC = 0x52654749u;
 
-#ifndef PTS_LIGHT_PREFETCH
-#define PTS_LIGHT_PREFETCH 0
+// Default path (2026-12-24, exact, on): the ReSTIR DI list walk loads records by scene-table index (ENGINE_PTS_DITABLE=0 off).
+#ifndef PTS_DI_TABLE_RECORD
+#define PTS_DI_TABLE_RECORD 1
 #endif
-#if PTS_LIGHT_PREFETCH
-// The local light index of walk member `member` (0xFFFFFFFF past the end or for a table light with no RTXDI index).
-uint RtxdiBridgeWalkLocalLight(ByteAddressBuffer structures, LightSamplingConstants sampling, LightSamplingPools pools,
-    uint nominal, uint members, uint member)
+#if defined(PTS_CHECK)
+// Default-path diagnostics (ENGINE_PTS_CHECK=<n>, S0 driver PTSCHECK line): counts wave steps (word) and mismatching lanes
+// (word + 1) in the check buffer whose descriptor index is checkIndex; words 8-15 keep the first mismatch's details.
+void PtsCheckCount(uint checkIndex, uint word, bool mismatch, uint4 detailA, uint3 detailB)
 {
-    if(member >= members)
+    const uint mismatches = WaveActiveCountBits(mismatch);
+
+    if(checkIndex == 0xFFFFFFFFu)
     {
-        return 0xFFFFFFFFu;
+        return;
     }
 
-    const uint tableLight = member < nominal ?
-        structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.listsOffset + (pools.cell.offset + member) * 4u) :
-        structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.wideOffset + (member - nominal) * 16u + 12u);
-    return structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.padding + tableLight * 4u);
+    RWByteAddressBuffer check = ResourceDescriptorHeap[checkIndex];
+
+    if(WaveIsFirstLane())
+    {
+        check.InterlockedAdd(word * 4u, 1u);
+        check.InterlockedAdd(word * 4u + 4u, mismatches);
+    }
+
+    if(mismatch)
+    {
+        uint previous;
+        check.InterlockedCompareExchange(32u, 0u, 1u, previous);
+
+        if(previous == 0u)
+        {
+            check.Store4(36u, detailA);
+            check.Store3(52u, detailB);
+        }
+    }
+}
+
+// Which fields differ (bit 0 position, 1 type, 2 direction, 3 range, 4 radiance, 5 outer cone, 6 inner cone, 7 padding).
+uint PtsCheckLightFields(GPULight a, GPULight b)
+{
+    return (any(asuint(a.position) != asuint(b.position)) ? 1u : 0u) | (a.type != b.type ? 2u : 0u) |
+        (any(asuint(a.direction) != asuint(b.direction)) ? 4u : 0u) | (asuint(a.range) != asuint(b.range) ? 8u : 0u) |
+        (any(asuint(a.radiance) != asuint(b.radiance)) ? 16u : 0u) |
+        (asuint(a.cosOuterCone) != asuint(b.cosOuterCone) ? 32u : 0u) |
+        (asuint(a.cosInnerCone) != asuint(b.cosInnerCone) ? 64u : 0u) | (any(asuint(a.padding) != asuint(b.padding)) ? 128u : 0u);
 }
 #endif
+
+// Matter MP6 feedback 3: RTXDI's uniform local candidates with the Matter ember block's empty slots left out. The block
+// (rtxdiMatterEmberBlock) holds its live embers first, and every record's padding.x is their count (MatterEmbers.hlsl), so the
+// candidates draw uniformly over the scene's local lights and the live embers only. Without a block, or with one outside the
+// region, RTXDI's own uniform sampling.
+RTXDI_DIReservoir RtxdiBridgeSampleLocalLightsSkippingEmbers(inout RTXDI_RandomSamplerState rng,
+    inout RTXDI_RandomSamplerState coherentRng, RAB_Surface surface, RTXDI_DIInitialSamplingParameters parameters,
+    RTXDI_InitialSamplingMisData misData, RTXDI_LightBufferRegion region, out RAB_LightSample o_selectedSample)
+{
+    const uint emberFirst = rtxdiMatterEmberBlock & 0x3FFFFFu;
+    const uint emberSlots = rtxdiMatterEmberBlock >> 22u;
+
+    if(emberSlots == 0u || emberFirst < region.firstLightIndex || emberFirst + emberSlots > region.firstLightIndex + region.numLights)
+    {
+        return RTXDI_SampleLocalLights(rng, coherentRng, surface, parameters, misData,
+            ReSTIRDI_LocalLightSamplingMode_UNIFORM, region, o_selectedSample);
+    }
+
+    o_selectedSample = RAB_EmptyLightSample();
+    const uint live = min(asuint(RtxdiBridgeLoadLight(emberFirst, false).padding.x), emberSlots);
+    const uint empty = emberSlots - live;
+    const uint occupied = region.numLights - empty;
+    RTXDI_DIReservoir state = RTXDI_EmptyDIReservoir();
+
+    if(occupied == 0u)
+    {
+        return state;
+    }
+
+    const uint liveEnd = emberFirst + live;
+    const float inverseSourcePdf = float(occupied);
+
+    for(uint candidate = 0u; candidate < parameters.numLocalLightSamples; ++candidate)
+    {
+        float random = RTXDI_GetNextRandom(rng);
+#if RTXDI_STRATIFY_LOCAL_SAMPLING
+        random = (random + candidate) / parameters.numLocalLightSamples;
+#endif
+        uint lightIndex = region.firstLightIndex + min(uint(floor(random * occupied)), occupied - 1u);
+        lightIndex += lightIndex >= liveEnd ? empty : 0u;
+        const RAB_LightInfo lightInfo = RAB_LoadLightInfo(lightIndex, false);
+        const float2 uv = RTXDI_RandomlySelectLocalLightUV(rng);
+        RTXDI_StreamLocalLightAtUVIntoReservoir(rng, misData, surface, parameters.brdfCutoff, misData.localLightMisWeight,
+            lightIndex, uv, inverseSourcePdf, lightInfo, state, o_selectedSample);
+    }
+
+    RTXDI_FinalizeResampling(state, 1.0f, misData.numMisSamples);
+    state.M = 1;
+    return state;
+}
 
 RTXDI_DIReservoir RtxdiBridgeSampleLocalLightsReGIR(inout RTXDI_RandomSamplerState rng,
     inout RTXDI_RandomSamplerState coherentRng, RAB_Surface surface, RTXDI_DIInitialSamplingParameters parameters,
@@ -487,38 +565,41 @@ RTXDI_DIReservoir RtxdiBridgeSampleLocalLightsReGIR(inout RTXDI_RandomSamplerSta
             float queueBackWeight = 0.0f;
             uint queued = 0u;
             uint member = 0u;
-#if PTS_LIGHT_PREFETCH
-            // Default-path check (2026-12-23, exact, ENGINE_PTS_LPREFETCH=1): the cheap scan software-pipelined. The member
-            // two ahead has its local index loaded and the next member's record is loaded while this one is evaluated, so
-            // the list -> index -> record chain overlaps the scan instead of stalling every member. Same values, same order.
-            uint nextLocal = RtxdiBridgeWalkLocalLight(structures, sampling, pools, nominal, members, 0u);
-            uint afterLocal = RtxdiBridgeWalkLocalLight(structures, sampling, pools, nominal, members, 1u);
-            RAB_LightInfo nextLight = RAB_LoadLightInfo(nextLocal, false);
-#endif
 
             [loop]
             while(member < members || queued != 0u)
             {
                 if(member < members)
                 {
-#if PTS_LIGHT_PREFETCH
-                    const uint localLight = nextLocal;
-                    const RAB_LightInfo cheapLight = nextLight;
-                    nextLocal = afterLocal;
-                    nextLight = RAB_LoadLightInfo(nextLocal, false);
-                    afterLocal = RtxdiBridgeWalkLocalLight(structures, sampling, pools, nominal, members, member + 2u);
-#else
                     const uint tableLight = member < nominal ?
                         structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.listsOffset + (pools.cell.offset + member) * 4u) :
                         structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.wideOffset + (member - nominal) * 16u + 12u);
-                    const uint localLight = structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.padding + tableLight * 4u);
+#if PTS_DI_TABLE_RECORD
+                    // Default path (2026-12-24, exact; ENGINE_PTS_DITABLE=0 off): the record by scene-table index, loaded
+                    // alongside the table -> local index map instead of after it. RTXDI's local records are byte copies of
+                    // the table's (RtxdiLightBridge.cpp BuildRtxdiLightSet), so the values are the same.
+                    RAB_LightInfo tableRecord;
+                    tableRecord.light = SceneLightLoad(sceneLightBufferIndex, tableLight);
 #endif
+                    const uint localLight = structures.Load(LIGHT_SAMPLING_HEADER_BYTES + sampling.padding + tableLight * 4u);
                     float cheap = 0.0f;
 
                     if(localLight != 0xFFFFFFFFu)
                     {
-#if !PTS_LIGHT_PREFETCH
+#if PTS_DI_TABLE_RECORD
+                        const RAB_LightInfo cheapLight = tableRecord;
+#else
                         const RAB_LightInfo cheapLight = RAB_LoadLightInfo(localLight, false);
+#endif
+#if PTS_CHECK == 1 || PTS_CHECK == 2
+                        {
+                            // Check 1: the record used for the cheap weight equals RTXDI's record of the same light. Check 2,
+                            // the positive control, compares with the next local light's record (must report mismatches).
+                            const GPULight plain = RAB_LoadLightInfo(PTS_CHECK == 2 ? localLight + 1u : localLight, false).light;
+                            const uint fields = PtsCheckLightFields(cheapLight.light, plain);
+                            PtsCheckCount(rtxdiGiBoilingPadding.x, 0u, fields != 0u, uint4(member, members, tableLight, localLight),
+                                uint3(fields, cheapLight.light.type, plain.type));
+                        }
 #endif
 
                         // Emissive mesh lights: the point-free cheap weight (RTXDI streams the light at a new uv, so the
@@ -545,6 +626,16 @@ RTXDI_DIReservoir RtxdiBridgeSampleLocalLightsReGIR(inout RTXDI_RandomSamplerSta
                         }
                     }
 
+#if PTS_CHECK == 4
+                    // Check 4 (a count): members with no RTXDI local light (cheap weight 0 without a record).
+                    PtsCheckCount(rtxdiGiBoilingPadding.x, 0u, localLight == 0xFFFFFFFFu, uint4(member, members, tableLight,
+                        localLight), uint3(0u, 0u, 0u));
+#endif
+#if PTS_CHECK == 3
+                    // Check 3 (a count, not an exactness check): members whose cheap weight is 0 (early-out potential).
+                    PtsCheckCount(rtxdiGiBoilingPadding.x, 0u, !(cheap > 0.0f && isfinite(cheap)), uint4(member, members, tableLight,
+                        localLight), uint3(asuint(cheap), 0u, 0u));
+#endif
                     if(cheap > 0.0f && isfinite(cheap))
                     {
                         cumulative += cheap;
@@ -597,8 +688,8 @@ RTXDI_DIReservoir RtxdiBridgeSampleLocalLightsReGIR(inout RTXDI_RandomSamplerSta
 
     if(cellIndex < 0 || lightsPerCell == 0u)
     {
-        return RTXDI_SampleLocalLights(rng, coherentRng, surface, parameters, misData,
-            ReSTIRDI_LocalLightSamplingMode_UNIFORM, localLightBufferRegion, o_selectedSample);
+        return RtxdiBridgeSampleLocalLightsSkippingEmbers(rng, coherentRng, surface, parameters, misData, localLightBufferRegion,
+            o_selectedSample);
     }
 
     RWByteAddressBuffer slots = ResourceDescriptorHeap[rtxdiPadding0];

@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/PostProcessControls.h"
 #include "DemoContent/FileBackedDemoScene.h"
 
@@ -71,10 +72,10 @@ void Editor::DrawObjectPostVolumeControls(IDemoScene& scene)
     ImGui::PushID("PostVolume");
     ImGui::PushID(selection.objectID.c_str());
     ImGui::Separator();
-    ImGui::TextUnformatted("Post Volume");
+    InspectorLayout::TextUnformatted("Post Volume");
     ImGui::SameLine();
     ImGui::BeginDisabled(blocked);
-    const bool remove = ImGui::SmallButton("Remove");
+    const bool remove = InspectorLayout::SmallButton("Remove");
     const bool finished = PostProcessControls::DrawVolume(edited);
     ImGui::EndDisabled();
     ImGui::PopID();
@@ -94,7 +95,7 @@ void Editor::DrawObjectPostVolumeControls(IDemoScene& scene)
 
     if(!m_postVolumeEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_postVolumeEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_postVolumeEditStatus.c_str());
     }
 }
 
@@ -158,11 +159,11 @@ void Editor::DrawObjectRenderOptionsControls(IDemoScene& scene)
     ImGui::PushID("RenderOptions");
     ImGui::PushID(selection.objectID.c_str());
     ImGui::Separator();
-    ImGui::TextUnformatted("Render Options");
+    InspectorLayout::TextUnformatted("Render Options");
     ImGui::SameLine();
     ImGui::BeginDisabled(blocked);
-    const bool remove = ImGui::SmallButton("Remove");
-    const bool changed = ImGui::Checkbox("Motion Blur", &edited.motionBlur);
+    const bool remove = InspectorLayout::SmallButton("Remove");
+    const bool changed = InspectorLayout::Checkbox("Motion Blur", &edited.motionBlur);
 
     if(ImGui::IsItemHovered())
     {
@@ -188,7 +189,7 @@ void Editor::DrawObjectRenderOptionsControls(IDemoScene& scene)
 
     if(!m_renderOptionsEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_renderOptionsEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_renderOptionsEditStatus.c_str());
     }
 }
 
@@ -275,14 +276,14 @@ void Editor::DrawScenePostLookControls(IDemoScene& scene)
     const auto sceneSettings = owner && owner->m_runtime && !owner->IsArchiveActivation() ? owner->m_runtime->GetSceneSettings() : nullptr;
     const SceneDocument* document = sceneSettings.get();
 
-    if(!ImGui::CollapsingHeader("Post Processing"))
+    if(!InspectorLayout::CollapsingHeader("Post Processing"))
     {
         return;
     }
 
     if(document == nullptr)
     {
-        ImGui::TextDisabled("Open a project scene to edit its look.");
+        InspectorLayout::TextDisabled("Open a project scene to edit its look.");
         return;
     }
 
@@ -294,7 +295,7 @@ void Editor::DrawScenePostLookControls(IDemoScene& scene)
     ImGui::BeginDisabled(!editable);
     bool own = stored.has_value();
 
-    if(ImGui::Checkbox("Level Look", &own))
+    if(InspectorLayout::Checkbox("Level Look", &own))
     {
         // The level's own look starts from the one it shows now.
         edited = own ? std::optional<PostLook>(owner->GetEffectivePostLook().value_or(PostLook{})) : std::nullopt;
@@ -317,11 +318,11 @@ void Editor::DrawScenePostLookControls(IDemoScene& scene)
 
     if(!m_scenePostLookStatus.empty())
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_scenePostLookStatus.c_str());
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_scenePostLookStatus.c_str());
     }
 
     // DaVinci Resolve round trip (ColorGrading.h): the viewport's next frame, exposed, as Engine log TIFF + identity .cube.
-    if(ImGui::Button("Export grading frame"))
+    if(InspectorLayout::Button("Export grading frame"))
     {
         m_gradingFrameExportRequested = true;
     }
@@ -335,7 +336,7 @@ void Editor::DrawScenePostLookControls(IDemoScene& scene)
 
     if(!m_gradingFrameExportStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_gradingFrameExportStatus.c_str());
+        InspectorLayout::TextLine("%s", m_gradingFrameExportStatus.c_str());
     }
 
     ImGui::PopID();

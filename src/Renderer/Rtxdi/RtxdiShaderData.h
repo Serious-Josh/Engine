@@ -102,7 +102,10 @@ struct PathTraceRtxdiConstants
     std::uint32_t giBoilingByDistance = 0;
     // The published light-sampling buffer the direct pass's light walk reads, or 0xFFFFFFFF (Renderer::PrepareRtxdiFrame).
     std::uint32_t padding1 = 0;
-    std::uint32_t giBoilingPadding[2]{};
+    std::uint32_t giBoilingPadding = 0;
+    // Matter MP6 feedback 3: the ember light block in RTXDI's light data (its first light index in bits 0-21, its size in bits 22-31),
+    // or 0 without one. RTXDI's uniform local candidates skip its empty slots (RtxdiApplicationBridge.hlsli).
+    std::uint32_t matterEmberBlock = 0;
 };
 
 static_assert(sizeof(RTXDI_LightBufferParameters) == 48);

@@ -249,6 +249,40 @@ cbuffer EditorMistConstants : register(b0)
     // The frame's haze light cache (HazeVisibility.hlsli): the sun and ambient light that reach the haze, and the AIR mist's ambient
     // light. 0xFFFFFFFF: open air.
     uint hazeVisibilityIndex;
+    // Matter MP3b (Josh's feedback #4): the enclosed mist's fill light (MistAmbientLight; 0: none, ENGINE_MIST_INDOOR_FILL=0).
+    float mistIndoorFill;
+    // AIR humidity H0 (MistLightingModel.h): MistLightingReference (the light cache's R is over HazeLightReference, so the environment
+    // estimate below is that reference) and MistLightingOctaves (multipleScattering is the strength of the mist's scattering octaves).
+    uint mistLightingFlags;
+    // H0 GM3: the Lights' visibility volume (CSMistLightShadows; R32G32B32A32_UINT, its UAV for the kernel, its SRV for the readers;
+    // MistLightShadowNone: Lights unshadowed except by shadow maps), the previous frame's (SRV) and whether it is usable, the frame for the
+    // rays' jitter, and the volume's froxels: its size, near distance, slices / ln(far / near) and its inverse, far distance. It uses the
+    // froxel camera (froxelClipToWorld), whose world to clip is lightShadowWorldToClip; the previous frame's mapping follows.
+    uint lightShadowIndex;
+    uint lightShadowHistoryIndex;
+    uint lightShadowHistoryValid;
+    uint lightShadowFrame;
+    float lightShadowNear;
+    float lightShadowSlicesPerLog;
+    uint3 lightShadowSize;
+    float lightShadowLogPerSlice;
+    float lightShadowFar;
+    float lightShadowPreviousNear;
+    float lightShadowPreviousSlicesPerLog;
+    uint lightShadowPadding0;
+    uint3 lightShadowPreviousSize;
+    uint lightShadowPadding1;
+    float3 lightShadowPreviousCamera;
+    uint lightShadowPadding2;
+    row_major float4x4 lightShadowWorldToClip;
+    row_major float4x4 lightShadowPreviousWorldToClip;
+    // AIR humidity H1: the billows (AirMistBillows; enabled 0: the Worley detail).
+    AirMistBillows billows;
+    // AIR humidity H2: each piece's humidity words (AirHumidityNone: no water) and g/m^3 of liquid water to mist density.
+    uint humidity0Index;
+    uint humidity1Index;
+    float waterScale;
+    uint humidityPadding;
 };
 
 // AIR.4F F4.3: the scene's Light table (SceneLightConstants), as deferred lighting binds it.
@@ -265,8 +299,109 @@ cbuffer SceneLightTable : register(b1)
 // Never sampled (filterTaps 0 loads texels); a sampler argument only, so it needs no binding.
 static SamplerState g_mistShadowSampler;
 
+// AIR humidity H0 (MistLightingModel.h): mistLightingFlags.
+static const uint MistLightingReference = 1u;
+static const uint MistLightingOctaves = 2u;
+
+// ================================================================================================ H0 GM3: the Lights' visibility volume
+//
+// On frames without shadow maps (Path Tracing) the table Lights lit the mist and haze through walls: a lamp behind a wall lit the air of
+// the room in front of it. CSMistLightShadows keeps, per froxel of a camera-aligned volume (the hybrid lights' mapping), the visibility of
+// the MistLightShadowSlots strongest Point, Spot and Area Lights at its centre: one shadow ray each per frame from a point jittered in the
+// froxel toward a point jittered on the Light's sphere, blended into the reprojected history (a Light new to a froxel takes
+// MistLightShadowNewRays rays). Every mist and haze Light term (MistSceneLightIncidence: the per-sample loops, the hybrid's far volume and
+// near Lights, the per-Light haze, the transparents' fog) reads it trilinearly; a Light that is not among a froxel's slots, a point
+// outside the volume and a Directional stay unshadowed. Each texel holds four slots, each (Light index + 1) in its low 16 bits (0: empty)
+// and the visibility (unorm) in its high 16 bits.
+static const uint MistLightShadowNone = 0xFFFFFFFFu;
+static const uint MistLightShadowSlots = 4u;
+static const uint MistLightShadowNewRays = 4u;
+// The history's weight: about 8 frames.
+static const float MistLightShadowBlend = 0.125;
+// A shadow ray stops this far short of the point it aims at on the Light.
+static const float MistLightShadowEndClearance = 0.02;
+
+// The volume's coordinate of a world point (froxel k spans [k, k + 1) on each axis); false outside it.
+bool MistLightShadowCoordinate(float3 world, out float3 coordinate)
+{
+    coordinate = float3(0.0, 0.0, 0.0);
+    const float4 clip = mul(lightShadowWorldToClip, float4(world, 1.0));
+
+    if(!(clip.w > 0.0))
+    {
+        return false;
+    }
+
+    const float2 uv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+    const float distance = length(world - cameraPosition);
+
+    if(any(uv < 0.0) || any(uv > 1.0) || !(distance < lightShadowFar))
+    {
+        return false;
+    }
+
+    // Slice 0 also holds the air before the near face.
+    const float slice = log(max(distance, lightShadowNear) / lightShadowNear) * lightShadowSlicesPerLog;
+    coordinate = float3(uv * float2(lightShadowSize.xy), slice);
+    return true;
+}
+
+// One froxel's visibility of a Light (0 to 1), or -1 when the Light is not in its slots.
+float MistLightShadowSlot(Texture3D<uint4> volume, int3 froxel, uint lightIndex)
+{
+    const uint4 slots = volume.Load(int4(froxel, 0));
+    const uint key = lightIndex + 1u;
+
+    [unroll]
+    for(uint slot = 0; slot < MistLightShadowSlots; ++slot)
+    {
+        if((slots[slot] & 0xFFFFu) == key)
+        {
+            return float(slots[slot] >> 16) / 65535.0;
+        }
+    }
+
+    return -1.0;
+}
+
+// A Light's visibility at a world point: the trilinear blend of the eight nearest froxels that hold it (1 where none does).
+float MistLightShadowVisibility(uint lightIndex, float3 world)
+{
+    float3 coordinate;
+
+    if(lightIndex >= 0xFFFFu || !MistLightShadowCoordinate(world, coordinate))
+    {
+        return 1.0;
+    }
+
+    Texture3D<uint4> volume = ResourceDescriptorHeap[NonUniformResourceIndex(lightShadowIndex)];
+    const float3 position = coordinate - 0.5;
+    const int3 base = int3(floor(position));
+    const float3 fraction = position - float3(base);
+    const int3 last = int3(lightShadowSize) - 1;
+    float visibilitySum = 0.0;
+    float weightSum = 0.0;
+
+    for(uint corner = 0; corner < 8; ++corner)
+    {
+        const int3 offset = int3(corner & 1u, (corner >> 1) & 1u, corner >> 2);
+        const float3 axisWeights = lerp(1.0 - fraction, fraction, float3(offset));
+        const float weight = axisWeights.x * axisWeights.y * axisWeights.z;
+        const float visibility = MistLightShadowSlot(volume, clamp(base + offset, int3(0, 0, 0), last), lightIndex);
+
+        if(weight > 0.0 && visibility >= 0.0)
+        {
+            visibilitySum += weight * visibility;
+            weightSum += weight;
+        }
+    }
+
+    return weightSum > 0.0 ? visibilitySum / weightSum : 1.0;
+}
+
 // A table Light's incidence at a mist sample (EvaluateSceneLightIncidence), through its shadow map where the frame has one (Ray
-// Tracing mode L7: one bilinear compare; the rest stay unshadowed, as in every other mode).
+// Tracing mode L7: one bilinear compare; the rest stay unshadowed, as in every other mode). H0 GM3: on frames without shadow maps,
+// through the Lights' visibility volume when it runs.
 float3 MistSceneLightIncidence(GPULight light, uint lightIndex, float3 world, out float3 directionToLight)
 {
     float3 incidence = EvaluateSceneLightIncidence(light, world, directionToLight);
@@ -277,6 +412,10 @@ float3 MistSceneLightIncidence(GPULight light, uint lightIndex, float3 world, ou
     {
         incidence *= ShadowDataLocalVisibility(localShadowDataIndex, g_mistShadowSampler, lightIndex, light.position, world,
             directionToLight, 0u);
+    }
+    else if(lightShadowIndex != MistLightShadowNone && light.type != SCENE_LIGHT_DIRECTIONAL && any(incidence > 0.0))
+    {
+        incidence *= MistLightShadowVisibility(lightIndex, world);
     }
 
     return incidence;
@@ -316,6 +455,27 @@ AirMistField Mist()
     return mist;
 }
 
+// AIR humidity H2: the liquid water drawn with the mist.
+AirRenderWater Water()
+{
+    AirRenderWater water;
+    water.piece0Index = humidity0Index;
+    water.piece1Index = humidity1Index;
+    water.scale = waterScale;
+    return water;
+}
+
+// A cell's liquid water in either piece (CSOccupancy).
+bool HasWater(int3 cell)
+{
+    if(humidity0Index == 0xFFFFFFFFu)
+    {
+        return false;
+    }
+
+    return AirRenderPieceWater(Path(), Water(), cell, 0).a > 0.0 || AirRenderPieceWater(Path(), Water(), cell, 1).a > 0.0;
+}
+
 uint3 BrickCounts()
 {
     return field.dimensions / BrickCells;
@@ -349,7 +509,8 @@ void CSOccupancy(uint3 group : SV_GroupID, uint threadIndex : SV_GroupIndex)
     {
         const int3 cell = first + int3(index % 10, (index / 10) % 10, index / 100);
 
-        if(AirContains(field, cell) && (AirPieceMist(Path(), Mist(), cell, 0).a > 0.0 || AirPieceMist(Path(), Mist(), cell, 1).a > 0.0))
+        if(AirContains(field, cell) && (AirPieceMist(Path(), Mist(), cell, 0).a > 0.0 || AirPieceMist(Path(), Mist(), cell, 1).a > 0.0 ||
+            HasWater(cell)))
         {
             InterlockedOr(g_occupied, 1u);
         }
@@ -699,8 +860,15 @@ void CSBuildRenderVolume(uint3 group : SV_GroupID, uint3 thread : SV_GroupThread
     const uint index = AirRenderSlotIndex(field, slot);
     AirPathBuffer mistValues = ResourceDescriptorHeap[NonUniformResourceIndex(mist0Index)];
     AirPathBuffer velocityValues = ResourceDescriptorHeap[NonUniformResourceIndex(field.velocityIndex)];
-    const float4 mist = asfloat(mistValues.Load4(index * 16));
+    float4 mist = asfloat(mistValues.Load4(index * 16));
     const float3 velocity = asfloat(velocityValues.Load3(index * 16));
+
+    // AIR humidity H2: piece 0's water with its mist (every footprint the volume serves reads piece 0).
+    if(humidity0Index != 0xFFFFFFFFu)
+    {
+        ByteAddressBuffer words = ResourceDescriptorHeap[NonUniformResourceIndex(humidity0Index)];
+        mist += AirRenderWaterMist(words.Load(index * 4), waterScale);
+    }
     float sunVisibility = 1.0;
     float indirect = 0.0;
 
@@ -877,7 +1045,7 @@ AirRenderSample MarchSample(float3 position, float t, bool withVelocity, uint sa
 
     if(!fast)
     {
-        sample = AirRenderMistAndVelocity(Path(), Mist(), position, withVelocity, sampleVisibility);
+        sample = AirRenderMistAndVelocity(Path(), Mist(), Water(), position, withVelocity, sampleVisibility);
     }
 
     if(counting)
@@ -938,12 +1106,85 @@ float3 EnvironmentRadiance()
     return sum / (6.0 * 3.14159265);
 }
 
+// AIR humidity H0 GM1: the light the haze light cache's R is a share of (MistLightingReference: HazeLightReference of the environment, so
+// that R times it is the mean light that arrives, also without an environment or at night), else the environment itself as before.
+float3 MistLightReference()
+{
+    const float3 environment = EnvironmentRadiance();
+    return (mistLightingFlags & MistLightingReference) != 0 ? HazeLightReference(environment) : environment;
+}
+
 // AIR.4F.2d.2: how far the sun's phase function has turned isotropic at a sample: m = s (1 - exp(-albedo x opticalDepth)), with
 // opticalDepth the optical depth the view ray has crossed before the sample and albedo the sample's mean scattering albedo. Light
 // arriving deep in thick, bright mist has scattered many times, and higher orders lose their direction; m is 0 in thin or dark mist.
+// H0 GM2: 0 with the octaves (MistLightingOctaves), which replace it for the mist; the haze then scatters once.
 float ScatteringIsotropy(float opticalDepth, float meanAlbedo)
 {
-    return multipleScattering > 0.0 ? multipleScattering * (1.0 - exp(-meanAlbedo * opticalDepth)) : 0.0;
+    return multipleScattering > 0.0 && (mistLightingFlags & MistLightingOctaves) == 0 ?
+        multipleScattering * (1.0 - exp(-meanAlbedo * opticalDepth)) : 0.0;
+}
+
+// ================================================================================================ H0 GM2: multiple-scattering octaves
+//
+// Wrenninge's approximation (Oz: The Great and Volumetric, 2013): the light scattered toward the camera is the sum over octaves i = 0..2
+// of b^i times the single-scattered light with the extinction toward the light scaled by a^i and the phase anisotropy by c^i, here
+// a = b = c = 0.5. The march does not trace the mist's own shadow toward the sun or the sky (its sun visibility is the scene's), so the
+// light's transmittance through the mist is estimated from the sample's own extinction over MistSelfShadowLength metres
+// (MistOctaveDepth): T_i = exp(-a^i tau), tau = min(sigma L, the optical depth the view ray has crossed before the sample). H0b: the
+// cap keeps a dense plume thinner than L lit at the side the camera sees (light reaches it through no more medium than the view ray
+// crossed); without it a steam jet of tens per metre took tau ~ 100 and drew black. Wide fog, where the view ray soon crosses more
+// than sigma L, keeps the full estimate. Octave 0 is then the single scattering darkened inside thick mist, and the higher octaves
+// return part of that light, spread more evenly. The sun takes each octave's phase, the ambient (isotropic) the octaves' transmittances
+// alone. multipleScattering s blends from the single scattering of before (0) to the octaves (1).
+static const uint MistOctaveCount = 3;
+static const float MistOctaveExtinctionScale = 0.5;
+static const float MistOctaveWeightScale = 0.5;
+static const float MistOctaveAnisotropyScale = 0.5;
+static const float MistSelfShadowLength = 2.0;
+
+// The mist's optical depth toward its light at a sample of extinction `sigma` per metre, at most `viewDepth` (the optical depth the view
+// ray has crossed before the sample), or -1 without the octaves.
+float MistOctaveDepth(float sigma, float viewDepth)
+{
+    return (mistLightingFlags & MistLightingOctaves) != 0 ? min(sigma * MistSelfShadowLength, max(viewDepth, 0.0)) : -1.0;
+}
+
+// The ambient's factor at an octave depth: s sum_i b^i T_i + (1 - s).
+float MistOctaveAmbient(float depth)
+{
+    float sum = 0.0;
+    float weight = 1.0;
+    float extinctionScale = 1.0;
+
+    [unroll]
+    for(uint octave = 0; octave < MistOctaveCount; ++octave)
+    {
+        sum += weight * exp(-extinctionScale * depth);
+        weight *= MistOctaveWeightScale;
+        extinctionScale *= MistOctaveExtinctionScale;
+    }
+
+    return lerp(1.0, sum, multipleScattering);
+}
+
+// The sun's phase at an octave depth: s sum_i b^i T_i HG(g c^i) + (1 - s) HG(g).
+float MistOctavePhase(float cosine, float depth)
+{
+    float sum = 0.0;
+    float weight = 1.0;
+    float extinctionScale = 1.0;
+    float octaveAnisotropy = anisotropy;
+
+    [unroll]
+    for(uint octave = 0; octave < MistOctaveCount; ++octave)
+    {
+        sum += weight * exp(-extinctionScale * depth) * HenyeyGreenstein(cosine, octaveAnisotropy);
+        weight *= MistOctaveWeightScale;
+        extinctionScale *= MistOctaveExtinctionScale;
+        octaveAnisotropy *= MistOctaveAnisotropyScale;
+    }
+
+    return lerp(HenyeyGreenstein(cosine, anisotropy), sum, multipleScattering);
 }
 
 // AIR.4F F4.3: the light scattered toward the camera at a world point, per unit of scattering coefficient: the sun (seen by
@@ -952,16 +1193,24 @@ float ScatteringIsotropy(float opticalDepth, float meanAlbedo)
 // energy is unchanged at any isotropy, only spread more evenly; the visibility still multiplies it, so shadows stay shadowed.
 // AIR.4F.2d.3e: a separate isotropic term for sunlight that other mist scattered first: k x (1 - V) x I x E / (4 pi), with I the blended
 // CSIndirectFill (haze passes 0). Only the unlit share 1 - V receives it, so sunlit mist is unchanged.
-float3 InScattered(float3 world, float3 rayDirection, float sunVisibility, float3 ambientRadiance, float isotropy, float indirect)
+// H0 GM2: an octave depth of 0 or more (MistOctaveDepth, the mist only) takes the octaves' sun phase and ambient factor.
+float3 InScattered(float3 world, float3 rayDirection, float sunVisibility, float3 ambientRadiance, float isotropy, float indirect,
+    float octaveDepth = -1.0)
 {
-    float3 light = ambientRadiance;
+    float3 light = octaveDepth >= 0.0 ? ambientRadiance * MistOctaveAmbient(octaveDepth) : ambientRadiance;
     // Clouds pass 2: the clouds' shadow on the sun's light (light shafts through gaps in the clouds).
     sunVisibility *= SkyFrameCloudShadow(skyFrameInfoIndex, world);
 
     if(sunVisibility > 0.0)
     {
         const float directional = HenyeyGreenstein(dot(-normalize(sunDirection), rayDirection), anisotropy);
-        const float phase = isotropy > 0.0 ? lerp(directional, 1.0 / (4.0 * 3.14159265), isotropy) : directional;
+        float phase = isotropy > 0.0 ? lerp(directional, 1.0 / (4.0 * 3.14159265), isotropy) : directional;
+
+        if(octaveDepth >= 0.0)
+        {
+            phase = MistOctavePhase(dot(-normalize(sunDirection), rayDirection), octaveDepth);
+        }
+
         light += sunRadiance * phase * sunVisibility;
     }
 
@@ -1008,15 +1257,22 @@ float3 AddSceneLights(float3 world, float3 rayDirection, float3 light)
 }
 
 // InScatteredBase: InScattered without the table Lights (the ambient, the sun with its isotropy, and the indirect fill).
-float3 InScatteredBase(float3 world, float3 rayDirection, float sunVisibility, float3 ambientRadiance, float isotropy, float indirect)
+float3 InScatteredBase(float3 world, float3 rayDirection, float sunVisibility, float3 ambientRadiance, float isotropy, float indirect,
+    float octaveDepth = -1.0)
 {
-    float3 light = ambientRadiance;
+    float3 light = octaveDepth >= 0.0 ? ambientRadiance * MistOctaveAmbient(octaveDepth) : ambientRadiance;
     sunVisibility *= SkyFrameCloudShadow(skyFrameInfoIndex, world);
 
     if(sunVisibility > 0.0)
     {
         const float directional = HenyeyGreenstein(dot(-normalize(sunDirection), rayDirection), anisotropy);
-        const float phase = isotropy > 0.0 ? lerp(directional, 1.0 / (4.0 * 3.14159265), isotropy) : directional;
+        float phase = isotropy > 0.0 ? lerp(directional, 1.0 / (4.0 * 3.14159265), isotropy) : directional;
+
+        if(octaveDepth >= 0.0)
+        {
+            phase = MistOctavePhase(dot(-normalize(sunDirection), rayDirection), octaveDepth);
+        }
+
         light += sunRadiance * phase * sunVisibility;
     }
 
@@ -1031,9 +1287,9 @@ float3 InScatteredBase(float3 world, float3 rayDirection, float sunVisibility, f
 // V1c-4: InScattered with the table Lights' term from the froxel local-light volume (FroxelLocalLightsFiltered) in place of the
 // per-sample loop; the ambient, sun and indirect terms are InScattered's own.
 float3 InScatteredFroxelLights(float3 world, float3 rayDirection, float sunVisibility, float3 ambientRadiance, float isotropy, float indirect,
-    float3 localLights)
+    float3 localLights, float octaveDepth = -1.0)
 {
-    return InScatteredBase(world, rayDirection, sunVisibility, ambientRadiance, isotropy, indirect) + localLights;
+    return InScatteredBase(world, rayDirection, sunVisibility, ambientRadiance, isotropy, indirect, octaveDepth) + localLights;
 }
 
 // A stable per-pixel offset in [0, 1), so sampling bands become fine noise that does not move (F4.2): every 4 x 4 block holds the 16
@@ -1877,6 +2133,26 @@ float3 MistAmbientShare(float t)
     return HazeDaylightAt(t).rgb;
 }
 
+// Matter MP3b (Josh's feedback #4): the AIR mist's ambient light at a camera distance. Its Ambient setting is a small fraction of the
+// environment (a few percent: open-air mist is lit mostly by the sun), so indoors, where the light cache's share R is the light that
+// the room's lit walls send, the mist outside a lamp's beam was black. Enclosed mist (R below 1) takes up to mistIndoorFill of the
+// light that arrives, fading out as the air opens (weight 1 - R): open air (R 1) and air beside sunlit surfaces (R above 1) keep the
+// Ambient setting exactly. `ambientRadiance` is Ambient x the environment, `environment` the environment itself.
+// AIR humidity H0 GM1 (MistLightingReference): the fill is off (mistIndoorFill 0), `ambient` is MistRenderSettings::ambientScale and the
+// environment is the light cache's reference (MistLightReference), so this is ambientScale times the mean light that arrives at the
+// sample, indoors and out (the march's albedo then makes it isotropic single scattering of that light).
+float3 MistAmbientLight(float3 ambientRadiance, float3 environment, float t)
+{
+    const float3 share = MistAmbientShare(t);
+
+    if(mistIndoorFill <= 0.0)
+    {
+        return ambientRadiance * share;
+    }
+
+    return environment * share * max(ambient, mistIndoorFill * saturate(1.0 - share));
+}
+
 // The same over the haze of [from, to), each part weighted by the light it sends to `from`. A long interval is cut into
 // pieces that grow with distance; a ray whose air is open all the way costs one lookup.
 static const uint HazeDaylightPieces = 8;
@@ -1963,12 +2239,29 @@ void AddHazeInterval(float from, float to, uint subintervals, float3 rayDirectio
     }
 }
 
+// AIR humidity H1: the billows' density factor at a march sample (AirMistBillowFactor with the air's turbulence there).
+float BillowFactor(AirRenderSample sample, float density, float3 world)
+{
+    Texture3D<float4> billowNoise = ResourceDescriptorHeap[NonUniformResourceIndex(billows.noiseIndex)];
+    const AirPathField path = Path();
+    const float3 position = world * path.field.inverseCellSize - float3(path.field.minimum);
+    float warmth;
+    const float turbulence = AirRenderTurbulence(path, position, warmth);
+    return AirMistBillowFactor(billowNoise, noiseSampler, billows, world, sample.velocity, density, extinction, turbulence, warmth);
+}
+
 // The simulated density at a march sample, with the detail as the march above applies it.
 float DetailedDensity(AirRenderSample sample, float density, float3 world)
 {
     if(detailEnabled == 0)
     {
         return density;
+    }
+
+    // AIR humidity H1: billows replace the Worley detail (and its curl and wisps).
+    if(billows.enabled != 0)
+    {
+        return density * BillowFactor(sample, density, world);
     }
 
     Texture3D<float> noise = ResourceDescriptorHeap[NonUniformResourceIndex(noiseIndex)];
@@ -2170,6 +2463,192 @@ void CSCountFogLights(uint thread : SV_GroupIndex)
         RWByteAddressBuffer output = ResourceDescriptorHeap[NonUniformResourceIndex(fogLightCountIndex)];
         output.Store(0, g_fogLightCount);
     }
+}
+
+// H0 GM3: CSMistLightShadows (the volume is described above MistSceneLightIncidence).
+float MistLightShadowDistance(float slice)
+{
+    return lightShadowNear * exp(slice * lightShadowLogPerSlice);
+}
+
+uint MistLightShadowHash(uint value)
+{
+    value ^= value >> 16;
+    value *= 0x7feb352du;
+    value ^= value >> 15;
+    value *= 0x846ca68bu;
+    value ^= value >> 16;
+    return value;
+}
+
+float MistLightShadowUnit(uint hash)
+{
+    return float(hash >> 8) * (1.0 / 16777216.0);
+}
+
+// Whether the segment from `origin` to `target` is clear of the scene (the mist's sun rays' conventions: cutouts solid, glass not in the
+// mask).
+bool MistLightShadowClear(float3 origin, float3 target)
+{
+    const float3 offset = target - origin;
+    const float distance = length(offset);
+
+    if(!(distance > MistLightShadowEndClearance))
+    {
+        return true;
+    }
+
+    RayDesc ray;
+    ray.Origin = origin;
+    ray.Direction = offset / distance;
+    ray.TMin = 0.001;
+    ray.TMax = distance - MistLightShadowEndClearance;
+    RayQuery<RAY_FLAG_FORCE_OPAQUE | RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH | RAY_FLAG_SKIP_PROCEDURAL_PRIMITIVES> query;
+    query.TraceRayInline(sceneTopLevel, RAY_FLAG_NONE, SCENE_RAY_MASK, ray);
+    query.Proceed();
+    return query.CommittedStatus() == COMMITTED_NOTHING;
+}
+
+// The previous frame's slots of the froxel that held a world point (all empty without one).
+uint4 MistLightShadowHistory(float3 world)
+{
+    if(lightShadowHistoryValid == 0)
+    {
+        return uint4(0, 0, 0, 0);
+    }
+
+    const float4 clip = mul(lightShadowPreviousWorldToClip, float4(world, 1.0));
+
+    if(!(clip.w > 0.0))
+    {
+        return uint4(0, 0, 0, 0);
+    }
+
+    const float2 uv = float2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+    const float distance = length(world - lightShadowPreviousCamera);
+    const float slice = log(max(distance, lightShadowPreviousNear) / lightShadowPreviousNear) * lightShadowPreviousSlicesPerLog;
+    const float3 coordinate = float3(uv * float2(lightShadowPreviousSize.xy), slice);
+
+    if(any(uv < 0.0) || any(uv >= 1.0) || !(slice < float(lightShadowPreviousSize.z)))
+    {
+        return uint4(0, 0, 0, 0);
+    }
+
+    Texture3D<uint4> previous = ResourceDescriptorHeap[NonUniformResourceIndex(lightShadowHistoryIndex)];
+    return previous.Load(int4(int3(coordinate), 0));
+}
+
+[numthreads(4, 4, 4)]
+void CSMistLightShadows(uint3 froxel : SV_DispatchThreadID)
+{
+    if(any(froxel >= lightShadowSize))
+    {
+        return;
+    }
+
+    const float2 centreUV = (float2(froxel.xy) + 0.5) / float2(lightShadowSize.xy);
+    const float3 centre = cameraPosition + FroxelRayDirection(centreUV) * MistLightShadowDistance(float(froxel.z) + 0.5);
+
+    // The strongest Lights at the froxel's centre (unshadowed luminance), strongest first.
+    uint lights[MistLightShadowSlots] = {MistLightShadowNone, MistLightShadowNone, MistLightShadowNone, MistLightShadowNone};
+    float strengths[MistLightShadowSlots] = {0.0, 0.0, 0.0, 0.0};
+    const uint count = min(sceneLightCount, 0xFFFFu);
+
+    for(uint index = 0; index < count; ++index)
+    {
+        const GPULight light = SceneLightLoad(sceneLightBufferIndex, index);
+
+        if(light.type == SCENE_LIGHT_DIRECTIONAL || light.type == SCENE_LIGHT_MESH)
+        {
+            continue;
+        }
+
+        float3 directionToLight;
+        const float strength = dot(EvaluateSceneLightIncidence(light, centre, directionToLight), float3(0.2126, 0.7152, 0.0722));
+
+        if(!(strength > strengths[MistLightShadowSlots - 1]))
+        {
+            continue;
+        }
+
+        lights[MistLightShadowSlots - 1] = index;
+        strengths[MistLightShadowSlots - 1] = strength;
+
+        [unroll]
+        for(uint slot = MistLightShadowSlots - 1; slot > 0; --slot)
+        {
+            if(strengths[slot] > strengths[slot - 1])
+            {
+                const uint lightIndex = lights[slot];
+                const float lightStrength = strengths[slot];
+                lights[slot] = lights[slot - 1];
+                strengths[slot] = strengths[slot - 1];
+                lights[slot - 1] = lightIndex;
+                strengths[slot - 1] = lightStrength;
+            }
+        }
+    }
+
+    const uint4 history = MistLightShadowHistory(centre);
+    const uint seed = MistLightShadowHash(froxel.x + lightShadowSize.x * (froxel.y + lightShadowSize.y * froxel.z) + 1u);
+    const float frame = float(lightShadowFrame % 4096u);
+    uint4 slots = uint4(0, 0, 0, 0);
+
+    [unroll]
+    for(uint slot = 0; slot < MistLightShadowSlots; ++slot)
+    {
+        if(lights[slot] == MistLightShadowNone)
+        {
+            continue;
+        }
+
+        const GPULight light = SceneLightLoad(sceneLightBufferIndex, lights[slot]);
+        float previous = -1.0;
+
+        [unroll]
+        for(uint stored = 0; stored < MistLightShadowSlots; ++stored)
+        {
+            if((history[stored] & 0xFFFFu) == lights[slot] + 1u)
+            {
+                previous = float(history[stored] >> 16) / 65535.0;
+            }
+        }
+
+        const uint rays = previous >= 0.0 ? 1u : MistLightShadowNewRays;
+        const float radius = SceneLightSourceRadius(light);
+        float clear = 0.0;
+
+        for(uint rayIndex = 0; rayIndex < rays; ++rayIndex)
+        {
+            // Each froxel walks the plastic constant's low-discrepancy sequences from its own start, per Light.
+            const uint lightSeed = MistLightShadowHash(seed + 7919u * slot);
+            const float step = frame * float(MistLightShadowNewRays) + float(rayIndex);
+            const float3 jitter = frac(float3(MistLightShadowUnit(lightSeed), MistLightShadowUnit(MistLightShadowHash(lightSeed + 1u)),
+                MistLightShadowUnit(MistLightShadowHash(lightSeed + 2u))) + step * float3(0.8191725134, 0.6710436067, 0.5497004779));
+            const float2 sphere = frac(float2(MistLightShadowUnit(MistLightShadowHash(lightSeed + 3u)),
+                MistLightShadowUnit(MistLightShadowHash(lightSeed + 4u))) + step * float2(0.7548776662, 0.5698402910));
+            const float3 origin = cameraPosition + FroxelRayDirection((float2(froxel.xy) + jitter.xy) / float2(lightShadowSize.xy)) *
+                MistLightShadowDistance(float(froxel.z) + jitter.z);
+            // A point on the Light's sphere (uniform over the sphere: the half facing the froxel is where its light leaves).
+            const float cosine = 1.0 - 2.0 * sphere.x;
+            const float sine = sqrt(saturate(1.0 - cosine * cosine));
+            const float angle = 6.28318531 * sphere.y;
+            const float3 target = light.position + radius * float3(sine * cos(angle), cosine, sine * sin(angle));
+            clear += MistLightShadowClear(origin, target) ? 1.0 : 0.0;
+        }
+
+        float visibility = clear / float(rays);
+
+        if(previous >= 0.0)
+        {
+            visibility = lerp(previous, visibility, MistLightShadowBlend);
+        }
+
+        slots[slot] = (lights[slot] + 1u) | (uint(saturate(visibility) * 65535.0 + 0.5) << 16);
+    }
+
+    RWTexture3D<uint4> output = ResourceDescriptorHeap[NonUniformResourceIndex(lightShadowIndex)];
+    output[froxel] = slots;
 }
 
 // One Light's near part at a point, per unit scattering coefficient: (1 - share) x its in-scattering toward rayDirection.
@@ -2474,9 +2953,10 @@ float3 HybridSceneLights(float2 uv, float t, float3 world, float3 rayDirection)
 
 // InScattered with the table Lights' term split (HybridSceneLights); the ambient, sun and indirect terms are InScattered's own.
 float3 InScatteredHybrid(float2 uv, float t, float3 world, float3 rayDirection, float sunVisibility, float3 ambientRadiance, float isotropy,
-    float indirect)
+    float indirect, float octaveDepth = -1.0)
 {
-    return InScatteredBase(world, rayDirection, sunVisibility, ambientRadiance, isotropy, indirect) + HybridSceneLights(uv, t, world, rayDirection);
+    return InScatteredBase(world, rayDirection, sunVisibility, ambientRadiance, isotropy, indirect, octaveDepth) +
+        HybridSceneLights(uv, t, world, rayDirection);
 }
 
 // AddHazeInterval with the haze lit through HazeLight's hybrid counterpart (each subinterval's middle, as there). A separate function, so
@@ -2779,7 +3259,7 @@ float FroxelIndirectFillAt(float3 position)
 
     if(!AirRenderCornersOpen(Path(), footprint))
     {
-        return AirRenderMistAndVelocity(Path(), Mist(), position, false, visibilityIndex).indirect;
+        return AirRenderMistAndVelocity(Path(), Mist(), Water(), position, false, visibilityIndex).indirect;
     }
 
     // AirRenderMistOpen's density: piece 0's values (every open corner inside the window is a whole cell), 0 outside the window, the
@@ -2867,7 +3347,7 @@ void CSFroxelIndirect(uint3 froxel : SV_DispatchThreadID)
     if(!empty)
     {
         fill = froxelIndirectFillOnly != 0 ? FroxelIndirectFillAt(position) :
-            AirRenderMistAndVelocity(Path(), Mist(), position, false, visibilityIndex).indirect;
+            AirRenderMistAndVelocity(Path(), Mist(), Water(), position, false, visibilityIndex).indirect;
     }
 
     const float indirect = isfinite(fill) ? saturate(fill) : 0.0;
@@ -2900,8 +3380,9 @@ float4 MarchAtmosphere(uint2 pixel, float2 clip, float3 direction, float sceneDi
     float transmittance = 1.0;
     float opticalDepth = 0.0;
     // The mist's ambient light (its Ambient setting) and the haze's own (AIR.4F.2d.3a: hazeAmbient), from one environment estimate.
-    const bool environmentNeeded = lightingEnabled != 0 && (ambient > 0.0 || (hazeEnabled != 0 && hazeAmbient > 0.0));
-    const float3 environment = environmentNeeded ? EnvironmentRadiance() : float3(0.0, 0.0, 0.0);
+    const bool environmentNeeded = lightingEnabled != 0 && (ambient > 0.0 || mistIndoorFill > 0.0 ||
+        (hazeEnabled != 0 && hazeAmbient > 0.0));
+    const float3 environment = environmentNeeded ? MistLightReference() : float3(0.0, 0.0, 0.0);
     const float3 ambientRadiance = ambient > 0.0 ? ambient * environment : float3(0.0, 0.0, 0.0);
     const float3 hazeAmbientRadiance = hazeEnabled != 0 && hazeAmbient > 0.0 ? hazeAmbient * environment : float3(0.0, 0.0, 0.0);
     // Where the haze-only tail starts: the camera, or where the mist march stopped.
@@ -3005,7 +3486,7 @@ float4 MarchAtmosphere(uint2 pixel, float2 clip, float3 direction, float sceneDi
                 }
                 else
                 {
-                    sample = AirRenderMistAndVelocity(Path(), Mist(), position, detailEnabled != 0,
+                    sample = AirRenderMistAndVelocity(Path(), Mist(), Water(), position, detailEnabled != 0,
                         lightingEnabled != 0 ? visibilityIndex : AirNoVisibility);
                 }
 
@@ -3052,17 +3533,19 @@ float4 MarchAtmosphere(uint2 pixel, float2 clip, float3 direction, float sceneDi
                                 sample.sunVisibility;
                             const float indirect = sunSource == SunFromFroxelLit || sunSource == SunFromFroxelLitLocal ?
                                 FroxelIndirectFiltered(uv, t) : sample.indirect;
-                            const float3 mistAmbient = ambientRadiance * MistAmbientShare(t);
+                            const float3 mistAmbient = MistAmbientLight(ambientRadiance, environment, t);
+                            const float octaveDepth = MistOctaveDepth(mistSigma, opticalDepth);
                             if(froxelLights)
                             {
                                 radiance += mistShare * mistScattering * InScatteredHybrid(uv, t, world, direction, sunVisibility,
-                                    mistAmbient, isotropy, indirect);
+                                    mistAmbient, isotropy, indirect, octaveDepth);
                             }
                             else
                             {
                                 radiance += mistShare * mistScattering * (sunSource == SunFromFroxelLitLocal ?
-                                    InScatteredFroxelLights(world, direction, sunVisibility, mistAmbient, isotropy, indirect, FroxelLocalLightsFiltered(uv, t)) :
-                                    InScattered(world, direction, sunVisibility, mistAmbient, isotropy, indirect));
+                                    InScatteredFroxelLights(world, direction, sunVisibility, mistAmbient, isotropy, indirect, FroxelLocalLightsFiltered(uv, t),
+                                        octaveDepth) :
+                                    InScattered(world, direction, sunVisibility, mistAmbient, isotropy, indirect, octaveDepth));
                             }
                         }
 
@@ -3153,14 +3636,16 @@ void RaymarchMist(uint3 thread, uint sunSource, bool renderVolume = false, bool 
         uint index = 0;
         // AIR.4F.2d.2: the optical depth crossed so far, for the multiple-scattering isotropy.
         float opticalDepth = 0.0;
-        // AIR.4F F4.3.1: the ambient radiance, once per ray.
+        // AIR.4F F4.3.1: the ambient radiance, once per ray. MP3b: and the environment (the enclosed mist's fill, MistAmbientLight).
         float3 ambientRadiance = float3(0.0, 0.0, 0.0);
+        float3 environment = float3(0.0, 0.0, 0.0);
         // Fog step 1: the window minimum's slot, for the render volume's texel addresses.
         const uint3 minimumSlot = AirSlotOf(field, field.minimum);
 
-        if(lightingEnabled != 0 && ambient > 0.0)
+        if(lightingEnabled != 0 && (ambient > 0.0 || mistIndoorFill > 0.0))
         {
-            ambientRadiance = ambient * EnvironmentRadiance();
+            environment = MistLightReference();
+            ambientRadiance = ambient > 0.0 ? ambient * environment : float3(0.0, 0.0, 0.0);
         }
 
         // Segment k covers [span.x + k * step, span.x + (k + 1) * step), the last one cut off at span.y (F4.2), so the segments cover
@@ -3208,7 +3693,7 @@ void RaymarchMist(uint3 thread, uint sunSource, bool renderVolume = false, bool 
             }
             else
             {
-                sample = AirRenderMistAndVelocity(Path(), Mist(), position, detailEnabled != 0,
+                sample = AirRenderMistAndVelocity(Path(), Mist(), Water(), position, detailEnabled != 0,
                     lightingEnabled != 0 ? visibilityIndex : AirNoVisibility);
             }
 
@@ -3218,7 +3703,12 @@ void RaymarchMist(uint3 thread, uint sunSource, bool renderVolume = false, bool 
             {
                 float density = mist.a;
 
-                if(detailEnabled != 0)
+                // AIR humidity H1: billows replace the Worley detail (and its curl and wisps).
+                if(detailEnabled != 0 && billows.enabled != 0)
+                {
+                    density *= BillowFactor(sample, density, cameraPosition + direction * t);
+                }
+                else if(detailEnabled != 0)
                 {
                     Texture3D<float> noise = ResourceDescriptorHeap[NonUniformResourceIndex(noiseIndex)];
                     float valueA;
@@ -3276,16 +3766,17 @@ void RaymarchMist(uint3 thread, uint sunSource, bool renderVolume = false, bool 
                     const float isotropy = ScatteringIsotropy(opticalDepth, dot(tintedAlbedo, float3(1.0, 1.0, 1.0) / 3.0));
                     const float sunVisibility = sunSource != SunFromCells ? FroxelSunVisibilityFrom(sunSource, uv, t) :
                         sample.sunVisibility;
-                    const float3 mistAmbient = ambientRadiance * MistAmbientShare(t);
+                    const float3 mistAmbient = MistAmbientLight(ambientRadiance, environment, t);
+                    const float octaveDepth = MistOctaveDepth(density * extinction, opticalDepth);
                     if(froxelLights)
                     {
                         color += transmittance * absorbed * tintedAlbedo * InScatteredHybrid(uv, t, world, direction, sunVisibility,
-                            mistAmbient, isotropy, sample.indirect);
+                            mistAmbient, isotropy, sample.indirect, octaveDepth);
                     }
                     else
                     {
                         color += transmittance * absorbed * tintedAlbedo * InScattered(world, direction, sunVisibility, mistAmbient,
-                            isotropy, sample.indirect);
+                            isotropy, sample.indirect, octaveDepth);
                     }
                 }
                 else
@@ -3590,7 +4081,7 @@ void CSFroxelMedium(uint3 froxel : SV_DispatchThreadID)
         // As the march: no mist outside the window or in a clear brick (CSOccupancy reaches a footprint's every corner).
         if(AirContains(field, cell) && occupancy.Load(BrickOf(cell) * 4) != 0)
         {
-            const AirRenderSample sample = AirRenderMistAndVelocity(Path(), Mist(), fieldPosition, detailEnabled != 0, visibilityIndex);
+            const AirRenderSample sample = AirRenderMistAndVelocity(Path(), Mist(), Water(), fieldPosition, detailEnabled != 0, visibilityIndex);
             const float mistWeight = NearWeight(distance, mistNearDistance, mistNearTransition);
             const float mistDensity = sample.mist.a > 0.0 ? DetailedDensity(sample, sample.mist.a, world) : 0.0;
             const float mistSigma = mistWeight * mistDensity * extinction;
@@ -3698,7 +4189,7 @@ void FroxelIntegrate(uint2 column, bool bounded)
                     if(froxelIntegrateCellVisibility == CellVisibilityLookup)
                     {
                         const float3 position = world * field.inverseCellSize - float3(field.minimum);
-                        visibility = AirRenderMistAndVelocity(Path(), Mist(), position, false, visibilityIndex).sunVisibility;
+                        visibility = AirRenderMistAndVelocity(Path(), Mist(), Water(), position, false, visibilityIndex).sunVisibility;
                     }
                     else if(froxelIntegrateCellVisibility == CellVisibilityVolume)
                     {
@@ -3889,7 +4380,7 @@ void RaymarchIntegrated(uint3 thread, bool bounded)
     float transmittance = integrated.a;
     // The haze beyond the froxel range, exactly as the march's tail (its optical depth so far for the isotropy).
     float opticalDepth = -log(max(transmittance, 1e-30));
-    const float3 environment = hazeEnabled != 0 && hazeAmbient > 0.0 ? EnvironmentRadiance() : float3(0.0, 0.0, 0.0);
+    const float3 environment = hazeEnabled != 0 && hazeAmbient > 0.0 ? MistLightReference() : float3(0.0, 0.0, 0.0);
     AddHazeInterval(FroxelDistanceOf(float(froxelSize.z)), rayEnd, HazeSubintervals, direction, hazeAmbient * environment, bounded, color,
         transmittance, opticalDepth);
 
@@ -4093,7 +4584,7 @@ void CSTransparentHazeVolume(uint3 froxel : SV_DispatchThreadID)
 
     // MarchAtmosphere's haze ambient (the mist's own ambient plays no part in the haze).
     const bool environmentNeeded = lightingEnabled != 0 && hazeEnabled != 0 && hazeAmbient > 0.0;
-    const float3 hazeAmbientRadiance = environmentNeeded ? hazeAmbient * EnvironmentRadiance() : float3(0.0, 0.0, 0.0);
+    const float3 hazeAmbientRadiance = environmentNeeded ? hazeAmbient * MistLightReference() : float3(0.0, 0.0, 0.0);
     float3 color = float3(0.0, 0.0, 0.0);
     float transmittance = 1.0;
     float opticalDepth = 0.0;
@@ -4207,8 +4698,9 @@ void TransparentAtmosphereVolume(uint3 group, uint slice, bool bounded, bool ren
 
     if(slice <= endSlice)
     {
-        const bool environmentNeeded = lightingEnabled != 0 && (ambient > 0.0 || (hazeEnabled != 0 && hazeAmbient > 0.0));
-        const float3 environment = environmentNeeded ? EnvironmentRadiance() : float3(0.0, 0.0, 0.0);
+        const bool environmentNeeded = lightingEnabled != 0 && (ambient > 0.0 || mistIndoorFill > 0.0 ||
+            (hazeEnabled != 0 && hazeAmbient > 0.0));
+        const float3 environment = environmentNeeded ? MistLightReference() : float3(0.0, 0.0, 0.0);
         const float3 ambientRadiance = ambient > 0.0 ? ambient * environment : float3(0.0, 0.0, 0.0);
         const float3 hazeAmbientRadiance = hazeEnabled != 0 && hazeAmbient > 0.0 ? hazeAmbient * environment : float3(0.0, 0.0, 0.0);
         const bool hazeLamps = hazeLampLighting != 0;
@@ -4283,7 +4775,7 @@ void TransparentAtmosphereVolume(uint3 group, uint slice, bool bounded, bool ren
                 }
                 else
                 {
-                    sample = AirRenderMistAndVelocity(Path(), Mist(), position, detailEnabled != 0,
+                    sample = AirRenderMistAndVelocity(Path(), Mist(), Water(), position, detailEnabled != 0,
                         lightingEnabled != 0 ? visibilityIndex : AirNoVisibility);
                 }
 
@@ -4320,17 +4812,18 @@ void TransparentAtmosphereVolume(uint3 group, uint slice, bool bounded, bool ren
 
                         if(mistShare > 0.0)
                         {
-                            const float3 mistAmbient = ambientRadiance * MistAmbientShare(t);
+                            const float3 mistAmbient = MistAmbientLight(ambientRadiance, environment, t);
+                            const float octaveDepth = MistOctaveDepth(mistSigma, opticalDepth);
 
                             if(froxelLights)
                             {
                                 radiance += mistShare * mistScattering * InScatteredHybrid(pixelUV, t, world, direction, sample.sunVisibility,
-                                    mistAmbient, isotropy, sample.indirect);
+                                    mistAmbient, isotropy, sample.indirect, octaveDepth);
                             }
                             else
                             {
                                 radiance += mistShare * mistScattering * InScattered(world, direction, sample.sunVisibility, mistAmbient,
-                                    isotropy, sample.indirect);
+                                    isotropy, sample.indirect, octaveDepth);
                             }
                         }
 

@@ -236,6 +236,7 @@ void GameSaveService::Finish(bool succeeded, const std::string& message)
     m_succeeded = succeeded;
     m_data = {};
     m_weatherSave.reset();
+    m_matterSave = false;
     m_outcome.reset();
     m_job = {};
 }
@@ -297,11 +298,33 @@ bool Engine::AdvanceGameSaves(FileSceneRuntime& runtime, const std::function<boo
         saves.m_data = m_gameRuntime.CaptureSave(runtime);
         saves.m_data.heldLevels = HeldLevels();
         saves.m_weatherSave = m_weather.BeginSaveState();
+        // Matter MP6: the Save volumes' particles, read back over the next frames.
+        saves.m_matterSave = BeginMatterSave();
+        saves.m_matterSaveFrames = 0;
         saves.m_captureMilliseconds = MillisecondsSince(begin);
         saves.m_stage = Stage::SavingWeather;
         [[fallthrough]];
     }
     case Stage::SavingWeather:
+        // Matter MP6: the particles' readback comes a few frames after the capture (the game goes on meanwhile: they are of a
+        // frame or two later than the rest). Past MatterSaveWaitFrames the game is saved without them.
+        if(saves.m_matterSave)
+        {
+            constexpr std::uint32_t MatterSaveWaitFrames = 30;
+
+            if(!TakeMatterSave(runtime, saves.m_data.matter))
+            {
+                if(++saves.m_matterSaveFrames < MatterSaveWaitFrames)
+                {
+                    break;
+                }
+
+                Log::Warning("The game '" + saves.m_slot + "' is saved without its Matter particles (they were not read back in time).");
+            }
+
+            saves.m_matterSave = false;
+        }
+
         if(saves.m_weatherSave && !Weather::WeatherSystem::IsSaveFinished(*saves.m_weatherSave))
         {
             break;
@@ -373,6 +396,7 @@ bool Engine::AdvanceGameSaves(FileSceneRuntime& runtime, const std::function<boo
         }
 
         const std::vector<std::byte> weather = std::move(saves.m_outcome->data.weather);
+        const std::vector<std::byte> matter = std::move(saves.m_outcome->data.matter);
         m_savedHeldLevels = std::move(saves.m_outcome->data.heldLevels);
         m_gameRuntime.SetNextSave(std::move(saves.m_outcome->data));
         const bool started = start(error);
@@ -394,6 +418,8 @@ bool Engine::AdvanceGameSaves(FileSceneRuntime& runtime, const std::function<boo
             }
         }
 
+        // Matter MP6: the Save volumes' particles go back once their substances are loaded and their volumes run.
+        LoadMatterSave(matter);
         saves.Finish(true, "Game '" + saves.m_slot + "' loaded.");
         break;
     }

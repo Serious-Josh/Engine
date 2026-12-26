@@ -2,6 +2,7 @@
 
 #include "assets/AcousticMaterial.h"
 
+#include "Editor/AssetPicker.h"
 #include "assets/AssetRecord.h"
 #include "assets/MaterialSavedRevision.h"
 #include "Scene/Transform.h"
@@ -219,9 +220,8 @@ private:
     void DrawSlotMaterialGrid(const SceneObjectInspectorView& object, const SceneMaterialSlotInspectorView& slot,
         const ProjectPaths& paths, const ProjectAssetRegistry& registry);
 
-    std::array<char, 128> m_materialSearch{};
-
-    std::vector<AssetRecord> m_materialChoices;
+    // Assets in any folder (D5): every registered material, flat, with search and narrow-to-folder.
+    AssetPicker m_materialList;
 
     std::optional<SceneObjectMetadata> m_materialPickerObject;
 

@@ -4,6 +4,156 @@ All notable changes will be documented in this file.
 The format of this changelog is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.9.0] - 2026-12-26
+
+### Added
+- **Editor**: When a material base an abledo texture, its base color swatch opens
+a picker with a None button that sets the tint to white, so the texture shows as
+it is. (1, 1, 1) performed this before, but this makes it a bit more clear.
+- **Editor**: Asset Browser type filter and project-wide search.
+- **Editor**: Scripts can be renamed and moved from the Asset Browser.
+- **Editor**: "Clean up missing assets..." removes stray .meta files and Missing
+records, only after you confirm, and keeps a backup.
+- **Editor**: Per-mesh UV tiling: each material slot in the Mesh tab has a default
+tiling/offset (saved in the mesh's .meta), and the Inspector's new "UV Tiling"
+section overrides it per object and per solot, with a reset arrow and undo. Build
+Game and Local Level stand-ins include the tiled objects.
+- **Editor**: Engine Cube and Sphere objects have "UVs follow object size" (on by
+default) and "Texture size (m)" (default 1), so scaled primitives tile at real-world
+size.
+- **Editor**: Tools > Migrate UV Tiling... moves old material tiling onto scene objects
+(undoable, with file backups).
+- **Editor**: Substance asset tab with a full studio preview (rate, size, spread,
+crosswind, temperatures), Matter Inspector sections with live counters, Matter
+Emitter viewport icons, Matter Draw Modes (count, overdraw, tier, activity, collision,
+embers), and a Budgets panel that warns at 80% and counts refused spawns. Matter runs
+in Edit mode and follows Pause.
+- **Editor**: Ctrl+right-click in the viewport opens a Create menu with the same
+entries as the Hierarchy's "+" menu. The new object is placed on the first surface
+under the cursor: primitives rest on it, lights go 0.5 m above it, and cameras go at
+eye height.
+- **Assets**: Assets in any folder. Materials, meshes, textures, decal and acoustic
+materials, scenes, and scripts can live anywhere in the project except Engine's own
+folders.
+- **Assets**: A .meta sidecar file beside ever asset holds its GUID and import settings
+(hidden in the Editor). The first open of an existing project migrates it once, adding
+.meta files and keeping backups under Cahce/AssetMeta.
+- **Assets**: The project is scanned on open, and files moved, renamed, or added outside
+the Editor are tracked live. A file moved with the Editor closed and without its .meta
+relinks automatically when exactly one file has identical contents.
+- **Matter**: A GPU particle system for physical substances, sharing one particle pool
+(Project Settings > Matter > Global particle pool, 64k to 1M, default 262,144, with
+its GPU memory shown) with per-volume and per-emitter caps up to the pool size and
+importance eviction (off screen first, glowing particles kept). It runs only when
+a Matter Volume exists.
+- **Matter**: Substance asset with physical presets (water, ice, dust, soot, sand/grit,
+ember, ash, spark, steam, and more), convering density, shape and drag, phase changes,
+burning, lift, aerosol size, and look, including non-physical "Readability" and
+"Background contrast" sliders (0 by default) that keep small particles and rain
+visible, and "Glow brightness" (1 = physical by default) that brightens embers
+and spark glow and the light they cast.
+- **Matter**: Matter Volume and Matter Emitter components (point, box, and sphere
+emitters) with radius range, aerosol mass rate (mg/s), a cloud density limit so still
+air settles into a steady haze, two-way air coupling, air heating, fold and fade
+distances, and "Evict oldest at cap" (replace the oldest particles instead of refusing
+new ones). A Matter Surface component sets a surface temperature for condensation.
+- **Matter**: Particle physics: drag from the Stokes to the Newton regime with shape
+factors, buoyancy, turbulence, and substeps; evaporation, freezing, melting, and
+cooling; embers burn to ash and sparks burn out. Particles collide with the scene
+and bounce, stick, slide, drip, or shatter into splashes. Volumes run at lower rates
+when small or off screen, and distant emitters spawn clusters.
+- **Matter**: AIR coupling: particles ride AIR's wind; fine aerosols fold into AIR
+mist and unfold back into droplets where mist is dense, with glint motes in litmist;
+two-way emitters push and heat the air, and steam travels as puffs that fold into mist.
+- **Matter**: Particle rendering: lit sprites with indoor fill light, streaks from
+each particle's own velocity, flakes, blackbody glow, and a minimum on-screen size.
+Under DLSS/Ray Reconstruction, particles draw after upscaling so small grains survive,
+and particles behind glass draw before it so glass refracts them. Up to 64 clustered
+ember lights light the scene in every lighting mode.
+- **Matter**: Surface effects in game sessions: dust, soot, wetness, snow, and ice
+deposit into accumulation, with scorch marks and drip trails; wind lifts settled
+dust and snow; condensation and beading on cold surfaces.
+- **Matter**: Impact audio: impacts are grouped into 2 m cells to drive FMOD loops,
+plus one-shots for the biggest hits (placeholder events; sound banks still needed).
+- **Weather**: Camera-following rain and snow from the Weather Field (or an authored
+volume), with realistic drop sizes and fall speeds and wet snow near 0 °C. A shelter
+grid keeps rain out of rooms and leaves dry bands under overhangs, and rain splashes,
+wet surfaces, makes sound, and snow settles.
+- **Scripting**: AngelScript Matter API: Matter.SpawnBurst, SetEmitterRate,
+SetVolumeEnabled, EmitFromImpact, GetVolumeCount, and OnMatterImpact.
+- **AIR**: Water in the air: AIR tracks water vapor and liquid water, with condensation,
+evaporation, and latent heat. The Air environment gains Humidity / Relative humidity,
+liquid water renders as white fog, and Matter water substances and Mist Emitters (new
+Substance slot, Water phase) feed it. New relative humidity, dew point, and liquid water
+overlays.
+- **AIR**: Surface condensation: cold surfaces (Matter Surface, with a new Thermal mass
+setting) collect a water film that becomes wetness in game sessions, and wet surfaces
+dry by evaporation. New Surface temperature and Condensing overlays.
+- **AIR**: Billows detail mode for AIR mist: dense stream breaks into lobes while thin
+haze stays soft.
+- **Sky**: Directional Lights have a new "Celestial Body" section in the Inspector, with
+Affects Atmosphere, Angular Diameter, and surface and glow settings. Suns can be up to 20°
+in radius, and a sun larger than 1° lights the sky from its whole disk, so a setting sun
+fades smoothly.
+- **Sky**: Sun and moon surface textures, with Limb Darkening, Rotation, Spin, and flipbook
+animation. Disk brightness is normalized, so scene lighting is unchagned. Build Game includes
+these textures.
+- **Sky**: Sun glow, with Glow Intensity, Radius, Falloff, and an optional Glow Texture. The
+glow shows around the disk and adds light to the scene through the sky.
+- **Sky**: Custom Planet sky has a Sky Color picker (Linear sRGB, Display P3, or Rec.2020)
+and Thickness, which sets the air's color for you.
+
+### Removed
+- **Path Tracing**: The opt-in expiramental wavefront path added in 0.7.0. The
+original path is the only one again, since it ultimately measured faster.
+
+### Changed
+- **Assets**: Assets.registry.json is now a rebuildable cache (registry schema 12).
+- **Assets**: Missing assets keep their references and show "Missing: <name>" until
+the file returns. Before, they were unregistered and every reference to them was
+cleared.
+- **Editor**: One shared picker for texture slots, material slots, decal and acoustic
+materials, and scripts. It lists every asset of that type from every folder, with search,
+a Folder column, and an option to narrow to one folder.
+- **Editor**: Mesh import goes to the folder you drop on, and Visual Materials can be
+created in any folder. The rule that materials must stay in the Materials folder is gone.
+- **Editor**: Every Inspector-style panel (the Inspector, asset tabs, Project seettings,
+Build Game, and Rendering Settings) now uses the material inspector's layout: labels in a
+left column, volues stretched to fill the panel.
+- **Editor**: Text no longer runs off panels. Long labels, names, paths, button text,
+headers, and dropdown values end in "..." and show the full text on hover.
+- **Path Tracing**: Direct light sampling now loads each light's data at the same time as
+its index lookup, instead of after it. Same image; about 0.3 ms faster in test scenes.
+- **Path Tracing**: Paths that start on a diffuse surface now reach the SHaRC radiance cache
+at the first bounce hit instead of tracing a second bounce. Glossy and mirror-like surfaces
+still trace both bounces. About 0.9-1.2 ms faster in tests scenes; the image is about 0.5%-1%
+brighter, with slightly less noise.
+- **Materials**: UV tiling and offset moved off materials and onto meshes and objects. Materials
+no longer have Tiling/Offset; tiling values in older .material files still render and show
+as a read-oly legacy row.
+- **AIR**: Air Motor status shows how many air cells a motor drives, and warms when it drives
+none.
+- **AIR**: The AIR window shows "Buoyancy:active" only when buoyancy is actually applied, and
+greys out Ambient wind and gust controls on a Local Level whose wind override is off.
+- **AIR**: Mist lighting: ambient light comes from an absolute light cache, so mist looks the
+same indoors and out, with a new Ambient multiplier. A new "Multiple scattering" setting adds
+multiple-scattering octabes, and lamps cast shadows in mist on Path Tracing frames.
+- **Streaming**: Matter joins the level reveal gate, and particles fold into mist or die when
+their level unloads. Matter Volumes are per session by default, with a per-volume Save option
+(save format 4; older saves still load).
+- **Sky**: The sky's Ozone section is now "Abosrber", with any Absorbed Color and Density, in
+every sky model.
+
+### Fixed
+- Ctrl+S on an asset tab tried to save the level and showed the "finish pending edits" popup.
+It now saves the tab in front: the level on the Level tab, the material, or substance on its tab.
+- Heated air only rose when a heated mist emitter warmed it. Buoyancy now applies whenever
+any heat source warms the air.
+- Thin Direcitonal and Cylinder Air Motors could miss every air cell and silently do nothing.
+Motors now push each cell by how much of it they cover, so small motors always work (large
+motors push about 2% more at their edges).
+- The part of a sun or moon disk below the horizon now hides behind the planet.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added

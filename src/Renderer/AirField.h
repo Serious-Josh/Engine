@@ -184,8 +184,44 @@ struct AirMistSettings
     // AIR.4F.2d.4 Stage 2b.1 (diagnostic): 0 chooses the transport substeps adaptively (1 to 4, from the largest Courant number); 1 to 4
     // forces that many.
     std::uint32_t forcedSubsteps = 0;
+    // AIR humidity H2 (decision HD6 a): the field also carries water vapour and liquid water (AirHumidity.hlsli), allocated with the mist
+    // (16 MiB more at 128 x 64 x 128) and condensed and evaporated after each mist step (AirMist.hlsl CSHumidityStep). Off here (exact
+    // suites); the Engine turns it on from the scene's air environment, unless ENGINE_AIR_HUMIDITY=0.
+    bool humidity = false;
+    // AIR humidity H3 (RC_Brief_H3_H4.md): the surface skin (AirSurfaceSkin.hlsl): solid faces beside the air keep a temperature and
+    // take water from it (only with humidity). Off here (exact suites); the Engine turns it on with humidity unless
+    // ENGINE_AIR_SURFACE_SKIN=0. skinCondense: the faces take vapour and droplets (cleared by ENGINE_MATTER_LEGACY_CONDENSE=1, which
+    // brings back Matter's own condensation rule; the skin then only exchanges heat).
+    bool surfaceSkin = false;
+    bool skinCondense = true;
+    // AIR humidity H4: the faces evaporate their film back into the air and, with deposits, dry Matter's wetness (cleared by
+    // ENGINE_AIR_SURFACE_EVAP=0: condensation only, as H3).
+    bool skinEvaporate = true;
 
     bool operator==(const AirMistSettings&) const = default;
+};
+
+// AIR humidity H3: a Matter Surface's world box for the skin (AirSurfaceSkin.hlsl): the faces in it are held at `kelvin` with the
+// given thermal mass (J/m^2 K).
+struct AirSkinBox
+{
+    Vector3 minimum{0.0f, 0.0f, 0.0f};
+    Vector3 maximum{0.0f, 0.0f, 0.0f};
+    float kelvin = 293.15f;
+    float thermalMass = 200000.0f;
+};
+
+// AIR humidity H4: Matter's accumulation volume for the skin's drying (its pool and hash SRVs, longest probe, hash mask; UINT32_MAX
+// pool: none).
+struct AirSkinWetness
+{
+    std::uint32_t pool = UINT32_MAX;
+    std::uint32_t hash = UINT32_MAX;
+    std::uint32_t probe = 0;
+    std::uint32_t mask = 0;
+    // The grams one byte of the water substance's wetness holds on a 6.25 cm voxel (0: no water substance): the skin lists its film
+    // and its drying demand only once they reach it (at least SkinDepositGrams), so Matter's whole-byte rounding never makes lumps.
+    float gramsPerByte = 0.0f;
 };
 
 // AIR.4F: the mist's read-only views, for its consumers. Each piece's buffer holds one float4 per cell in the velocity layout:
@@ -196,6 +232,27 @@ struct AirMistBinding
     std::uint32_t piece0Index = 0;
     std::uint32_t piece1Index = 0;
     std::uint32_t generation = 0;
+    // AIR humidity H2: each piece's humidity words (AirHumidity.hlsli: excess vapour, liquid water), UINT32_MAX without humidity; and the
+    // ambient air they are relative to (kelvin, g/m^3 of vapour), for the renderer and the overlays.
+    std::uint32_t humidity0Index = UINT32_MAX;
+    std::uint32_t humidity1Index = UINT32_MAX;
+    float ambientTemperature = 293.15f;
+    float ambientVaporDensity = 0.0f;
+    // AIR humidity H3: each piece's skin words (AirHumidity.hlsli AirSkin*) and the deposit list (writable: Matter takes the deposits
+    // and zeroes its count), UINT32_MAX without the skin.
+    std::uint32_t skin0Index = UINT32_MAX;
+    std::uint32_t skin1Index = UINT32_MAX;
+    std::uint32_t skinListIndex = UINT32_MAX;
+    // Nonzero while the skin condenses and lists deposits (AirFrameRequest::skinDeposits): Matter then takes them every frame.
+    std::uint32_t skinDeposits = 0;
+};
+
+// AIR humidity H2: what an emitter adds (AirMist.hlsl EmitterTarget*): mist, or water vapour or liquid water into the humidity.
+enum class MistEmitterTarget : std::uint32_t
+{
+    Mist = 0,
+    Vapor = 1,
+    Liquid = 2
 };
 
 // AIR.4F F2: one Mist Emitter of the frame, in world space. Built by the Engine from a MistEmitterComponent and its object's presented
@@ -227,6 +284,11 @@ struct MistEmitterInstance
     Vector3 color{1.0f, 1.0f, 1.0f};
     // AIR.4F F4.5.1b: ΔT in kelvin that the air inside the shape approaches (0: no heating).
     float temperature = 0.0f;
+    // AIR humidity H2 (decision HD5 a): what it emits. Mist as before; from a water substance, vapour or liquid water, its rates then in
+    // water (densityRate g/m^3 per second, massRate g/s, targetDensity g/m^3). `colorWorking`: `color` is already in the working space
+    // (a substance's fold color), not the picker's Rec.709.
+    MistEmitterTarget target = MistEmitterTarget::Mist;
+    bool colorWorking = false;
     // Identifies the emitter in the status read back to the CPU (AirField::GetMistEmitterStatus); not part of the simulation.
     std::uint64_t tag = 0;
 };
@@ -256,6 +318,9 @@ struct GpuMistEmitter
     float replenishment = 0.0f;
     float edgeSoftness = 0.0f;
     float fillHeight = 0.0f;
+    // AIR humidity H2: MistEmitterTarget.
+    std::uint32_t target = 0;
+    float targetPadding[3] = {0.0f, 0.0f, 0.0f};
 };
 
 // AIR.4E.4 (experimental; an Editor session setting, off by default, never saved): the pressure projection. After each solver step and
@@ -470,6 +535,18 @@ struct AirFrameRequest
     AirPressureRequest pressure;
     // AIR.4F.3 F1a: the moving-solid geometry overlay (diagnostic, off by default).
     AirMovingSolidRequest movingSolids;
+    // Matter MP3a (MD21): the descriptor of Matter's AIR source buffer (UINT32_MAX: none), applied to the mist once a frame while mist
+    // steps (MatterSystem::AirSourceIndex). The Renderer sets it only when a Matter emitter makes aerosols.
+    std::uint32_t matterSources = UINT32_MAX;
+    // AIR fix A: whether those sources can carry heat (a Matter emitter with air heating, or two-way particles exchanging heat). Such
+    // a frame may make ΔT non-zero, so it keeps buoyancy on and starts a heat epoch, as a heating mist emitter does.
+    bool matterHeating = false;
+    // AIR humidity H3: the Matter Surfaces' boxes (the first MaximumSkinBoxes), and whether the skin lists its film as deposits for
+    // Matter (the Renderer sets it in a game session whose Matter frame has a water substance to receive them).
+    std::vector<AirSkinBox> skinBoxes;
+    bool skinDeposits = false;
+    // AIR humidity H4: the wetness the skin dries while it lists deposits.
+    AirSkinWetness skinWetness;
 };
 
 class AirField
@@ -496,6 +573,16 @@ public:
     static constexpr std::uint32_t LocalRecoveryCycles = 1;
     static constexpr std::uint32_t MaximumMotors = 64;
     static constexpr std::uint32_t MaximumMistEmitters = 32;
+    // AIR humidity H3: the skin's Matter Surface boxes (Matter's own cap, MatterReference::TemperatureBoxes), and the film (g) listed
+    // as one deposit.
+    static constexpr std::uint32_t MaximumSkinBoxes = 64;
+    // AIR humidity H3: ENGINE_AIR_SURFACE_SKIN (anything but 0 allows the skin) and ENGINE_MATTER_LEGACY_CONDENSE (1: Matter's own
+    // condensation rule instead of the skin's), read once.
+    static bool SurfaceSkinAllowedByEnvironment();
+    static bool LegacyCondenseByEnvironment();
+    // AIR humidity H4: ENGINE_AIR_SURFACE_EVAP (anything but 0: the skin evaporates films and dries Matter's wetness), read once.
+    static bool SurfaceEvaporationByEnvironment();
+    static constexpr float SkinDepositGrams = 0.002f;
     // AIR.4F.3 F1a: the overlay's solids per frame (the first by object ID; the rest are not carved, counted in truncatedFrames), the
     // dirty boxes one update dispatches (AirMovingSolids.hlsl), and the dirty share of the window above which one update covers the
     // whole window instead (still only pieces and face connections).
@@ -677,6 +764,13 @@ public:
         return m_warmAirPossible;
     }
 
+    // AIR fix A (4): whether the latest projected step applied buoyancy (a non-zero face impulse). Buoyancy configured on but idle (no
+    // warm air possible) reads false.
+    bool WasLastStepBuoyant() const noexcept
+    {
+        return m_lastStepBuoyant;
+    }
+
     std::uint32_t GetRecoveryQuietFrames() const noexcept
     {
         return m_recoveryQuietFrames;
@@ -752,6 +846,37 @@ private:
     {
         return {&m_mist[0], &m_mist[1], &m_mistPiece1[0], &m_mistPiece1[1]};
     }
+
+    // AIR humidity H2: the four humidity buffers (as MistBuffers), allocated only while humidity is on; empty otherwise.
+    std::vector<Buffer*> HumidityBuffers() noexcept
+    {
+        if(!m_humidityAllocated)
+        {
+            return {};
+        }
+
+        return {&m_humidity[0], &m_humidity[1], &m_humidityPiece1[0], &m_humidityPiece1[1]};
+    }
+
+    // AIR humidity H3: the skin words of each piece and the deposit list, allocated with the humidity.
+    std::vector<Buffer*> SkinBuffers() noexcept
+    {
+        if(!m_humidityAllocated)
+        {
+            return {};
+        }
+
+        return {&m_skin[0], &m_skin[1], &m_skinList};
+    }
+
+    // CSSurfaceSkin over every cell after CSHumidityStep, while the skin is on.
+    bool RecordSkinStep(ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const AirFieldBinding& next,
+        const AirMistSettings& mist, std::uint32_t written);
+
+    bool AllocateHumidity(const AirFieldSettings& settings);
+    void RetireHumidity(std::uint64_t fence);
+    // CSHumidityStep over every cell after a mist step (the step's new humidity and the latest velocity, whose ΔT it heats or cools).
+    bool RecordHumidityStep(ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const AirFieldBinding& next);
 
     bool AllocateMist(const AirFieldSettings& settings);
     void RetireMist(std::uint64_t fence);
@@ -924,6 +1049,17 @@ private:
     // AIR.4F F2 emission: CSMistEmit per emitter, CSMistEmitterStatus once a frame.
     ComputePipeline m_mistEmitPipeline;
     ComputePipeline m_mistEmitterStatusPipeline;
+    // Matter MP3a: CSMistSource, once a frame while Matter makes aerosols.
+    ComputePipeline m_mistSourcePipeline;
+    // AIR humidity H2: condensation, evaporation and latent heat, once per mist step while humidity is on.
+    ComputePipeline m_humidityStepPipeline;
+    // AIR humidity H3: CSSurfaceSkin, once per mist step while the skin is on; this frame's boxes and deposit setting.
+    ComputePipeline m_skinPipeline;
+    std::vector<AirSkinBox> m_frameSkinBoxes;
+    bool m_frameSkinDeposits = false;
+    AirSkinWetness m_frameSkinWetness;
+    std::uint32_t m_frameMatterSources = UINT32_MAX;
+    static constexpr std::uint32_t MatterSourceSlots = 8192;
     // AIR.4F.2b: the Point passes, two per Point emitter and step.
     ComputePipeline m_mistPointSumPipeline;
     ComputePipeline m_mistPointDepositPipeline;
@@ -959,6 +1095,23 @@ private:
     std::vector<std::uint64_t> m_frameEmitterTags;
     Buffer m_mist[2];
     Buffer m_mistPiece1[2];
+    // AIR humidity H2: the humidity pairs (one uint per cell, AirHumidity.hlsli), current as the mist's pair (m_mistCurrent); the
+    // ambient vapour density (g/m^3) and temperature (K) the step's microphysics uses, and its relaxation time.
+    Buffer m_humidity[2];
+    Buffer m_humidityPiece1[2];
+    bool m_humidityAllocated = false;
+    bool m_humidityClearPending = false;
+    float m_ambientVaporDensity = 0.0f;
+    float m_ambientTemperature = 293.15f;
+    float m_humidityRelaxationTime = 30.0f;
+    std::uint64_t m_humiditySteps = 0;
+    // AIR humidity H3: the skin words (four uints per cell per piece) and the deposit list; a reset uninitializes every skin word at the
+    // next skin step (new storage, a recentre, a rebuild, a mist clear); the steps' seed for the film's rounding.
+    Buffer m_skin[2];
+    Buffer m_skinList;
+    bool m_skinResetPending = true;
+    std::uint32_t m_skinSeed = 0;
+    std::uint64_t m_skinSteps = 0;
     // The buffer of each mist pair holding the latest mist; a mist step writes the other one, then they swap.
     std::uint32_t m_mistCurrent = 0;
     bool m_mistAllocated = false;
@@ -1021,6 +1174,11 @@ private:
     std::uint64_t m_heatEpoch = 0;
     // Item 1: whether any piece may hold a non-zero ΔT.
     bool m_warmAirPossible = false;
+    // AIR fix A (3): a readback that finds warm air sets m_warmAirPossible again, whatever put the heat there. Verification turns it off
+    // (with AirFrameRequest::matterHeating false) to reproduce the field before the fix.
+    bool m_activitySetsWarmAir = true;
+    // AIR fix A (4): WasLastStepBuoyant.
+    bool m_lastStepBuoyant = false;
     // Item 2.
     bool m_dormant = false;
     // Mist-only stepping: unpaused mist is the only thing stirring the air, and DormantQuietFrames readbacks since anything else last
@@ -1120,6 +1278,8 @@ private:
     // AIR.4F.2b: Point passes recorded (sums and deposits). AIR.4F.2c: shared Volume passes recorded.
     std::uint64_t m_pointDispatches = 0;
     std::uint64_t m_volumeDispatches = 0;
+    // Matter MP3a: CSMistSource passes recorded.
+    std::uint64_t m_matterSourceDispatches = 0;
     // AIR.4F.2d.4 Stage 2a: mist steps transported conservatively.
     std::uint64_t m_conservativeMistSteps = 0;
 };

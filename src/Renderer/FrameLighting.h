@@ -49,6 +49,11 @@ struct FrameLighting
     // Its light at the camera (render units, through the air): the moon's disk.
     Vector3 moonGroundIrradiance{0.0f, 0.0f, 0.0f};
 
+    // Custom sky SK-1/SK-2: the sun owner's and the moon's celestial-body look (surface texture, limb darkening, spin, flipbook,
+    // glow). Defaults (today's disk, no glow) without a captured owner or moon.
+    ResolvedCelestialBody sunCelestial;
+    ResolvedCelestialBody moonCelestial;
+
     // The scene light table (many-light M2: uploaded to SceneLightBuffer and read by every scene-light consumer).
     SceneLightTable table{};
 

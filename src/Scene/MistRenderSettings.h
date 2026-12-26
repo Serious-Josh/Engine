@@ -8,6 +8,16 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
+
+// AIR humidity H1: how the mist's small-scale detail is made. Worley: the flow-advected Worley multiply (with the optional curl warp and
+// wisps), every scene's detail before H1. Billows: cloud-style erosion of the mist's thin edges by the sky's billowy detail noise,
+// stronger where the air turns (EditorMist.hlsl, AirMistBillowFactor); cores keep their density.
+enum class MistDetailMode : std::uint8_t
+{
+    Worley = 0,
+    Billows = 1,
+};
 
 struct MistRenderSettings
 {
@@ -28,12 +38,30 @@ struct MistRenderSettings
     static constexpr float MaximumNearDistance = 1000.0f;
     static constexpr float MinimumNearTransition = 0.1f;
     static constexpr float MaximumNearTransition = 1000.0f;
+    // AIR humidity H0: the ambient multiplier's range.
+    static constexpr float MaximumAmbientScale = 4.0f;
+    // AIR humidity H1: the billow noise tile's range in metres.
+    static constexpr float MinimumBillowScale = 0.5f;
+    static constexpr float MaximumBillowScale = 16.0f;
+    // AIR humidity H2: the liquid water's droplet radius range in micrometres.
+    static constexpr float MinimumDropletSize = 1.0f;
+    static constexpr float MaximumDropletSize = 100.0f;
 
     float opacity = 1.0f;
 
     bool detail = true;
     float detailStrength = 0.5f;
     float detailScale = 4.0f;
+    // AIR humidity H1: the detail's kind. A new MistRenderSettings (a new scene's mist) is Billows; a saved block without the key loads as
+    // Worley, so existing scenes keep their look (SceneSerializer, CookedScene). billowStrength is the erosion where the air turns
+    // fastest, billowStill the erosion in still air (both 0 to 1), billowScale the billow tile in metres.
+    MistDetailMode detailMode = MistDetailMode::Billows;
+    float billowStrength = 1.0f;
+    float billowStill = 0.15f;
+    float billowScale = 0.75f;
+    // AIR humidity H2: the effective radius (micrometres) of the AIR field's liquid water droplets. The water draws as white mist of
+    // extinction 3 LWC / (rho_w r_eff) (EditorMistPass, AirMistRender.hlsli).
+    float dropletSize = 10.0f;
 
     bool curl = false;
     float curlStrength = 0.4f;
@@ -58,6 +86,12 @@ struct MistRenderSettings
     // multiple-scattering strength (0 to 1; 0 is single scattering as before).
     std::array<float, 3> scatteringTint{1.0f, 1.0f, 1.0f};
     float multipleScattering = 0.0f;
+    // AIR humidity H0 (Renderer/Passes/MistLightingModel.h): ambientScale multiplies the mean light that arrives at the mist (the haze
+    // light cache's: sky and bounced light, indoors and out; 1 is physical), and multipleScatteringOctaves is the strength of the mist's
+    // three scattering octaves (0 to 1; 0 is single scattering). They replace `ambient` and `multipleScattering`, which keep their earlier
+    // meaning and are used only with ENGINE_MIST_AMBIENT_LEGACY=1 and ENGINE_MIST_MULTISCATTER=0 respectively.
+    float ambientScale = 1.0f;
+    float multipleScatteringOctaves = 1.0f;
     // AIR.4F.2d.3e: the indirect scattering strength (0 to 1; 0 is none, as before): the share of the sunlight that sunlit mist nearby
     // scatters toward shadowed mist which that mist receives. 1 is the full single-bounce estimate; it lights only shadowed mist.
     float indirectScattering = 0.0f;
@@ -80,6 +114,15 @@ inline MistRenderSettings SanitizeMistRenderSettings(MistRenderSettings settings
     bound(settings.opacity, defaults.opacity, 0.0f, MistRenderSettings::MaximumOpacity);
     bound(settings.detailStrength, defaults.detailStrength, 0.0f, 1.0f);
     bound(settings.detailScale, defaults.detailScale, MistRenderSettings::MinimumDetailScale, MistRenderSettings::MaximumDetailScale);
+    bound(settings.billowStrength, defaults.billowStrength, 0.0f, 1.0f);
+    bound(settings.billowStill, defaults.billowStill, 0.0f, 1.0f);
+    bound(settings.billowScale, defaults.billowScale, MistRenderSettings::MinimumBillowScale, MistRenderSettings::MaximumBillowScale);
+    bound(settings.dropletSize, defaults.dropletSize, MistRenderSettings::MinimumDropletSize, MistRenderSettings::MaximumDropletSize);
+
+    if(settings.detailMode != MistDetailMode::Worley && settings.detailMode != MistDetailMode::Billows)
+    {
+        settings.detailMode = MistDetailMode::Worley;
+    }
     bound(settings.curlStrength, defaults.curlStrength, 0.0f, MistRenderSettings::MaximumCurlStrength);
     bound(settings.curlScale, defaults.curlScale, MistRenderSettings::MinimumCurlScale, MistRenderSettings::MaximumCurlScale);
     bound(settings.curlFlow, defaults.curlFlow, 0.0f, 1.0f);
@@ -96,6 +139,8 @@ inline MistRenderSettings SanitizeMistRenderSettings(MistRenderSettings settings
     }
 
     bound(settings.multipleScattering, defaults.multipleScattering, 0.0f, 1.0f);
+    bound(settings.ambientScale, defaults.ambientScale, 0.0f, MistRenderSettings::MaximumAmbientScale);
+    bound(settings.multipleScatteringOctaves, defaults.multipleScatteringOctaves, 0.0f, 1.0f);
     bound(settings.indirectScattering, defaults.indirectScattering, 0.0f, 1.0f);
     bound(settings.nearDistance, defaults.nearDistance, 0.0f, MistRenderSettings::MaximumNearDistance);
     bound(settings.nearTransition, defaults.nearTransition, MistRenderSettings::MinimumNearTransition, MistRenderSettings::MaximumNearTransition);

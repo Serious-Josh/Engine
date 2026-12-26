@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/InspectorNumericDrag.h"
 #include "Editor/GenericComponentDrawer.h"
 #include "Scene/SceneEcsComponents.h"
@@ -172,7 +173,7 @@ void Editor::DrawObjectCharacterControllerControls(IDemoScene& scene)
 
         if(!m_controllerEditStatus.empty())
         {
-            ImGui::TextWrapped("%s", m_controllerEditStatus.c_str());
+            InspectorLayout::TextLine("%s", m_controllerEditStatus.c_str());
         }
 
         return;
@@ -182,11 +183,11 @@ void Editor::DrawObjectCharacterControllerControls(IDemoScene& scene)
     ImGui::PushID(selection->objectID.c_str());
     ImGui::PushID("CharacterController");
     ImGui::Separator();
-    ImGui::TextUnformatted("Character Controller");
+    InspectorLayout::TextUnformatted("Character Controller");
     ImGui::SameLine();
     ImGui::BeginDisabled(!ResolveComponentEditTarget(scene));
 
-    if(ImGui::SmallButton("..."))
+    if(InspectorLayout::SmallButton("..."))
     {
         m_controllerManagementPopup = ComponentPopupTarget{
             *m_historySession, *selection, m_historyEpoch, ImGui::GetID("ControllerManagement")};
@@ -273,7 +274,7 @@ void Editor::DrawObjectCharacterControllerControls(IDemoScene& scene)
 
     if(!m_controllerEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_controllerEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_controllerEditStatus.c_str());
     }
 
     ImGui::PopID();

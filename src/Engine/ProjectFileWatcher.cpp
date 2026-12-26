@@ -252,6 +252,21 @@ void ProjectFileWatcher::Merge(Subscription& subscription, const Event& event) c
     pending.change.kind = event.kind;
 }
 
+bool ProjectFileWatcher::HasPendingChanges(SubscriptionID subscription)
+{
+    {
+        std::lock_guard lock(m_mutex);
+
+        if(!m_events.empty())
+        {
+            return true;
+        }
+    }
+
+    const auto found = m_subscriptions.find(subscription);
+    return found != m_subscriptions.end() && (found->second.rescan || !found->second.pending.empty());
+}
+
 void ProjectFileWatcher::Dispatch()
 {
     std::vector<Event> events;

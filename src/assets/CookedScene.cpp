@@ -1061,6 +1061,8 @@ void ReadMistRendering(Reader& reader, std::optional<MistRenderSettings>& mist)
     }
 
     MistRenderSettings value;
+    // AIR humidity H1: the frozen v1 payload has no detail mode; it keeps the Worley detail every cooked scene had.
+    value.detailMode = MistDetailMode::Worley;
     value.opacity = reader.ReadFloat();
     value.detail = flag("Invalid mist detail flag.");
     value.detailStrength = reader.ReadFloat();
@@ -1419,6 +1421,9 @@ void WriteMistEmitter(Writer& writer, const std::optional<MistEmitterComponent>&
     writer.WriteFloat(emitter->fillHeight);
     writer.WriteFloat(emitter->edgeSoftness);
     writer.WriteFloat(emitter->volumeTemperatureRate);
+    // AIR humidity H2 (V45).
+    writer.WriteString(emitter->substance);
+    writer.WriteUnsigned(static_cast<std::uint32_t>(emitter->water), 4);
 }
 
 void ReadMistEmitter(Reader& reader, std::optional<MistEmitterComponent>& emitter, std::uint32_t version)
@@ -1467,6 +1472,13 @@ void ReadMistEmitter(Reader& reader, std::optional<MistEmitterComponent>& emitte
                 *fields[field] = number;
             }
         }
+    }
+
+    // AIR humidity H2: before V45 an emitter has no substance.
+    if(version >= AirHumidityVersion)
+    {
+        value.substance = reader.ReadString();
+        value.water = static_cast<MistEmitterWater>(reader.ReadUnsigned(4));
     }
 
     std::string error;
@@ -1715,6 +1727,13 @@ std::vector<std::byte> Encode(const Metadata& sceneMetadata, const Policy& polic
     // Atmosphere and weather (V43): the Weather block.
     WriteWeather(writer, document.weather);
 
+    // AIR humidity H2 (V45): the air environment's humidity.
+    if(document.airEnvironment)
+    {
+        writer.WriteUnsigned(document.airEnvironment->humidity ? 1 : 0, 4);
+        writer.WriteFloat(document.airEnvironment->relativeHumidity);
+    }
+
     for (size_t index = 0; index < document.objects.size(); ++index)
     {
         const auto& object = document.objects[index];
@@ -1960,6 +1979,17 @@ Metadata Decode(std::span<const std::byte> bytes, const Policy& policy)
         if(payloadVersion >= WeatherVersion)
         {
             ReadWeather(reader, document.weather);
+        }
+
+        // AIR humidity H2: before V45 an air environment has humidity on at the default relative humidity.
+        if(payloadVersion >= AirHumidityVersion && document.airEnvironment)
+        {
+            const std::uint32_t humidity = static_cast<std::uint32_t>(reader.ReadUnsigned(4));
+            Require(humidity <= 1, "Invalid air humidity flag.");
+            document.airEnvironment->humidity = humidity == 1;
+            document.airEnvironment->relativeHumidity = reader.ReadFloat();
+            std::string humidityError;
+            Require(ValidateAirEnvironmentSettings(*document.airEnvironment, &humidityError), humidityError.c_str());
         }
     }
     else if(payloadVersion == ObjectLightingVersion)

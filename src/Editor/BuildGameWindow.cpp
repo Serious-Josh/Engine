@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "DemoContent/FileBackedDemoScene.h"
 #include "imgui.h"
 #include <Windows.h>
@@ -46,8 +47,9 @@ void Editor::DrawBuildGame(const IDemoScene& demoScene)
 
     if(ImGui::Begin("Build Game", &m_showBuildGame))
     {
+        InspectorLayout::Scope propertyRows;
         ImGui::BeginDisabled(m_buildGameStatus.busy || m_buildGameRequest.has_value());
-        ImGui::TextUnformatted("Build Type");
+        InspectorLayout::TextUnformatted("Build Type");
 
         if(ImGui::RadioButton("Simple", !m_buildAdvanced))
         {
@@ -61,11 +63,11 @@ void Editor::DrawBuildGame(const IDemoScene& demoScene)
             m_buildAdvanced = true;
         }
 
-        ImGui::InputText("Title", m_buildTitle, sizeof(m_buildTitle));
-        ImGui::InputText("Output Dir", m_buildOutput, sizeof(m_buildOutput));
+        InspectorLayout::InputText("Title", m_buildTitle, sizeof(m_buildTitle));
+        InspectorLayout::InputText("Output Dir", m_buildOutput, sizeof(m_buildOutput));
         ImGui::SameLine();
 
-        if(ImGui::Button("Browse"))
+        if(InspectorLayout::Button("Browse"))
         {
             std::string error;
             const auto folder = BrowseBuildFolder(error);
@@ -91,7 +93,7 @@ void Editor::DrawBuildGame(const IDemoScene& demoScene)
             }
         }
 
-        ImGui::Checkbox("Check every file", &m_buildCheckEveryFile);
+        InspectorLayout::Checkbox("Check every file", &m_buildCheckEveryFile);
 
         if(ImGui::IsItemHovered())
         {
@@ -137,7 +139,7 @@ void Editor::DrawBuildGame(const IDemoScene& demoScene)
             m_buildStartupSceneUnsaved = false;
         };
 
-        if(ImGui::Button("Build Game"))
+        if(InspectorLayout::Button("Build Game"))
         {
             queueBuild(false);
         }
@@ -146,7 +148,7 @@ void Editor::DrawBuildGame(const IDemoScene& demoScene)
         {
             ImGui::SameLine();
 
-            if(ImGui::Button("Save Scene and Build"))
+            if(InspectorLayout::Button("Save Scene and Build"))
             {
                 queueBuild(true);
             }
@@ -158,7 +160,7 @@ void Editor::DrawBuildGame(const IDemoScene& demoScene)
         {
             ImGui::SameLine();
 
-            if(ImGui::Button("Cancel"))
+            if(InspectorLayout::Button("Cancel"))
             {
                 m_buildGameCancel = true;
             }

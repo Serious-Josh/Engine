@@ -515,7 +515,14 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
 
         const SceneObjectMetadata* const metadata = proposal.checked ? proposal.checked : resolved ? &*resolved : nullptr;
 
-        if (!metadata || (!proposal.checked && !*source) || metadata->GetMeshResidency(objects[metadata->runtimeIndex]) != SceneMeshResidency::Pending ||
+        // UV tiling per object: a resident object may swap between its authored mesh and a derived copy of it (the binding it
+        // holds stays drawn until the candidate is adopted).
+        const bool replacement = metadata && metadata->GetMeshResidency(objects[metadata->runtimeIndex]) == SceneMeshResidency::Resident &&
+            objects[metadata->runtimeIndex].mesh != proposal.mesh.mesh &&
+            catalog.AcceptsMeshFor(objects[metadata->runtimeIndex].mesh, metadata->meshReference);
+
+        if (!metadata || (!proposal.checked && !*source) ||
+            (metadata->GetMeshResidency(objects[metadata->runtimeIndex]) != SceneMeshResidency::Pending && !replacement) ||
             !proposedIndices.insert(metadata->runtimeIndex).second)
         {
             if (error.empty())
@@ -608,12 +615,20 @@ std::optional<RayTracingSceneResources::ReplacementCandidate> RayTracingSceneRes
         compaction.enabled = true;
         compaction.originalCount = m_blasRegistry.bottomLevels.size();
         std::unordered_set<const Mesh*> bound;
+        // UV tiling per object: a resident object swapping meshes binds only its arriving mesh in this candidate, so the mesh
+        // it leaves is not kept for it (its BLAS retires with the replaced membership; the binding stays drawn until adoption).
+        std::unordered_set<std::size_t> arrivingIndices;
 
-        for (const auto& object : objects)
+        for (const auto& [index, object] : arriving)
         {
-            if (object.mesh)
+            arrivingIndices.insert(index);
+        }
+
+        for (std::size_t index = 0; index < objects.size(); ++index)
+        {
+            if (objects[index].mesh && !arrivingIndices.contains(index))
             {
-                bound.insert(object.mesh);
+                bound.insert(objects[index].mesh);
             }
         }
 

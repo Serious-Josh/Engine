@@ -455,6 +455,32 @@ struct SceneAreaLight
 
 // Many-light M2: the frame's scene light table on the CPU, in shader order (BuildFrameLighting). lights holds exactly
 // lightCount records; the GPU copy is SceneLightBuffer's.
+// Matter MP5 (design 10.7, MD9): the ember lights' reserved block at the end of a frame's scene Lights. Its records are written on the
+// GPU each frame (Matter's brightest clusters of glowing particles, MatterEmbers.hlsl) and copied over the uploaded ones; the CPU table
+// holds placeholders that light nothing (zero radiance, zero range) and carry, for the light-sampling distributions that cannot read
+// the GPU's values, a nominal intensity in cosInnerCone (render units; a Point's cone fields are unused). Every record carries the
+// marker in padding[2] (as float bits). The light-sampling build puts marked records in its wide pool at the nominal power
+// (LightSamplingData.cpp); every other consumer treats them as the Point lights they are.
+inline constexpr std::uint32_t MatterEmberLightMarker = 0x4D454D42u;
+
+inline bool IsMatterEmberLight(const GPULight& light) noexcept
+{
+    std::uint32_t bits = 0;
+    std::memcpy(&bits, &light.padding[2], sizeof(bits));
+    return light.type == 0u && bits == MatterEmberLightMarker;
+}
+
+// A placeholder record of the block (see above).
+inline GPULight MatterEmberLightPlaceholder(float nominalIntensity) noexcept
+{
+    GPULight light{};
+    light.type = 0u;
+    light.direction[1] = -1.0f;
+    light.cosInnerCone = nominalIntensity;
+    std::memcpy(&light.padding[2], &MatterEmberLightMarker, sizeof(float));
+    return light;
+}
+
 struct SceneLightTable
 {
     std::uint32_t lightCount = 0;
@@ -464,6 +490,29 @@ struct SceneLightTable
 
     bool operator==(const SceneLightTable&) const = default;
 };
+
+// Matter MP5: the table without its ember light block (the history and accumulation keys: the block appearing or going is no lighting
+// change, its CPU records are placeholders).
+inline SceneLightTable WithoutMatterEmberLights(const SceneLightTable& table)
+{
+    std::uint32_t count = table.lightCount;
+
+    while(count > 0 && count <= table.lights.size() && IsMatterEmberLight(table.lights[count - 1]))
+    {
+        --count;
+    }
+
+    if(count == table.lightCount)
+    {
+        return table;
+    }
+
+    SceneLightTable trimmed;
+    trimmed.lightCount = count;
+    trimmed.lights.assign(table.lights.begin(), table.lights.begin() + count);
+    trimmed.areaLights = table.areaLights;
+    return trimmed;
+}
 
 // The root constant buffer every scene-light consumer binds (deferred b3, RTGI b2, path tracing b1, mist, NRD): the light
 // count and the bindless structured SRV of the scene light buffer, whose records are GPULights at a 64-byte stride

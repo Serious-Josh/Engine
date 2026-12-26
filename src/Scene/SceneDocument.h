@@ -13,6 +13,7 @@
 #include "Scene/ThreadSetComponent.h"
 #include "Scene/StreamingComponents.h"
 #include "Scene/DecalComponent.h"
+#include "Scene/Matter/MatterComponents.h"
 #include "Scene/PostProcessSettings.h"
 #include "Scene/AirEnvironmentSettings.h"
 #include "Scene/AirSimulationSettings.h"
@@ -21,6 +22,7 @@
 #include "Scene/WeatherSettings.h"
 #include "Scene/MistRenderSettings.h"
 #include "Scene/VoxelComponents.h"
+#include "Scene/SurfaceUVComponent.h"
 #include "Physics/PhysicsComponent.h"
 #include "Physics/TriggerColliderComponent.h"
 #include "Physics/CharacterControllerComponent.h"
@@ -130,6 +132,17 @@ struct SceneObjectDocument
 
     // PP3: the object's rendering options (motion blur opt-out). Optional field; no new scene schema.
     std::optional<RenderOptionsComponent> renderOptions;
+
+    // Matter MP0: a Matter Volume (the object's unit box bounds particles) and a Matter Emitter. Optional fields; no new scene
+    // schema (as Decal).
+    std::optional<MatterVolumeComponent> matterVolume;
+    std::optional<MatterEmitterComponent> matterEmitter;
+    // Matter MP4: a Matter Surface (the object's surface temperature for condensation). Optional field; no new scene schema.
+    std::optional<MatterSurfaceComponent> matterSurface;
+
+    // UV tiling per mesh and object (U2/U3): the object's per-slot UV overrides and an engine primitive's real-size UV
+    // settings. Optional field; no new scene schema (as Render Options).
+    std::optional<SurfaceUVComponent> surfaceUV;
 
     // Empty means root; otherwise the exact ID of another object in this scene. Persisted from
     // schema 9 / cooked payload 9; historical versions load every object as a root.

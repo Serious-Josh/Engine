@@ -12,6 +12,10 @@ static const uint AirOmniSamples = AirOmniBands * AirOmniLongitudes;
 static const uint AirVortexSamples = 64;
 // Each sample's state takes 2 bits (AirMotorEmissionStatus::Point), 16 per word: 8 words per motor slot.
 static const uint AirSampleWordsPerMotor = 8;
+// AIR fix B: each visibility slot's words in the samples buffer: the lattice states, then the count of pieces the motor drives
+// (CSMotorVisibility adds to it, CSEmissionSamples zeroes it before a recompute). Matches AirField.cpp's SampleBytesPerMotor.
+static const uint AirDrivenCountWord = AirSampleWordsPerMotor;
+static const uint AirSampleSlotWords = AirSampleWordsPerMotor + 1;
 // How far outward along the normal an Omni sample is checked for open fluid, in metres.
 static const float AirSurfaceStep = 1.0 / 1024.0;
 // Fallback candidates: the lattice point holding the nearest point, then its neighbours nearest first (Omni: two rings of the

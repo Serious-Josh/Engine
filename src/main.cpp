@@ -96,6 +96,7 @@ int VerifyAirPieces();
 int VerifyAirPressure();
 int VerifyAirProjection();
 int VerifyAirBuoyancy();
+int VerifyAirHumidity();
 int VerifyAirPointEmitters();
 int VerifyAirVolumeEmitters();
 int VerifyAirProfile();
@@ -345,6 +346,12 @@ int main(int argc, char** argv)
     if(argc == 2 && std::string_view(argv[1]) == "--verify-air-projection")
     {
         return VerifyAirProjection();
+    }
+
+    // AIR humidity H2: the AIR field's water against the CPU reference.
+    if(argc == 2 && std::string_view(argv[1]) == "--verify-air-humidity")
+    {
+        return VerifyAirHumidity();
     }
 
     // AIR.4F.1b: temperature-driven buoyancy in the pressure projection.

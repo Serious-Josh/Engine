@@ -29,6 +29,17 @@ enum class EditorViewMode : std::uint8_t
     LodColors,
     Decals,
     Accumulation,
+    // Matter MP2: the particle volumes' fill (live / capacity, a heat ramp), sprite overdraw (each layer adds a little) and tier
+    // (Full green, Half yellow, Coast orange, Frozen blue), drawn in place of their light (MatterDraw.hlsl).
+    MatterCount,
+    MatterOverdraw,
+    MatterTier,
+    // Matter MP6 (design 12.3): what each particle is doing (lifted off a surface orange, beaded from mist cyan, a parcel white,
+    // about to fold into mist purple, else grey), how its collision is found (none grey, depth green, AIR solids yellow, a hero ray
+    // magenta) and the ember lights' sources (light-capable particles by temperature, the rest dim).
+    MatterActivity,
+    MatterCollision,
+    MatterEmbers,
     Count
 };
 
@@ -56,6 +67,18 @@ inline const char* EditorViewModeName(EditorViewMode mode)
         return "Decals";
     case EditorViewMode::Accumulation:
         return "Accumulation";
+    case EditorViewMode::MatterCount:
+        return "Matter Count";
+    case EditorViewMode::MatterOverdraw:
+        return "Matter Overdraw";
+    case EditorViewMode::MatterTier:
+        return "Matter Tier";
+    case EditorViewMode::MatterActivity:
+        return "Matter Activity";
+    case EditorViewMode::MatterCollision:
+        return "Matter Collision";
+    case EditorViewMode::MatterEmbers:
+        return "Matter Embers";
     default:
         return "Lit";
     }

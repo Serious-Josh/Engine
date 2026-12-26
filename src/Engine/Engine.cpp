@@ -78,6 +78,8 @@ static float g_s17ViewOffset[3] = {0.0f, 0.0f, 0.0f};
 #include "assets/AssetRegistrySerializer.h"
 #include "assets/AssetReconciliationTransaction.h"
 #include "assets/ProjectAssetReconciliation.h"
+#include "assets/ProjectAssetDiscovery.h"
+#include "assets/AssetMeta.h"
 #include "assets/ProjectSceneAssets.h"
 #include "assets/ProjectSceneMigration.h"
 #include "Platform/Windows/WindowsText.h"
@@ -98,6 +100,7 @@ static float g_s17ViewOffset[3] = {0.0f, 0.0f, 0.0f};
 #include <chrono>
 #include <ctime>
 #include <cstdio>
+#include <cstring>
 #include <string_view>
 #include <string>
 
@@ -2270,6 +2273,8 @@ void Engine::BuildAirFrameRequest(AirFrameRequest& request, const AirSimulationS
     const AirEnvironmentSettings environment = document != nullptr ? EnvironmentView(*scene).airEnvironment.value_or(AirEnvironmentSettings{}) :
         AirEnvironmentSettings{};
     request.solver.ambientTemperature = environment.ambientTemperature;
+    // AIR humidity H2: the scene's relative humidity while its weather is not simulated (the weather's below otherwise).
+    request.solver.ambientRelativeHumidity = environment.relativeHumidity;
 
     // A5: the weather's 2 m temperature (inside the range the air environment allows). Follow-up item 6: and its humidity and
     // surface pressure (one-way, like the wind).
@@ -2326,12 +2331,30 @@ void Engine::BuildAirFrameRequest(AirFrameRequest& request, const AirSimulationS
     }
 
     // AIR.4F: the mist exists (and its 64 MiB is allocated) only while an enabled emitter feeds it. AIR.4F.2d.4 Stage 2c.4: the
-    // conservative transport is the default for projected steps (AirField keeps the advective one without the projection).
-    request.mist.enabled = request.enabled && !request.mistEmitters.empty();
+    // conservative transport is the default for projected steps (AirField keeps the advective one without the projection). Matter
+    // MP3a (MD21): a Matter emitter making aerosols feeds it too (last frame's Matter input: Matter is published after this).
+    request.mist.enabled = request.enabled && (!request.mistEmitters.empty() || m_renderer.MatterUsesAirSources());
     request.mist.paused = controls.mistPaused;
     request.mist.dissipationRate = simulation.mistDissipationRate;
     request.mist.conservativeTransport = controls.conservativeMistTransport;
     request.mist.forcedSubsteps = controls.forcedMistSubsteps;
+    // AIR humidity H2 (decision HD6 a): the air carries water wherever its mist is on, unless the scene turns it off;
+    // ENGINE_AIR_HUMIDITY=0 allocates nothing (the field exactly as before H2).
+    {
+        static const bool humiditySwitch = []
+        {
+            const char* value = std::getenv("ENGINE_AIR_HUMIDITY");
+            return value == nullptr || std::string_view(value) != "0";
+        }();
+        request.mist.humidity = humiditySwitch && environment.humidity;
+        // AIR humidity H3 (RC_Brief_H3_H4.md): the surface skin with the humidity, unless ENGINE_AIR_SURFACE_SKIN=0;
+        // ENGINE_MATTER_LEGACY_CONDENSE=1 keeps Matter's own condensation rule (the skin then exchanges heat only). The switches are
+        // read in AirField.cpp: Engine.cpp is at the object format's section limit in Release.
+        request.mist.surfaceSkin = request.mist.humidity && AirField::SurfaceSkinAllowedByEnvironment();
+        request.mist.skinCondense = !AirField::LegacyCondenseByEnvironment();
+        // AIR humidity H4: evaporation from the faces unless ENGINE_AIR_SURFACE_EVAP=0.
+        request.mist.skinEvaporate = AirField::SurfaceEvaporationByEnvironment();
+    }
 
     BuildAirMovingSolidRequest(request.movingSolids, simulation, controls.diagnosticMovingSolids);
 }
@@ -2844,6 +2867,7 @@ bool Engine::InitializeProjectIndependent(const EngineStartup& startup)
     m_time.Initialize();
     // Atmosphere S-20: gameplay scripts read and steer the weather.
     m_gameRuntime.SetWeatherService(&m_weatherScripts);
+    m_gameRuntime.SetMatterService(&m_matterScripts);
     m_gameRuntime.SetLevelService(&m_levelScripts);
     m_gameRuntime.SetSaveService(&m_gameSaves);
 
@@ -3418,18 +3442,12 @@ bool Engine::InitializeProject()
         Log::Warning("Asset reconciliation skipped " + skipped);
     }
 
-    if(reconciliation.registrationsRemoved)
+    if(reconciliation.missingDetected)
     {
-        Log::Warning("Project asset reconciliation: " + std::to_string(reconciliation.missingDetected) +
-            " missing registrations detected, " + std::to_string(reconciliation.registrationsRemoved) +
-            " removed; " + std::to_string(reconciliation.materialReferencesCleared) +
-            " material and " + std::to_string(reconciliation.sceneReferencesCleared) +
-            " scene references cleared; " + std::to_string(reconciliation.filesModified.size()) + " files modified.");
-
-        for(const auto& file : reconciliation.filesModified)
-        {
-            Log::Info("Reconciled project file: " + file);
-        }
+        // Assets in any folder (D4): missing files keep their registrations and every reference; asset discovery below flags
+        // them Missing and reconnects them when their file (with its .meta) comes back.
+        Log::Info("Project asset reconciliation: " + std::to_string(reconciliation.missingDetected) +
+            " registered files not found (kept; see asset discovery).");
     }
 
     for(const auto& file : reconciliation.filesModified)
@@ -3441,6 +3459,9 @@ bool Engine::InitializeProject()
             break;
         }
     }
+
+    // Assets in any folder: the walk of the project the scene scan made, reused by asset discovery.
+    std::optional<std::vector<std::filesystem::path>> projectFiles;
 
     // W1.2: scene asset records follow the scene files (registration, external moves, deletions). Problems are reported and
     // leave the affected records and files unchanged; like script discovery, a failure keeps the loaded registry.
@@ -3454,6 +3475,13 @@ bool Engine::InitializeProject()
             discovered = sceneScan ?
                 ProjectSceneAssets::Reconcile(projectPaths, *sceneScan, m_projectAssetRegistry, scenes, sceneError) :
                 ProjectSceneAssets::Reconcile(projectPaths, m_projectAssetRegistry, scenes, sceneError);
+
+            if(sceneScan)
+            {
+                // Asset discovery below reuses the scan's walk of the project.
+                projectFiles = std::move(sceneScan->allFiles);
+            }
+
             sceneScan.reset();
         }
 
@@ -3490,6 +3518,8 @@ bool Engine::InitializeProject()
             }
         }
     }
+
+    DiscoverProjectAssets(projectPaths, std::move(projectFiles));
 
     bool scriptsReconciled = false;
 
@@ -4441,6 +4471,8 @@ void Engine::Frame()
         // Foliage wind: the cooked scene's ambient wind and gusts (ResolvePackagedAirConfiguration), with AIR on or off.
         options.wind = BuildWindFrameRequest(m_airConfiguration, {owner->GetRuntimeIdentity(),
             m_physicsSimulation.GetSessionGeneration()}, false);
+        // Matter MP0: the particles take the same ambient wind outside AIR.
+        PublishSceneMatter(owner, options.wind, m_editor.IsMatterPaused());
 
         // R1.2b/R1.3: the cooked environmental haze, built as the Editor builds its request: the cooked mist appearance (payload 35;
         // earlier archives use the defaults) and the cooked project's Volumetrics settings. Only the haze is ever drawn here.
@@ -4449,6 +4481,36 @@ void Engine::Frame()
         // Archive-only lighting from the cooked document; payloads before 11 carry no Lights, so
         // they render with their legacy sun exactly as before.
         options.sharedLighting = CaptureSharedSceneLightingForFrame(*owner->m_runtime);
+
+        // Custom sky SK-1: Directional Lights' surface and glow textures come from the archive (Build Game cooks the ones the scene
+        // names); one it lacks draws the plain disk.
+        if(owner->IsArchiveActivation() && owner->ArchiveSource() && owner->ArchiveSource()->provider)
+        {
+            options.celestialTextureReader = [provider = owner->ArchiveSource()->provider](const std::string& path,
+                std::vector<std::uint8_t>& bytes)
+            {
+                try
+                {
+                    const std::vector<std::byte> entry = provider->ReadEntry(PackagedBootstrap::CelestialTextureID(path),
+                        EngineAssetPak::Type::Resource, PackagedBootstrap::CelestialTexturePayloadVersion,
+                        PackagedBootstrap::MaximumCelestialTextureBytes);
+                    bytes.resize(entry.size());
+
+                    if(!entry.empty())
+                    {
+                        std::memcpy(bytes.data(), entry.data(), entry.size());
+                    }
+
+                    return !bytes.empty();
+                }
+                catch(const std::exception& exception)
+                {
+                    Log::Warning("Packaged celestial texture " + path + " is unavailable: " + exception.what());
+                    return false;
+                }
+            };
+        }
+
         PublishSceneDecals(owner);
         PublishSceneAccumulation(owner);
         // Physical sky S1: the cooked sky (payload 38; earlier archives derive Hdri or Neutral and have none). S4: an HDRI sky.
@@ -4858,6 +4920,7 @@ void Engine::Frame()
         activeFileScene ? activeFileScene->GetScenePath() : std::filesystem::path{});
     m_editor.ProcessAssetDeletion(inspectorPaths, m_projectAssetRegistry);
     m_editor.ProcessAssetMove(inspectorPaths, m_projectAssetRegistry);
+    m_editor.ProcessMissingAssetCleanup(inspectorPaths, m_projectAssetRegistry, activeFileScene);
     m_editor.ProcessSceneMembership(inspectorPaths, m_projectAssetRegistry, activeFileScene);
     m_editor.ProcessLevelEditing(inspectorPaths, m_projectAssetRegistry, activeFileScene);
 
@@ -5497,6 +5560,8 @@ void Engine::Frame()
         // Wind button pauses it.
         rendererOptions.wind = BuildWindFrameRequest(simulation, {physicsScene && physicsScene->m_runtime ?
             physicsScene->GetRuntimeIdentity() : 0, m_physicsSimulation.GetSessionGeneration()}, m_editor.IsWindPaused());
+        // Matter MP0: the particles run in Edit mode as AIR does, and pause with it.
+        PublishSceneMatter(physicsScene, rendererOptions.wind, controls.paused || m_editor.IsMatterPaused());
 
         if (m_editor.TakeAirResetRequest())
         {
@@ -5510,6 +5575,7 @@ void Engine::Frame()
             AirTemperatureRequest temperature;
             temperature.spacingExponent = std::clamp(air.temperatureSpacingExponent, 0, 3);
             temperature.displayRange = std::clamp(air.temperatureDisplayRange, 1.0f, 1000.0f);
+            temperature.quantity = static_cast<AirPointQuantity>(std::clamp(air.temperatureQuantity, 0, 5));
             rendererOptions.airTemperature = temperature;
         }
 
@@ -5608,6 +5674,8 @@ void Engine::Frame()
         m_editor.SetAirMotorEmission(m_renderer.GetAirMotorEmission());
         // AIR.4E.5b.1: the steps the previous frame ran (0 while air is off or paused).
         m_editor.SetAirStepCount(m_renderer.GetAirStepCount());
+        // AIR fix A (4): whether buoyancy actually acted, for the Air window's buoyancy line.
+        m_editor.SetAirBuoyantLastStep(m_renderer.WasAirLastStepBuoyant());
         // AIR.4F F2: where each Mist Emitter's origin lies and how many pieces it reached. AIR.4F.2b: and whether a Point emitter's
         // jet (a motor tagged as its emitter) found a motor slot; a change in how many did not is logged once.
         std::map<std::uint64_t, MistEmitterStatus> mistEmitterStatus = m_renderer.GetMistEmitterStatus();
@@ -5785,6 +5853,8 @@ void Engine::Shutdown()
         m_thumbnailWatch = 0;
     }
 
+    m_projectAssetWatcher.Stop();
+    AssetMeta::SetWriteObserver(nullptr);
     m_projectFileWatcher.Stop();
 
     FinishGameSaves();
@@ -6368,6 +6438,32 @@ namespace
 // Asset editor tabs AE6: a mesh tab's edited default materials, written to the registry (and its file) at once.
 void Engine::ProcessAssetEditorRequests(const ProjectPaths& paths)
 {
+    // UV tiling per mesh (U2): a mesh tab's per-slot default UV transforms, saved the same way.
+    if(const auto uv = m_editor.TakeMeshDefaultUVTransformsRequest())
+    {
+        std::string error;
+        auto staged = m_projectAssetRegistry;
+
+        if(uv->project.lexically_normal() != paths.GetRoot().lexically_normal())
+        {
+            error = "The project changed before the default UV tiling was saved.";
+        }
+        else if(!staged.UpdateMeshDefaultUVTransforms(uv->mesh, uv->defaults))
+        {
+            error = "The mesh is no longer registered, or a UV tiling value is invalid.";
+        }
+        else if(AssetRegistrySerializer::SaveToFile(staged, paths.GetAssetRegistryPath(), &error))
+        {
+            m_projectAssetRegistry = std::move(staged);
+        }
+        else if(error.empty())
+        {
+            error = "The asset registry could not be written.";
+        }
+
+        m_editor.OnMeshDefaultUVTransformsCompleted(uv->mesh, error);
+    }
+
     const auto request = m_editor.TakeMeshDefaultMaterialsRequest();
 
     if(!request)
@@ -7450,6 +7546,7 @@ void Engine::ProcessMeshResidencyDiagnostics()
     AdvanceLevelProxies();
     AdvanceThreadCells();
     AdvanceSpawnResidency();
+    AdvanceSurfaceUV();
     const double streamingSpent = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - streamingStart).count();
     m_residencyBudgetMilliseconds = (std::max)(ResidencyPacing::FrameBudgetMilliseconds - streamingSpent,
         ResidencyPacing::GuaranteedMilliseconds);
@@ -9206,6 +9303,83 @@ void Engine::AdoptSlotGrowth(const Scene& scene, std::uint64_t structureBefore)
     }
 }
 
+void Engine::AdvanceSurfaceUV()
+{
+    auto* scene = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
+
+    if(!scene || !scene->m_runtime)
+    {
+        m_surfaceUV.Reset();
+        m_surfaceUVOutstanding = false;
+        return;
+    }
+
+    FileSceneRuntime& runtime = *scene->m_runtime;
+
+    // The previous swap batch has finished (published, or rejected and canceled): the presenter sees which objects swapped.
+    if(m_surfaceUVOutstanding && !m_diagnosticMeshToken && !m_meshResidencyPublication.HasCandidate())
+    {
+        m_surfaceUVOutstanding = false;
+    }
+
+    // The publication slot is shared with the spawn residency and diagnostics; swaps take it only when both leave it idle.
+    bool idle = !m_surfaceUVOutstanding && !m_spawnResidencyOutstanding && !m_pendingEditorMembership &&
+        !m_diagnosticCPUPreparation && !m_diagnosticMeshToken && !m_meshResidencyPublication.HasCandidate() &&
+        !m_pendingEditorSceneOperation && !m_pendingMaterialAssignment && !m_pendingIncrementalMaterial &&
+        !m_demoSceneManager.HasPendingSceneChange() && !runtime.HasStagedMeshResidency() &&
+        MeshResidencyPublication::CanPrepareGeometry(m_renderer, runtime);
+
+    // Fairness: with authored residency waiting (a scene still loading its meshes), swaps take every other publication.
+    const bool authoredWaiting = m_automaticMeshResidency.enabled && !m_automaticMeshResidency.settled;
+
+    if(idle && authoredWaiting && m_surfaceUVTookLast)
+    {
+        m_surfaceUVTookLast = false;
+        idle = false;
+    }
+
+    constexpr std::size_t SwapBatchLimit = 64;
+    auto swaps = m_surfaceUV.Advance(runtime, scene->m_assets, &m_projectAssetRegistry, m_renderer, idle, SwapBatchLimit);
+
+    if(swaps.empty())
+    {
+        return;
+    }
+
+    // A swap away from a derived copy leaves the copy to be freed. An incremental candidate would keep the copy's BLAS in the
+    // registry and its geometry in the membership, so such a batch builds the membership whole and compacts the registry: the copy
+    // then retires with the replaced membership and the catalog frees it once nothing in flight uses it.
+    for(const auto& swap : swaps)
+    {
+        const auto& slots = runtime.GetScene().GetSlots();
+
+        const Mesh* const leaving = swap.selection.runtimeIndex < slots.Count() ?
+            slots.GetBinding(swap.selection.runtimeIndex).mesh : nullptr;
+
+        // IsMeshInUse requests the registry compaction for a mesh ray tracing still references (the copy being left is).
+        if(leaving && scene->m_assets.FindDerivedMeshBase(leaving) && m_renderer.IsMeshInUse(*leaving))
+        {
+            break;
+        }
+    }
+
+    std::string error;
+    std::string failedObjectID;
+    m_diagnosticMeshToken = runtime.PrepareMeshResidencyBatch(swaps, scene->m_assets, &error, &failedObjectID);
+
+    if(!m_diagnosticMeshToken)
+    {
+        m_surfaceUV.NoteRefused(failedObjectID);
+        Log::Warning("UV tiling swap batch refused: " + error);
+        return;
+    }
+
+    m_diagnosticRendererLifetime = m_renderer.GetMaterialTableIdentity();
+    m_diagnosticMeshReadiness.reset();
+    m_surfaceUVOutstanding = true;
+    m_surfaceUVTookLast = true;
+}
+
 void Engine::AdvanceSpawnResidency()
 {
     auto* scene = dynamic_cast<FileBackedDemoScene*>(m_demoSceneManager.TryGetActiveScene());
@@ -10233,6 +10407,142 @@ void Engine::SpawnQueuedDecals(FileBackedDemoScene* scene)
     }
 }
 
+void Engine::PublishSceneMatter(FileBackedDemoScene* scene, const std::optional<WindFrameRequest>& wind, bool paused)
+{
+    if(!MatterSystem::EnabledByEnvironment())
+    {
+        return;
+    }
+
+    MatterFrameInput frame;
+
+    if(scene)
+    {
+        scene->CaptureSceneMatter(frame);
+    }
+
+    // At most a tenth of a second a frame (a hitch must not throw the particles through walls).
+    frame.deltaSeconds = paused ? 0.0f : static_cast<float>((std::min)(m_time.GetDeltaTime(), 0.1));
+    frame.ambientWind = wind ? wind->ambientVelocity : Vector3{0.0f, 0.0f, 0.0f};
+    frame.ambientTemperature = m_airRequest.solver.ambientTemperature;
+    // MP1: the gusts drive the sub-grid turbulence; the Weather's surface humidity the droplets' evaporation (else a mild 0.6).
+    frame.gustStrength = wind ? wind->gustStrength : 0.0f;
+    frame.humidity = m_weatherAmbient ? std::clamp(m_weatherAmbient->relativeHumidity, 0.0f, 1.0f) : 0.6f;
+    // MP4: surfaces change only in an accumulation session (Play, a packaged game); impact marks need their decal templates.
+    // Test hook (verification runs only; read once): ENGINE_MATTER_TEST_SESSION=1 starts a session in the Editor so a run without
+    // Play exercises the surface writes (the run never saves; its end discards them).
+    static const bool testSession = []
+    {
+        const char* value = std::getenv("ENGINE_MATTER_TEST_SESSION");
+        return value && value[0] == '1';
+    }();
+
+    if(testSession && scene && scene->m_runtime && !scene->m_runtime->HasAccumulationSession())
+    {
+        scene->m_runtime->BeginAccumulationSession();
+    }
+
+    // ENGINE_MATTER_TEST_DUST=x,y,z,r[;...] (with the test session): dust spheres splatted once per scene activation, once its bricks
+    // are in, for lifts.
+    static std::uint64_t testDustScene = 0;
+
+    if(testSession && scene && scene->m_runtime && testDustScene != scene->GetRuntimeIdentity() &&
+        scene->m_runtime->IsAccumulationLoaded(0u))
+    {
+        testDustScene = scene->GetRuntimeIdentity();
+        std::vector<Accumulation::Splat> splats;
+
+        if(const char* value = std::getenv("ENGINE_MATTER_TEST_DUST"))
+        {
+            std::string list(value);
+            std::size_t start = 0;
+
+            while(start < list.size())
+            {
+                const std::size_t end = (std::min)(list.find(';', start), list.size());
+                Accumulation::Splat splat;
+                float r = 0.0f;
+
+                if(std::sscanf(list.substr(start, end - start).c_str(), "%f,%f,%f,%f", &splat.position[0], &splat.position[1],
+                    &splat.position[2], &r) == 4)
+                {
+                    splat.radius = r;
+                    splat.amounts[static_cast<std::size_t>(Accumulation::Channel::Dust)] = 200;
+                    splat.hardness = 255;
+                    splat.mode = Accumulation::SplatMode::Add;
+                    splats.push_back(splat);
+                }
+
+                start = end + 1;
+            }
+        }
+
+        // AIR humidity H4: ENGINE_MATTER_TEST_WET=x,y,z,r,bytes[;...] (with the test session): wet spheres, for the surface skin's drying.
+        if(const char* value = std::getenv("ENGINE_MATTER_TEST_WET"))
+        {
+            std::string list(value);
+            std::size_t start = 0;
+
+            while(start < list.size())
+            {
+                const std::size_t end = (std::min)(list.find(';', start), list.size());
+                Accumulation::Splat splat;
+                float r = 0.0f;
+                int bytes = 0;
+
+                if(std::sscanf(list.substr(start, end - start).c_str(), "%f,%f,%f,%f,%d", &splat.position[0], &splat.position[1],
+                    &splat.position[2], &r, &bytes) == 5)
+                {
+                    splat.radius = r;
+                    splat.amounts[static_cast<std::size_t>(Accumulation::Channel::Wet)] = static_cast<std::uint8_t>(std::clamp(bytes, 0, 255));
+                    splat.hardness = 255;
+                    splat.mode = Accumulation::SplatMode::Add;
+                    splats.push_back(splat);
+                }
+
+                start = end + 1;
+            }
+        }
+
+        scene->m_runtime->SplatAccumulation(splats);
+        Log::Info("Matter test: " + std::to_string(splats.size()) + " dust/wet splat(s).");
+    }
+
+    frame.surfacesLive = scene && scene->m_runtime && scene->m_runtime->HasAccumulationSession();
+    // MP6: the weather volume (it may add the automatic one, so before the audio's volume test). Save State: the volumes a saved
+    // game keeps, and a loaded game's particles waiting for their substances.
+    const std::size_t sceneSubstanceRows = frame.substances.size();
+    ApplyMatterWeather(scene != nullptr, frame, sceneSubstanceRows);
+    ApplyMatterScripts(scene, frame, sceneSubstanceRows);
+    m_matterSaveKeys.clear();
+
+    for(const MatterVolumeInput& volume : frame.volumes)
+    {
+        if(volume.save && !volume.weather)
+        {
+            m_matterSaveKeys.push_back(volume.key);
+        }
+    }
+
+    ApplyMatterRestore(scene && scene->m_runtime ? &*scene->m_runtime : nullptr);
+    // Matter MP5 (MD12): impacts are heard in a game session while audio runs (none in the Editor: no GPU cost there).
+    const Audio::Status audioStatus = m_audio.GetStatus();
+    frame.audioLive = frame.surfacesLive && !frame.volumes.empty() &&
+        (audioStatus == Audio::Status::Active || audioStatus == Audio::Status::NoOutput);
+    const bool audioLive = frame.audioLive;
+    RegisterMatterMarks(frame);
+    m_renderer.SetSceneMatter(std::move(frame));
+    UpdateMatterAudio(audioLive);
+    // The Matter Inspector's counters (the renderer's, a frame or two late, with the canvas bookkeeping) and orphan warnings.
+    static const std::vector<std::string> noOrphans;
+    MatterStatistics status = m_renderer.GetMatterStatistics();
+    status.surfaces.canvasTilesOwned = static_cast<std::uint32_t>(m_matterCanvases.owned.size());
+    status.surfaces.canvasToVolume = m_matterCanvases.canvasToVolume;
+    status.audioLoops = m_matterAudio.statistics.loops;
+    status.paused = paused;
+    m_editor.SetMatterStatus(status, scene ? scene->GetMatterOrphanEmitters() : noOrphans);
+}
+
 void Engine::PublishSceneDecals(FileBackedDemoScene* scene)
 {
     DecalFrameInput frame;
@@ -10295,6 +10605,8 @@ void Engine::PublishSceneAccumulation(FileBackedDemoScene* scene)
         });
     }
 
+    // Matter MP4: the particles' deposits, erasures and canvas paint read back since the last frame join this frame's changes.
+    ApplyMatterSurfaces(runtime);
     scene->CaptureSceneAccumulation(frame);
     m_renderer.SetSceneAccumulation(frame, runtime.GetAccumulation());
 }
@@ -10494,6 +10806,7 @@ void Engine::SwitchRequestedWorkingColorSpace(IDemoScene& activeDemo, DebugUI& d
     if(auto* fileScene = dynamic_cast<FileBackedDemoScene*>(&activeDemo))
     {
         fileScene->InvalidateDecalMaterials();
+        fileScene->InvalidateSubstances();
         std::string environmentError;
 
         if(!ApplySceneEnvironment(environmentError))
@@ -10575,6 +10888,14 @@ Engine::AssetPreviewFrame Engine::RenderAssetPreviewFrame(const AssetPreviewStag
 
     diag("wind");
     m_renderer.UpdateWind(m_assetPreviewStage->GetScene(), options);
+
+    // Matter MP3b (Josh's feedback #1): a Substance tab's particles; none for other tabs (the level's are not drawn in the preview).
+    if(MatterSystem::EnabledByEnvironment())
+    {
+        MatterFrameInput matter;
+        m_assetPreviewStage->CaptureMatter(matter, (std::min)(m_time.GetDeltaTime(), 0.1), m_projectAssetRegistry);
+        m_renderer.SetSceneMatter(std::move(matter));
+    }
     diag("render");
     const Renderer::FrameRenderResult result =
         m_renderer.Render(m_assetPreviewStage->GetScene(), m_assetPreviewStage->GetViewSettings(), options);

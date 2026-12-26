@@ -278,4 +278,77 @@ float SkyQuadraticStep(float start, float end, uint index, uint count)
     return start + (end - start) * fraction * fraction;
 }
 
+// Custom sky SK-1/SK-2: a celestial body's frame as the viewer sees it: right = normalize(toLight x up), up = right x toLight, with
+// up = +Y (+Z for a light straight overhead), so images over the disk and the glow keep their top toward the zenith.
+void SkyCelestialFrame(float3 toLight, out float3 right, out float3 up)
+{
+    const float3 zenith = abs(toLight.y) < 0.999f ? float3(0.0f, 1.0f, 0.0f) : float3(0.0f, 0.0f, 1.0f);
+    right = normalize(cross(toLight, zenith));
+    up = cross(right, toLight);
+}
+
+// Custom sky SK-2 (CK2): the sun's glow toward `direction` above the atmosphere: radiance x (1 - t / glowRadius)^falloff for t, the
+// angle beyond the disk's edge, in [0, glowRadius) (0 inside the disk and beyond the glow), times the optional glow texture (its
+// square spans the glow's outer circle, proportional to the angle; asset colors, divided by its profile-weighted mean luminance:
+// textureNormalization). One bilinear read of mip 0.
+float3 SkyGlowRadiance(float3 radiance, float glowRadius, float falloff, uint textureIndex, float textureNormalization, float sunRadius,
+    float3 toSun, float3 direction)
+{
+    const float3 view = normalize(direction);
+    const float angle = atan2(length(cross(view, toSun)), dot(view, toSun));
+    const float outside = angle - sunRadius;
+
+    if(!(glowRadius > 0.0f) || outside < 0.0f || outside >= glowRadius)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    const float profile = pow(saturate(1.0f - outside / glowRadius), falloff);
+    float3 tint = float3(1.0f, 1.0f, 1.0f);
+
+    if(textureIndex != 0xFFFFFFFFu)
+    {
+        float3 right;
+        float3 up;
+        SkyCelestialFrame(toSun, right, up);
+        const float2 across = float2(dot(view, right), dot(view, up));
+        const float acrossLength = length(across);
+        const float2 p = acrossLength > 0.0f ? across / acrossLength * (angle / (sunRadius + glowRadius)) : float2(0.0f, 0.0f);
+        Texture2D<float4> glowTexture = ResourceDescriptorHeap[textureIndex];
+        uint width;
+        uint height;
+        glowTexture.GetDimensions(width, height);
+        const float2 texel = float2(0.5f + 0.5f * p.x, 0.5f - 0.5f * p.y) * float2(float(width), float(height)) - 0.5f;
+        const int2 base = int2(floor(texel));
+        const float2 weight = texel - float2(base);
+        const int2 last = int2(int(width) - 1, int(height) - 1);
+        const int2 p00 = clamp(base, int2(0, 0), last);
+        const int2 p11 = clamp(base + 1, int2(0, 0), last);
+        const float3 top = lerp(glowTexture.Load(int3(p00, 0)).rgb, glowTexture.Load(int3(int2(p11.x, p00.y), 0)).rgb, weight.x);
+        const float3 bottom = lerp(glowTexture.Load(int3(int2(p00.x, p11.y), 0)).rgb, glowTexture.Load(int3(p11, 0)).rgb, weight.x);
+        tint = WorkingFromAsset(max(lerp(top, bottom, weight.y), 0.0f)) * textureNormalization;
+    }
+
+    return radiance * (profile * tint);
+}
+
+// Custom sky CK6: direction `index` of SKY_DISK_AVERAGE_SAMPLES spread evenly over a disk of angular radius `radius` around toSun:
+// the centre and six on a ring at sqrt(7 / 12) of the radius (equal weights match the disk's mean and second moment).
+static const uint SKY_DISK_AVERAGE_SAMPLES = 7u;
+
+float3 SkyDiskSampleDirection(float3 toSun, float radius, uint index)
+{
+    if(index == 0u)
+    {
+        return toSun;
+    }
+
+    float3 right;
+    float3 up;
+    SkyCelestialFrame(toSun, right, up);
+    const float ring = 0.7637626f * radius;
+    const float turn = (float(index) - 1.0f) * (PI / 3.0f);
+    return normalize(toSun * cos(ring) + (right * cos(turn) + up * sin(turn)) * sin(ring));
+}
+
 #endif

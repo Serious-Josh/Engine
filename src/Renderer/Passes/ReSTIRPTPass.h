@@ -568,6 +568,10 @@ class ReSTIRPTPass
         return m_counters;
     }
 
+    // Default-path diagnostics (ENGINE_PTS_CHECK): the in-run exactness check's raw UAV (Renderer), in the former
+    // padding word unusedPadding; 0xFFFFFFFF when off.
+    std::uint32_t m_ptsCheckIndexForTesting = 0xFFFFFFFFu;
+
     Buffer& GetLightTiles()
     {
         return m_lightTiles;

@@ -18,6 +18,7 @@
 #include "SceneSelection.h"
 #include "ViewportMarquee.h"
 #include "AssetBrowser.h"
+#include "AssetPicker.h"
 #include "AssetEditorTabs.h"
 #include "MeshDetailsPanel.h"
 #include "EditorWorkspace.h"
@@ -71,6 +72,7 @@
 #include <utility>
 
 #include "Editor/LevelStreamingControls.h"
+#include "Renderer/Matter/MatterSystem.h"
 #include "Editor/SceneMembershipPanel.h"
 
 class IDemoScene;
@@ -126,6 +128,10 @@ public:
         const std::filesystem::path& activeScenePath);
     void ProcessAssetDeletion(const ProjectPaths& paths, ProjectAssetRegistry& registry);
     void ProcessAssetMove(const ProjectPaths& paths, ProjectAssetRegistry& registry);
+    // Assets in any folder follow-up F2: runs the confirmed "Clean up missing assets" request. The open scene and the open
+    // World's documents are held in memory, so their files are not rewritten (reported).
+    void ProcessMissingAssetCleanup(const ProjectPaths& paths, ProjectAssetRegistry& registry,
+        const FileBackedDemoScene* activeScene);
     // W2: performs the Scene Membership panel's request (World creation, assignment, placement, duplication) through
     // ProjectSceneMembership. Refused while edits or scene operations are pending, and for the open scene (see the .cpp).
     // W3: the HDRIs the World environment editor offers (the Renderer's list; built-in files under `builtinRoot`).
@@ -414,11 +420,20 @@ public:
         bool succeeded, bool published, std::string_view message) noexcept;
     std::optional<size_t> GetMaterialDropHighlight(const IDemoScene& scene) const;
 
+    // Ctrl+right-click in the viewport: the surface the cursor's ray hit first, where the new object goes (Engine lifts it
+    // off the surface by its size). Absent: the object goes where "+" in the Hierarchy puts it.
+    struct SurfacePlacement
+    {
+        Vector3 point;
+        Vector3 normal;
+    };
+
     struct PrimitiveCreationRequest
     {
         ScenePrimitive primitive;
         std::uint64_t runtimeIdentity = 0;
         std::uint64_t historyEpoch = 0;
+        std::optional<SurfacePlacement> placement;
     };
     std::optional<PrimitiveCreationRequest> TakePrimitiveCreationRequest();
 
@@ -428,6 +443,7 @@ public:
     {
         std::uint64_t runtimeIdentity = 0;
         std::uint64_t historyEpoch = 0;
+        std::optional<SurfacePlacement> placement;
     };
     std::optional<EmptyObjectCreationRequest> TakeEmptyObjectCreationRequest();
     void OnEmptyObjectCreationFailed(const std::string& error);
@@ -442,6 +458,7 @@ public:
         LightType type = LightType::Point;
         std::uint64_t runtimeIdentity = 0;
         std::uint64_t historyEpoch = 0;
+        std::optional<SurfacePlacement> placement;
     };
     std::optional<LightObjectCreationRequest> TakeLightObjectCreationRequest();
     void OnLightObjectCreationFailed(const std::string& error);
@@ -480,6 +497,14 @@ public:
     void SetDecalResidentCount(std::uint32_t count)
     {
         m_decalResidentCount = count;
+    }
+    // Matter MP0 (MatterControls.cpp): the renderer's particle counters and the emitters outside every volume (sorted runtime ids),
+    // for the Matter Inspector.
+    void SetMatterStatus(const MatterStatistics& statistics, std::vector<std::string> orphanEmitters);
+    // Matter MP6 (design 12.3): Matter runs in Edit mode too; the Inspector's Pause stops its clock (particles hold where they are).
+    bool IsMatterPaused() const noexcept
+    {
+        return m_matterPaused;
     }
     struct MeshCreationRequest
     {
@@ -635,6 +660,11 @@ public:
         m_assetBrowser.InvalidateFileListings();
         m_sceneMembership.Invalidate();
     }
+    // Assets in any folder: files were added, removed or renamed outside the Editor's own operations.
+    void InvalidateAssetBrowserListings()
+    {
+        m_assetBrowser.InvalidateFileListings();
+    }
     void ReportLifecycleMessage(std::string message);
     bool RebindSceneHistoryAfterSaveAs(const FileBackedDemoScene& scene, const std::filesystem::path& previousPath);
     void DrawMaterialLeaveConfirmation(IDemoScene& scene, const ProjectPaths& projectPaths,
@@ -732,6 +762,8 @@ public:
         bool showTemperature = false;
         int temperatureSpacingExponent = 1;
         float temperatureDisplayRange = 100.0f;
+        // AIR humidity H2: AirPointQuantity (0 temperature, 1 relative humidity, 2 dew-point depression, 3 liquid water).
+        int temperatureQuantity = 0;
         // AIR.4E.2 diagnostic: each fluid piece's divergence as points (the temperature points' placement), saturating at +/- range in
         // 1/s; measure 0 is the pressure operator's face fluxes, 1 the stored (collocated) velocities'.
         bool showDivergence = false;
@@ -767,6 +799,12 @@ public:
     };
 
     const AirEditorSettings& GetAirSettings() const noexcept
+    {
+        return m_airSettings;
+    }
+
+    // AIR humidity H2: the capture drivers show the air's points (ENGINE_S0_DRIVER_AIR_POINTS).
+    AirEditorSettings& GetAirSettingsForTesting() noexcept
     {
         return m_airSettings;
     }
@@ -845,6 +883,12 @@ public:
         m_airStepCount = steps;
     }
 
+    // AIR fix A (4): whether the latest projected air step applied buoyancy (false while no heat source makes warm air possible).
+    void SetAirBuoyantLastStep(bool buoyant) noexcept
+    {
+        m_airBuoyantLastStep = buoyant;
+    }
+
     // AIR.4F F2: the latest status of each Mist Emitter, keyed by MistEmitterTag of its object's ID; shown by its Inspector.
     void SetMistEmitterStatus(std::map<std::uint64_t, MistEmitterStatus> status)
     {
@@ -898,6 +942,9 @@ public:
     // Asset editor tabs AE6: a mesh tab's edited default materials.
     std::optional<MeshDefaultMaterialsRequest> TakeMeshDefaultMaterialsRequest();
     void OnMeshDefaultMaterialsCompleted(const AssetID& mesh, const std::string& error);
+    // UV tiling per mesh (U2): a mesh tab's saved per-slot default UV transforms.
+    std::optional<MeshDefaultUVTransformsRequest> TakeMeshDefaultUVTransformsRequest();
+    void OnMeshDefaultUVTransformsCompleted(const AssetID& mesh, const std::string& error);
     void OnMaterialCreationCompleted(
         const std::filesystem::path& relativePath,
         const std::string& error);
@@ -1165,6 +1212,12 @@ private:
     bool m_viewportRightGesture = false;
     bool m_viewportRightDragged = false;
     bool m_openSceneContext = false;
+    // Ctrl+right-click Create menu: opened on release, with the surface hit under the cursor (if any); the hit is handed to
+    // the next creation request once an entry is picked.
+    bool m_openSceneCreate = false;
+    std::optional<SurfacePlacement> m_sceneCreateHit;
+    std::optional<SurfacePlacement> m_pendingCreatePlacement;
+
 
     void DrawSceneViewport(
         std::uint64_t sceneTextureHandle,
@@ -1219,6 +1272,8 @@ private:
     void UpdateAssetEditorTabs(const ProjectPaths& paths, const ProjectAssetRegistry& registry, const EditorIcons& icons);
     // Strip clicks (from the last frame) and Ctrl+W / Ctrl+Tab, before the layout picks the level or the asset tab.
     void HandleAssetTabInput();
+    // Ctrl+S: the level on the level tab, otherwise the asset tab in front (substance, material); mesh edits already save.
+    void SaveFrontmost(IDemoScene& demoScene);
     std::string GetActiveProjectID() const;
     MaterialDetailsPanel::Services m_materialServices;
     void DrawActiveAssetTab(const ProjectPaths& paths, const ProjectAssetRegistry& registry,
@@ -1316,6 +1371,8 @@ private:
     void DrawRenderingSettingsCategory(const DebugUI& debugUI, bool editable);
     // SA.2B: Steam Audio enablement (audio.steamAudio.enabled) and this session's runtime state.
     void DrawAudioSettingsCategory(const DebugUI& debugUI, bool editable);
+    // MP6 feedback 2: Matter's global particle pool (rendering.matter.poolCapacity).
+    void DrawMatterSettingsCategory(const DebugUI& debugUI, bool editable);
     // M-13: texture import compression facts and the "Clear texture cache" action (ProjectSettingsWindow.cpp).
     void DrawTextureSettingsCategory(const DebugUI& debugUI, bool editable);
     std::string m_textureCacheStatus;
@@ -1440,6 +1497,8 @@ private:
     bool m_showAirMotorWireframes = true;
     bool m_showLightIcons = true;
     bool m_showAudioIcons = true;
+    // MP2: Matter Emitters' viewport icons.
+    bool m_showMatterIcons = true;
     bool m_showCameraIcons = true;
     std::vector<ViewportIcons::Icon> m_viewportIcons;
     // Audio.2B: facing direction of each visible Audio Listener icon; the active listener is highlighted.
@@ -1468,6 +1527,7 @@ private:
         bool audioSource = false;
         bool audioListener = false;
         bool activeListener = false;
+        bool matterEmitter = false;
         // ECS phase 6 (6f): the entity's DocumentOrder key when built from the registry (0 otherwise).
         std::uint64_t orderKey = 0;
     };
@@ -1487,6 +1547,7 @@ private:
         bool cameraIcons = false;
         bool lightIcons = false;
         bool audioIcons = false;
+        bool matterIcons = false;
 
         bool operator==(const ViewportIconSourceKey&) const = default;
     };
@@ -1689,7 +1750,9 @@ private:
         const std::optional<AirMotorComponent>& before, const std::optional<AirMotorComponent>& after);
     void ValidateAirMotorManagementPopup(IDemoScene& scene);
     void DismissAirMotorManagementPopup();
-    void DrawObjectMistEmitterControls(IDemoScene& scene);
+    void DrawObjectMistEmitterControls(IDemoScene& scene, const ProjectAssetRegistry& registry);
+    // A combo of the project's substances (and None); true when the choice changed (MatterControls.cpp).
+    static bool DrawSubstanceCombo(const char* label, const ProjectAssetRegistry& registry, std::string& reference);
     // Streaming Source and Streaming Crossing (StreamingComponentControls.cpp).
     void DrawObjectStreamingControls(IDemoScene& scene, const ProjectAssetRegistry& registry);
     bool CommitObjectStreaming(IDemoScene& scene, const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& before,
@@ -1698,6 +1761,11 @@ private:
     void DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& projectPaths, const ProjectAssetRegistry& registry);
     bool CommitObjectDecal(IDemoScene& scene, const SceneObjectMetadata& selection, const std::optional<DecalComponent>& before,
         const std::optional<DecalComponent>& after);
+    // Matter MP0 (MatterControls.cpp): the Matter Volume and Matter Emitter sections, and the volume boxes in the viewport.
+    void DrawObjectMatterControls(IDemoScene& scene, const ProjectAssetRegistry& registry);
+    bool CommitObjectMatter(IDemoScene& scene, const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& before,
+        const SceneEcs::ComponentValue& after);
+    void DrawMatterOverlay(const IDemoScene& scene, ImDrawList& draw, const Matrix4& viewProjection, ImVec2 origin, ImVec2 size) const;
     void DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& projectPaths, const ProjectAssetRegistry& registry,
         const std::string& reference);
     // Post processing (build/postfx, PostVolumeControls.cpp): the Post Volume Inspector, and the Scene Inspector's Post Processing
@@ -1711,6 +1779,49 @@ private:
     bool CommitObjectRenderOptions(IDemoScene& scene, const SceneObjectMetadata& selection,
         const std::optional<RenderOptionsComponent>& before, const std::optional<RenderOptionsComponent>& after);
     std::string m_renderOptionsEditStatus;
+    // UV tiling per mesh and object (U2/U3, SurfaceUVControls.cpp): the object's per-slot Tiling/Offset overrides (reset arrow
+    // back to the mesh default) and an engine primitive's real-size UVs; one history entry per finished edit.
+    void DrawObjectSurfaceUVControls(IDemoScene& scene, const ProjectAssetRegistry& registry, const SceneObjectInspectorView& view);
+    bool CommitObjectSurfaceUV(IDemoScene& scene, const SceneObjectMetadata& selection,
+        const std::optional<SurfaceUVComponent>& before, const std::optional<SurfaceUVComponent>& after);
+    std::string m_surfaceUVEditStatus;
+    // UV tiling migration (U1, Tools > Migrate Material UV Tiling): materials saved before U1 keep their tiling as legacy
+    // values; the tool moves it onto the open scene's objects (Inspector overrides, one undoable edit) and clears it from the
+    // materials no other scene uses (each file backed up first).
+    struct UVTilingMigration
+    {
+        struct LegacyMaterial
+        {
+            std::string reference;
+            std::string name;
+            std::filesystem::path path;
+            UVTransform legacy;
+            // Project scenes other than the open one whose file names the material.
+            std::size_t otherScenes = 0;
+        };
+        struct PlannedSlot
+        {
+            std::string objectID;
+            std::string objectName;
+            std::string slot;
+            UVTransform legacy;
+        };
+        bool open = false;
+        bool scanned = false;
+        std::vector<LegacyMaterial> materials;
+        std::vector<PlannedSlot> planned;
+        // Objects naming a legacy material whose mesh slots are not known yet (the mesh is not loaded).
+        std::size_t skippedObjects = 0;
+        std::string status;
+    };
+    UVTilingMigration m_uvMigration;
+    void DrawUVTilingMigrationWindow(IDemoScene& scene, const ProjectPaths& paths, const ProjectAssetRegistry& registry);
+    void ScanUVTilingMigration(IDemoScene& scene, const ProjectPaths& paths, const ProjectAssetRegistry& registry);
+    void ApplyUVTilingMigration(IDemoScene& scene, const ProjectPaths& paths, const ProjectAssetRegistry& registry);
+    // The slot field being dragged or typed ("<object id>|<slot id>"; "|size" for the texture size) and its value meanwhile.
+    std::string m_surfaceUVDraftKey;
+    UVTransform m_surfaceUVDraft;
+    float m_surfaceUVTextureSizeDraft = 1.0f;
     struct PostLookEdit
     {
         SceneHistorySession session;
@@ -1732,6 +1843,15 @@ private:
     std::optional<DecalComponent> m_decalDraft;
     std::string m_decalDraftObject;
     std::string m_decalEditStatus;
+    // Matter MP0: the Inspector's drafts, status and the renderer's counters.
+    std::optional<MatterVolumeComponent> m_matterVolumeDraft;
+    std::optional<MatterEmitterComponent> m_matterEmitterDraft;
+    std::optional<MatterSurfaceComponent> m_matterSurfaceDraft;
+    std::string m_matterDraftObject;
+    std::string m_matterEditStatus;
+    MatterStatistics m_matterStatistics;
+    std::vector<std::string> m_matterOrphanEmitters;
+    bool m_matterPaused = false;
     bool m_showDecalBounds = false;
     DecalCellHash::Statistics m_decalCellStatistics;
     struct DecalPlacementState
@@ -2027,6 +2147,7 @@ private:
     std::array<float, 18> m_airMotorDragDrafts{};
     std::map<std::uint64_t, AirMotorEmissionStatus> m_airMotorEmission;
     std::uint32_t m_airStepCount = 0;
+    bool m_airBuoyantLastStep = false;
     std::string m_airMotorEditStatus;
     std::uint64_t m_airMotorControlsRevision = 0;
     void DrawObjectLightControls(IDemoScene& scene);
@@ -2069,6 +2190,8 @@ private:
     std::string m_scriptEditStatus;
     std::uint64_t m_scriptControlsRevision = 0;
     std::array<char, 128> m_scriptSearch{};
+    // Assets in any folder (D5): the script picker's flat list.
+    AssetPicker m_scriptList;
     struct ScriptClassList
     {
         std::string reference;
@@ -2519,6 +2642,8 @@ private:
     bool m_pathingOverlay = false;
     std::string m_acousticEditStatus;
     std::array<char, 128> m_acousticMaterialSearch{};
+    // Assets in any folder (D5): the project acoustic materials' flat list (it shares the search box above).
+    AssetPicker m_acousticMaterialList;
     enum class AudioComponentKind
     {
         Source,

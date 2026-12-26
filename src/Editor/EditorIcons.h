@@ -8,7 +8,7 @@
 
 enum class EditorIcon : unsigned int
 {
-    Box, Camera, File, Folder, Light, Spot, Point, Directional, Play, Stop, AudioSource, AudioListener, AudioWaveform, Warning, Count
+    Box, Camera, File, Folder, Light, Spot, Point, Directional, Play, Stop, AudioSource, AudioListener, AudioWaveform, Warning, MatterEmitter, Count
 };
 
 constexpr EditorIcon SceneObjectIcon(bool camera, const LightComponent* light)

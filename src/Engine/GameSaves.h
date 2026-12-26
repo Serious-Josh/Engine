@@ -106,6 +106,9 @@ private:
     bool m_succeeded = false;
     SaveGames::Data m_data;
     std::shared_ptr<const Weather::WeatherSystem::Save> m_weatherSave;
+    // Matter MP6 (design 12.2): the saved volumes' particles are being read back (and for how many frames so far).
+    bool m_matterSave = false;
+    std::uint32_t m_matterSaveFrames = 0;
     JobPool::Handle m_job;
     std::shared_ptr<Outcome> m_outcome;
     double m_captureMilliseconds = 0.0;

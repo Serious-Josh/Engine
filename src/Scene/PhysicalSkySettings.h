@@ -261,6 +261,24 @@ struct PhysicalSkySettings
     std::array<float, 3> rayleighAbsorption{0.0f, 0.0f, 0.0f};
     float rayleighScaleHeightKm = 8.0f;
 
+    // Custom sky SK-3 (Custom Planet > Air > Sky Color): the color and thickness the air's Rayleigh scattering was solved for
+    // (SkyAtmosphereModel::SolveSkyColor), kept so the Sky window shows the pick; the sky reads only rayleighScattering. color is
+    // linear in its mode (0 sRGB, 1 Display P3, 2 Rec.2020, as ColorInputMode); thickness is relative to Earth's air. Written only
+    // when set (scenes without it are unchanged); not cooked (games use the solved coefficients).
+    struct SkyColorPick
+    {
+        static constexpr float MinimumThickness = 0.05f;
+        static constexpr float MaximumThickness = 20.0f;
+
+        std::array<float, 3> color{0.25f, 0.45f, 1.0f};
+        std::uint8_t mode = 0;
+        float thickness = 1.0f;
+
+        bool operator==(const SkyColorPick&) const = default;
+    };
+
+    std::optional<SkyColorPick> skyColorPick;
+
     // Aerosols: Mie scattering and absorption with an exponential density; mieAnisotropy is the Cornette-Shanks g.
     std::array<float, 3> mieScattering = EarthMieScattering;
     std::array<float, 3> mieAbsorption = EarthMieAbsorption;
@@ -608,6 +626,13 @@ inline bool ValidatePhysicalSkySettings(const PhysicalSkySettings& settings, std
         !channelsWithin(settings.ozoneAbsorption, 0.0f, maximumCoefficient))
     {
         return fail("Scattering and absorption coefficients must be finite, from 0 to 10,000 x 10^-6 per metre.");
+    }
+
+    if(settings.skyColorPick && (!channelsWithin(settings.skyColorPick->color, 0.0f, 1.0f) || settings.skyColorPick->mode > 2 ||
+        !within(settings.skyColorPick->thickness, PhysicalSkySettings::SkyColorPick::MinimumThickness,
+            PhysicalSkySettings::SkyColorPick::MaximumThickness)))
+    {
+        return fail("Sky Color channels must be from 0 to 1, its mode sRGB, Display P3 or Rec.2020 and its thickness 0.05 to 20.");
     }
 
     if(!within(settings.rayleighScaleHeightKm, PhysicalSkySettings::MinimumScaleHeightKm, PhysicalSkySettings::MaximumScaleHeightKm) ||

@@ -101,6 +101,20 @@ cbuffer SkyAtmosphereConstants : register(b0)
     // behind a cloud gets the cloud's true transmittance (SkyMarchClouds). Above 1: no ray does.
     float cloudDiskCosine;
     uint2 nightPadding;
+
+    // Custom sky SK-2 (CK2): the sun's glow in the environment (radiance above the atmosphere in render units; SkyGlowRadiance).
+    float3 glowRadiance;
+    float glowRadius;
+
+    float glowFalloff;
+    uint glowTextureIndex;
+    float glowTextureNormalization;
+    // CK6: the sun's angular radius (radians); sunDiskAverage: the sun's terms average SKY_DISK_AVERAGE_SAMPLES directions over it.
+    float sunAngularRadius;
+
+    uint sunDiskAverage;
+    uint glowEnabled;
+    uint2 customSkyPadding;
 }
 
 // S4 (§4.12.3): HDRP's Artistic Overrides, applied to the sky's radiance toward a direction for the environment and the sky-view map
@@ -422,7 +436,25 @@ float3 SkyNightEmission(SkyAtmosphereParameters atmosphere, float3 direction, bo
 // the sky luminance factor, with the artistic overrides.
 float3 SkyBakedRadiance(SkyAtmosphereParameters atmosphere, float3 direction, bool includeStars)
 {
-    float3 radiance = SkyRadianceFromCamera(atmosphere, direction, directionToSun) * sunIrradiance;
+    float3 radiance;
+
+    // Custom sky CK6: a large sun (above 1 degree in radius) lights the sky from its whole disk: the mean over directions spread
+    // over it. The planet hides the samples below the horizon (their transmittance is 0), so a setting disk weights the part above.
+    if(sunDiskAverage != 0u)
+    {
+        float3 sum = float3(0.0f, 0.0f, 0.0f);
+
+        for(uint sample = 0u; sample < SKY_DISK_AVERAGE_SAMPLES; ++sample)
+        {
+            sum += SkyRadianceFromCamera(atmosphere, direction, SkyDiskSampleDirection(directionToSun, sunAngularRadius, sample));
+        }
+
+        radiance = sum * (sunIrradiance / float(SKY_DISK_AVERAGE_SAMPLES));
+    }
+    else
+    {
+        radiance = SkyRadianceFromCamera(atmosphere, direction, directionToSun) * sunIrradiance;
+    }
 
     if(moonEnabled != 0u)
     {
@@ -475,6 +507,39 @@ void CSEnvironment(uint3 dispatchThread : SV_DispatchThreadID)
     {
         const SkyAtmosphereParameters atmosphere = LoadSkyAtmosphere();
         radiance = SkyBakedRadiance(atmosphere, direction, true);
+    }
+
+    // Custom sky SK-2 (CK2): the sun's glow, so it lights the scene, its reflections and the light sampling (the sky-view map leaves
+    // it out: camera rays draw it per pixel). Above the atmosphere, through the air toward the texel (the sky luminance factor and
+    // the artistic overrides do not apply: it is the sun's light). Texels near the glow average 4 x 4 positions over the texel, so a
+    // glow a few texels wide keeps its energy.
+    if(glowEnabled != 0u && direction.y > -0.5f)
+    {
+        const float2 texelSize = 1.0f / float2(float(environmentWidth), float(environmentHeight));
+        const float reach = sunAngularRadius + glowRadius + 2.0f * PI * max(texelSize.x, texelSize.y);
+
+        if(dot(direction, directionToSun) >= cos(min(reach, PI)))
+        {
+            float3 glow = float3(0.0f, 0.0f, 0.0f);
+
+            for(uint sample = 0u; sample < 16u; ++sample)
+            {
+                const float2 offset = (float2(float(sample % 4u), float(sample / 4u)) + 0.5f) / 4.0f - 0.5f;
+                const float3 at = normalize(EquirectangularUVToDirection(uv + offset * texelSize));
+                glow += SkyGlowRadiance(glowRadiance, glowRadius, glowFalloff, glowTextureIndex, glowTextureNormalization,
+                    sunAngularRadius, directionToSun, at);
+            }
+
+            const SkyAtmosphereParameters atmosphere = LoadSkyAtmosphere();
+            const SkyRay ray = MakeSkyRay(atmosphere, cameraAltitude, direction);
+
+            if(SkyDistanceToGround(ray) < 0.0f && any(glow > 0.0f))
+            {
+                Texture2D<float4> transmittanceLut = ResourceDescriptorHeap[transmittanceIndex];
+                radiance += glow * (1.0f / 16.0f) * SampleSkyTransmittance(atmosphere, transmittanceLut, lutSampler,
+                    TransmittanceLutSize(), ray.radius, ray.rho2, direction.y);
+            }
+        }
     }
 
     // S5 (§14.3): the clouds over the sky, so the CDF, the cubes and every non-delta miss see them (the sky-view map stays clear:
@@ -542,6 +607,21 @@ void CSAerialPerspective(uint3 dispatchThread : SV_DispatchThreadID)
     const float cosView = dot(direction, directionToSun);
     const float rayleighPhase = SkyRayleighPhase(cosView);
     const float miePhase = SkyCornetteShanksPhase(atmosphere.miePhaseG, cosView);
+    // Custom sky CK6: a large sun's terms average SKY_DISK_AVERAGE_SAMPLES directions over its disk (as SkyBakedRadiance).
+    const bool diskAverage = sunDiskAverage != 0u;
+    float3 diskSun[SKY_DISK_AVERAGE_SAMPLES];
+    float diskRayleighPhase[SKY_DISK_AVERAGE_SAMPLES];
+    float diskMiePhase[SKY_DISK_AVERAGE_SAMPLES];
+
+    [unroll]
+    for(uint diskSample = 0u; diskSample < SKY_DISK_AVERAGE_SAMPLES; ++diskSample)
+    {
+        diskSun[diskSample] = diskAverage ? SkyDiskSampleDirection(directionToSun, sunAngularRadius, diskSample) : directionToSun;
+        const float diskCosView = dot(direction, diskSun[diskSample]);
+        diskRayleighPhase[diskSample] = SkyRayleighPhase(diskCosView);
+        diskMiePhase[diskSample] = SkyCornetteShanksPhase(atmosphere.miePhaseG, diskCosView);
+    }
+
     // S5B: the moon's single scattering (as the sky-view map and the equirect carry it: no multiple scattering, Unreal's rule for
     // the second atmosphere light), with its own phase and transmittance.
     const bool moon = moonEnabled != 0u;
@@ -569,11 +649,30 @@ void CSAerialPerspective(uint3 dispatchThread : SV_DispatchThreadID)
             const float cosSunAt = CosSunZenithAt(ray, distance, radiusAt, directionToSun);
             const SkyMediumSample medium = SampleSkyMedium(atmosphere, altitudeAt);
             const float3 segmentTransmittance = exp(-medium.extinction * step);
-            const float3 sunTransmittance = SunTransmittanceAt(atmosphere, radiusAt, rho2At, cosSunAt);
-            const float3 multipleScattering = SampleSkyMultipleScattering(atmosphere, multipleScatteringLut, lutSampler, altitudeAt,
+            float3 sunTransmittance = SunTransmittanceAt(atmosphere, radiusAt, rho2At, cosSunAt);
+            float3 multipleScattering = SampleSkyMultipleScattering(atmosphere, multipleScatteringLut, lutSampler, altitudeAt,
                 cosSunAt) * atmosphere.multipleScatteringFactor;
-            const float3 source = (medium.rayleighScattering * rayleighPhase + medium.mieScattering * miePhase) * sunTransmittance +
+            float3 source = (medium.rayleighScattering * rayleighPhase + medium.mieScattering * miePhase) * sunTransmittance +
                 medium.scattering * multipleScattering;
+
+            if(diskAverage)
+            {
+                float3 sunSum = float3(0.0f, 0.0f, 0.0f);
+                float3 multipleSum = float3(0.0f, 0.0f, 0.0f);
+
+                [unroll]
+                for(uint diskSample = 0u; diskSample < SKY_DISK_AVERAGE_SAMPLES; ++diskSample)
+                {
+                    const float diskCosSun = CosSunZenithAt(ray, distance, radiusAt, diskSun[diskSample]);
+                    sunSum += (medium.rayleighScattering * diskRayleighPhase[diskSample] + medium.mieScattering *
+                        diskMiePhase[diskSample]) * SunTransmittanceAt(atmosphere, radiusAt, rho2At, diskCosSun);
+                    multipleSum += SampleSkyMultipleScattering(atmosphere, multipleScatteringLut, lutSampler, altitudeAt, diskCosSun);
+                }
+
+                multipleScattering = multipleSum * (atmosphere.multipleScatteringFactor / float(SKY_DISK_AVERAGE_SAMPLES));
+                source = sunSum / float(SKY_DISK_AVERAGE_SAMPLES) + medium.scattering * multipleScattering;
+            }
+
             const float3 segment = SkySegmentIntegral(medium.extinction, segmentTransmittance, step);
             scattered += throughput * source * segment;
             skyScattered += throughput * medium.scattering * multipleScattering * segment;

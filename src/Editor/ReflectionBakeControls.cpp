@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Core/Log.h"
@@ -930,20 +931,20 @@ void Editor::DrawReflectionBakeControls(IDemoScene& scene, const SceneObjectMeta
     switch(display)
     {
     case ReflectionBakes::DisplayState::Valid:
-        ImGui::TextColored(ValidColor, "Status: %s", ToString(display));
+        InspectorLayout::TextColored(ValidColor, "Status: %s", ToString(display));
         break;
     case ReflectionBakes::DisplayState::Partial:
     case ReflectionBakes::DisplayState::Stale:
-        ImGui::TextColored(WarningColor, "Status: %s", ToString(display));
+        InspectorLayout::TextColored(WarningColor, "Status: %s", ToString(display));
         break;
     case ReflectionBakes::DisplayState::Failed:
-        ImGui::TextColored(ErrorColor, "Status: %s", ToString(display));
+        InspectorLayout::TextColored(ErrorColor, "Status: %s", ToString(display));
         break;
     case ReflectionBakes::DisplayState::Baking:
-        ImGui::Text("Status: %s", ToString(display));
+        InspectorLayout::Text("Status: %s", ToString(display));
         break;
     default:
-        ImGui::TextDisabled("Status: %s%s", ToString(display), queued ? " (queued)" : "");
+        InspectorLayout::TextDisabled("Status: %s%s", ToString(display), queued ? " (queued)" : "");
         break;
     }
 
@@ -955,12 +956,12 @@ void Editor::DrawReflectionBakeControls(IDemoScene& scene, const SceneObjectMeta
         {
             return layer.state == ReflectionBakes::LayerState::Valid;
         }));
-        ImGui::Text("%zu of %zu layers valid (listener reverb and %zu static sources).", valid, status.layers.size(),
+        InspectorLayout::Text("%zu of %zu layers valid (listener reverb and %zu static sources).", valid, status.layers.size(),
             status.layers.empty() ? std::size_t{0} : status.layers.size() - 1);
 
         if(status.assetProblem != ReflectionBakes::StaleReason::None)
         {
-            ImGui::TextColored(WarningColor, "%s.", ReflectionBakes::ToString(status.assetProblem));
+            InspectorLayout::TextColored(WarningColor, "%s.", ReflectionBakes::ToString(status.assetProblem));
         }
         else if(!status.probesReady)
         {
@@ -1003,19 +1004,19 @@ void Editor::DrawReflectionBakeControls(IDemoScene& scene, const SceneObjectMeta
 
             if(hidden > 0)
             {
-                ImGui::TextDisabled("and %zu more.", hidden);
+                InspectorLayout::TextDisabled("and %zu more.", hidden);
             }
         }
 
         if(!status.unused.empty())
         {
-            ImGui::TextDisabled("%zu baked layers belong to sources that no longer need one; the next bake removes them.", status.unused.size());
+            InspectorLayout::TextDisabled("%zu baked layers belong to sources that no longer need one; the next bake removes them.", status.unused.size());
         }
     }
 
     if(failure != m_reflectionBakeFailures.end() && !current)
     {
-        ImGui::TextColored(ErrorColor, "%s", failure->second.c_str());
+        InspectorLayout::TextColored(ErrorColor, "%s", failure->second.c_str());
     }
 
     if(current)
@@ -1033,16 +1034,16 @@ void Editor::DrawReflectionBakeControls(IDemoScene& scene, const SceneObjectMeta
         }
         else if(baking.waitingForProbes)
         {
-            ImGui::TextUnformatted("Generating probes first.");
+            InspectorLayout::TextUnformatted("Generating probes first.");
         }
 
         const bool cancelling = !m_reflectionBake->stopReason.empty() || (baking.job && baking.job->IsCancelRequested());
 
         if(cancelling)
         {
-            ImGui::TextDisabled("Cancelling: the bake stops at its next probe.");
+            InspectorLayout::TextDisabled("Cancelling: the bake stops at its next probe.");
         }
-        else if(ImGui::Button("Cancel Bake"))
+        else if(InspectorLayout::Button("Cancel Bake"))
         {
             // One volume of Bake All stops alone; a single-volume run stops whole.
             if(m_reflectionBake->all && baking.job)
@@ -1064,13 +1065,13 @@ void Editor::DrawReflectionBakeControls(IDemoScene& scene, const SceneObjectMeta
     if(notReady)
     {
         ImGui::PushStyleColor(ImGuiCol_Text, WarningColor);
-        ImGui::TextWrapped("%s", notReady->c_str());
+        InspectorLayout::TextLine("%s", notReady->c_str());
         ImGui::PopStyleColor();
     }
 
     ImGui::BeginDisabled(blocked || !canBake || busy || !volume.enabled);
 
-    if(ImGui::Button("Bake Reflections"))
+    if(InspectorLayout::Button("Bake Reflections"))
     {
         StartReflectionBake(scene, {object.id}, false, false, "Bake Reflections: " + DisplayName(object));
     }
@@ -1079,7 +1080,7 @@ void Editor::DrawReflectionBakeControls(IDemoScene& scene, const SceneObjectMeta
     ImGui::SameLine();
     ImGui::BeginDisabled(blocked || busy || volume.bakedReflections.empty());
 
-    if(ImGui::Button("Clear Bake"))
+    if(InspectorLayout::Button("Clear Bake"))
     {
         // Only the reference goes, so undo restores the bake. The file waits for Unused Probe Files.
         ProbeVolumeComponent cleared = volume;
@@ -1096,7 +1097,7 @@ void Editor::DrawReflectionBakeControls(IDemoScene& scene, const SceneObjectMeta
     ImGui::EndDisabled();
     ImGui::BeginDisabled(blocked || !canBake || busy);
 
-    if(ImGui::Button("Bake All Reflections"))
+    if(InspectorLayout::Button("Bake All Reflections"))
     {
         StartBakeAll(scene, false);
     }
@@ -1108,7 +1109,7 @@ void Editor::DrawReflectionBakeControls(IDemoScene& scene, const SceneObjectMeta
 
     ImGui::SameLine();
 
-    if(ImGui::Button("Force Rebake All"))
+    if(InspectorLayout::Button("Force Rebake All"))
     {
         StartBakeAll(scene, true);
     }
@@ -1122,10 +1123,10 @@ void Editor::DrawReflectionBakeControls(IDemoScene& scene, const SceneObjectMeta
 
     if(!canBake)
     {
-        ImGui::TextDisabled("Baking needs Steam Audio active in this project.");
+        InspectorLayout::TextDisabled("Baking needs Steam Audio active in this project.");
     }
 
-    if(ImGui::TreeNode("Bake Settings"))
+    if(InspectorLayout::TreeNode("Bake Settings"))
     {
         ReflectionBakeSettings& settings = m_probeDraft.bakeSettings;
         bool commit = false;
@@ -1136,25 +1137,25 @@ void Editor::DrawReflectionBakeControls(IDemoScene& scene, const SceneObjectMeta
         const std::uint32_t maximumSamples = ReflectionBakeSettings::MaximumDiffuseSamples;
         const std::uint32_t minimumBounces = ReflectionBakeSettings::MinimumBounces;
         const std::uint32_t maximumBounces = ReflectionBakeSettings::MaximumBounces;
-        ImGui::DragScalar("Rays", ImGuiDataType_U32, &settings.rays, 64.0f, &minimumRays, &maximumRays, "%u", ImGuiSliderFlags_AlwaysClamp);
+        InspectorLayout::DragScalar("Rays", ImGuiDataType_U32, &settings.rays, 64.0f, &minimumRays, &maximumRays, "%u", ImGuiSliderFlags_AlwaysClamp);
         commit = ImGui::IsItemDeactivatedAfterEdit() || commit;
-        ImGui::DragScalar("Diffuse Samples", ImGuiDataType_U32, &settings.diffuseSamples, 8.0f, &minimumSamples, &maximumSamples, "%u",
+        InspectorLayout::DragScalar("Diffuse Samples", ImGuiDataType_U32, &settings.diffuseSamples, 8.0f, &minimumSamples, &maximumSamples, "%u",
             ImGuiSliderFlags_AlwaysClamp);
         commit = ImGui::IsItemDeactivatedAfterEdit() || commit;
-        ImGui::DragScalar("Bounces", ImGuiDataType_U32, &settings.bounces, 0.25f, &minimumBounces, &maximumBounces, "%u", ImGuiSliderFlags_AlwaysClamp);
+        InspectorLayout::DragScalar("Bounces", ImGuiDataType_U32, &settings.bounces, 0.25f, &minimumBounces, &maximumBounces, "%u", ImGuiSliderFlags_AlwaysClamp);
         commit = ImGui::IsItemDeactivatedAfterEdit() || commit;
-        ImGui::DragFloat("Irradiance Minimum (m)", &settings.irradianceMinimumDistance, 0.01f, ReflectionBakeSettings::MinimumIrradianceDistance,
+        InspectorLayout::DragFloat("Irradiance Minimum (m)", &settings.irradianceMinimumDistance, 0.01f, ReflectionBakeSettings::MinimumIrradianceDistance,
             ReflectionBakeSettings::MaximumIrradianceDistance, "%.2f", ImGuiSliderFlags_AlwaysClamp);
         commit = ImGui::IsItemDeactivatedAfterEdit() || commit;
 
-        if(ImGui::Button("Reset to Defaults"))
+        if(InspectorLayout::Button("Reset to Defaults"))
         {
             settings = ReflectionBakeSettings{};
             commit = true;
         }
 
         ImGui::EndDisabled();
-        ImGui::TextDisabled("Order %u and duration %.1f s follow the simulator. Changing a setting makes only this volume's layers stale.",
+        InspectorLayout::TextDisabled("Order %u and duration %.1f s follow the simulator. Changing a setting makes only this volume's layers stale.",
             ReflectionBakes::BakeOrder, static_cast<double>(ReflectionBakes::BakeDuration));
 
         if(commit && !(settings == volume.bakeSettings))
@@ -1187,6 +1188,6 @@ void Editor::DrawReflectionBakeControls(IDemoScene& scene, const SceneObjectMeta
 
     if(!m_reflectionBakeMessage.empty())
     {
-        ImGui::TextWrapped("%s", m_reflectionBakeMessage.c_str());
+        InspectorLayout::TextLine("%s", m_reflectionBakeMessage.c_str());
     }
 }

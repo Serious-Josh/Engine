@@ -2,6 +2,7 @@
 // history entry, validated as a whole (never clamped), numeric fields committed when their edit transaction completes.
 
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/InspectorNumericDrag.h"
 #include "DemoContent/FileBackedDemoScene.h"
 
@@ -421,11 +422,11 @@ void Editor::DrawObjectAirMotorControls(IDemoScene& scene)
     ImGui::PushID(selection->objectID.c_str());
     ImGui::PushID("AirMotor");
     ImGui::Separator();
-    ImGui::TextUnformatted("Air Motor");
+    InspectorLayout::TextUnformatted("Air Motor");
     ImGui::SameLine();
     ImGui::BeginDisabled(blocked);
 
-    if(ImGui::SmallButton("..."))
+    if(InspectorLayout::SmallButton("..."))
     {
         m_airMotorManagementPopup = ComponentPopupTarget{*m_historySession, *selection, m_historyEpoch, ImGui::GetID("AirMotorManagement")};
         ImGui::OpenPopup("AirMotorManagement");
@@ -473,7 +474,7 @@ void Editor::DrawObjectAirMotorControls(IDemoScene& scene)
     const AirMotorComponent motor = *object.airMotor;
     bool enabled = motor.enabled;
 
-    if(ImGui::Checkbox("Enabled", &enabled) && !blocked)
+    if(InspectorLayout::Checkbox("Enabled", &enabled) && !blocked)
     {
         auto edited = motor;
         edited.enabled = enabled;
@@ -484,7 +485,7 @@ void Editor::DrawObjectAirMotorControls(IDemoScene& scene)
     const char* typeNames[] = {"Directional", "Omni", "Vortex", "Moving", "Cylinder"};
     int typeIndex = static_cast<int>(motor.type);
 
-    if(ImGui::Combo("Type", &typeIndex, typeNames, IM_ARRAYSIZE(typeNames)) && !blocked && typeIndex != static_cast<int>(motor.type))
+    if(InspectorLayout::Combo("Type", &typeIndex, typeNames, IM_ARRAYSIZE(typeNames)) && !blocked && typeIndex != static_cast<int>(motor.type))
     {
         auto edited = motor;
         edited.type = static_cast<AirMotorType>(typeIndex);
@@ -524,7 +525,7 @@ void Editor::DrawObjectAirMotorControls(IDemoScene& scene)
     }
 
     ImGui::EndDisabled();
-    ImGui::TextWrapped("%s", motor.enabled ? Explanation(motor.type) : "Disabled: moves no air.");
+    InspectorLayout::TextLine("%s", motor.enabled ? Explanation(motor.type) : "Disabled: moves no air.");
 
     if(motor.enabled)
     {
@@ -532,23 +533,41 @@ void Editor::DrawObjectAirMotorControls(IDemoScene& scene)
 
         if(status == m_airMotorEmission.end())
         {
-            ImGui::TextDisabled("Emission check: needs Simulate air, with the motor reaching the air window.");
-        }
-        else if(const std::string warning = EmissionWarning(status->second, motor); !warning.empty())
-        {
-            ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.7f, 0.25f, 1.0f));
-            ImGui::TextWrapped("%s", warning.c_str());
-            ImGui::PopStyleColor();
+            InspectorLayout::TextDisabled("Emission check: needs Simulate air, with the motor reaching the air window.");
         }
         else
         {
-            ImGui::TextDisabled("Emission: all %u points in open air.", status->second.samples);
+            // AIR fix B: the emission points' states say nothing about whether any air receives the force; the field's count of the
+            // pieces the motor drives does. 0 is a silent no-op, so it is said first.
+            if(status->second.driven == 0)
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.45f, 0.35f, 1.0f));
+                InspectorLayout::TextLine("%s", "Drives no air: no open air cell inside this motor's region is reachable from its emission "
+                    "geometry, so it applies no force. Enlarge or move the region into open air.");
+                ImGui::PopStyleColor();
+            }
+
+            if(const std::string warning = EmissionWarning(status->second, motor); !warning.empty())
+            {
+                ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.7f, 0.25f, 1.0f));
+                InspectorLayout::TextLine("%s", warning.c_str());
+                ImGui::PopStyleColor();
+            }
+            else if(status->second.driven > 0)
+            {
+                InspectorLayout::TextDisabled("Emission: all %u points in open air; drives %u air cell pieces.", status->second.samples,
+                    status->second.driven);
+            }
+            else
+            {
+                InspectorLayout::TextDisabled("Emission: all %u points in open air.", status->second.samples);
+            }
         }
     }
 
     if(!m_airMotorEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_airMotorEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_airMotorEditStatus.c_str());
     }
 
     ImGui::PopID();

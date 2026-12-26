@@ -12,6 +12,7 @@
 
 class MaterialDetailsPanel;
 class MeshDetailsPanel;
+class SubstanceEditorPanel;
 
 // Asset editor tabs AE1/AE7: the tab strip under the menu bar. The first tab is the level (it cannot close); every other
 // tab edits one asset (a material or a mesh). Any number of asset tabs may be open; opening an asset that already has a
@@ -19,7 +20,9 @@ class MeshDetailsPanel;
 enum class AssetEditorTabKind
 {
     Material,
-    Mesh
+    Mesh,
+    // Matter MP0.
+    Substance
 };
 
 struct AssetEditorTab
@@ -39,6 +42,8 @@ struct AssetEditorTab
     std::shared_ptr<MaterialDetailsPanel> material;
     // Mesh tabs.
     std::unique_ptr<MeshDetailsPanel> mesh;
+    // Substance tabs (Matter MP0).
+    std::unique_ptr<SubstanceEditorPanel> substance;
 
     AssetPreviewViewport viewport;
     // Set by the strip when the tab holds changes not yet saved (drawn as '*').

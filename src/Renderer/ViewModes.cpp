@@ -241,6 +241,12 @@ void Renderer::RecordViewMode(ID3D12GraphicsCommandList* commandList, EditorView
 
     for(const ForwardDraw& forward : m_forwardDraws)
     {
+        // Matter MP0: particle volumes have no mesh.
+        if(forward.matterVolume >= 0)
+        {
+            continue;
+        }
+
         draw(forward.prepared, lineMode);
     }
 }

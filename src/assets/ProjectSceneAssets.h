@@ -54,6 +54,9 @@ namespace ProjectSceneAssets
         std::vector<std::filesystem::path> skippedLinks;
         // Current scenes classified from a saved digest without being read (diagnostics and tests).
         std::size_t reusedDigests = 0;
+        // Assets in any folder: every regular file the walk saw outside the Engine's reserved folders (links not followed),
+        // project-relative, for asset discovery to reuse this walk.
+        std::vector<std::filesystem::path> allFiles;
     };
 
     // Read-only scan of every .scene file below the project root. A current scene whose saved digest (ContentDigestCache, size +

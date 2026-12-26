@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "imgui.h"
 
 #include <utility>
@@ -32,14 +33,14 @@ void Editor::DrawPhysicsControls()
 {
     ImGui::Separator();
     ImGui::BeginDisabled(m_physicsState != PhysicsState::Stopped || !m_canPlayPhysics || !CanStartPhysics());
-    if (ImGui::Button("Play"))
+    if (InspectorLayout::Button("Play"))
     {
         m_physicsRequest = PhysicsRequest::Play;
     }
     ImGui::EndDisabled();
     ImGui::SameLine();
     ImGui::BeginDisabled(m_physicsState == PhysicsState::Stopped);
-    if (ImGui::Button("Stop"))
+    if (InspectorLayout::Button("Stop"))
     {
         m_physicsRequest = PhysicsRequest::Stop;
     }
@@ -47,12 +48,12 @@ void Editor::DrawPhysicsControls()
     ImGui::SameLine();
     const char* state = m_physicsState == PhysicsState::Playing ? "Playing" :
         m_physicsState == PhysicsState::Stopping ? "Stopping..." : "Stopped";
-    ImGui::TextUnformatted(state);
+    InspectorLayout::TextUnformatted(state);
     DrawCharacterDriveToggle();
     if (!m_physicsMessage.empty())
     {
         ImGui::SameLine();
-        ImGui::TextDisabled("%s", m_physicsMessage.c_str());
+        InspectorLayout::TextDisabled("%s", m_physicsMessage.c_str());
         if (ImGui::IsItemHovered())
         {
             ImGui::SetTooltip("%s", m_physicsMessage.c_str());

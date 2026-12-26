@@ -61,6 +61,13 @@ namespace ContentDigestCache
     // Forgets `path` (a watcher saw it change).
     void Invalidate(const std::filesystem::path& path);
 
+    // Assets in any folder (D7): the last digest known for `path` whatever its stat, including one forgotten or moved away
+    // this session; empty when none. Never reads the file.
+    std::string FindLatest(const std::filesystem::path& path);
+
+    // A file was renamed or moved (same content, size and last-write time): its entry follows it, no rehash.
+    void Move(const std::filesystem::path& from, const std::filesystem::path& to);
+
     // Diagnostics and tests.
     struct Statistics
     {

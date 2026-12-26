@@ -1,4 +1,5 @@
 #include "Scene/MistEmitterComponent.h"
+#include "assets/AssetID.h"
 
 #include <algorithm>
 #include <cmath>
@@ -202,6 +203,17 @@ bool ValidateMistEmitterComponent(const MistEmitterComponent& emitter, std::stri
     if(emitter.mode == MistEmitterMode::Point && emitter.radius > Limits::MaximumPointRadius)
     {
         return Fail(error, "A Point Mist Emitter's radius must be at most 2 m.");
+    }
+
+    // AIR humidity H2.
+    if(!emitter.substance.empty() && !AssetID::ParseReference(emitter.substance))
+    {
+        return Fail(error, "A Mist Emitter's substance must be empty or an asset reference.");
+    }
+
+    if(emitter.water != MistEmitterWater::Vapor && emitter.water != MistEmitterWater::Liquid)
+    {
+        return Fail(error, "Mist Emitter water must be Vapor or Liquid.");
     }
 
     return true;

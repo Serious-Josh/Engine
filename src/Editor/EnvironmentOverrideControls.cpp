@@ -2,6 +2,7 @@
 // §11.3). Each switch is one undoable history entry; enabling or disabling never loses the Local Level's stored values
 // (FileBackedDemoScene::SetEnvironmentOverride).
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
 
@@ -136,7 +137,7 @@ void Editor::DrawEnvironmentOverrideControls(IDemoScene& scene)
     // W4: a composite World preview uses the World's environment, so there are no Local Level override controls.
     if(owner && owner->GetCompositeWorld())
     {
-        if(ImGui::Button("World, levels and streaming"))
+        if(InspectorLayout::Button("World, levels and streaming"))
         {
             m_showWorldWindow = true;
         }
@@ -148,7 +149,7 @@ void Editor::DrawEnvironmentOverrideControls(IDemoScene& scene)
     const auto settings = owner && !owner->IsArchiveActivation() ? owner->GetSceneSettings() : nullptr;
     const SceneDocument* document = settings.get();
 
-    if(!document || document->kind != SceneKind::Local || !ImGui::CollapsingHeader("Environment (Local Level)", ImGuiTreeNodeFlags_DefaultOpen))
+    if(!document || document->kind != SceneKind::Local || !InspectorLayout::CollapsingHeader("Environment (Local Level)", ImGuiTreeNodeFlags_DefaultOpen))
     {
         return;
     }
@@ -169,12 +170,12 @@ void Editor::DrawEnvironmentOverrideControls(IDemoScene& scene)
         ImGui::TextWrapped("Local Level in %s. Inherited groups use the World's values; the World's entities are not loaded.",
             worldLabel.c_str());
         // The sun is an entity: a World's Directional Lights belong to the World and are not part of this standalone preview.
-        ImGui::TextColored(warning, owner->WorldHasDirectionalLights() ?
+        InspectorLayout::TextColored(warning, owner->WorldHasDirectionalLights() ?
             "The World's Directional Lights (sun) are not shown in this standalone preview." :
             "World-owned directional lighting is not shown in this standalone preview.");
         break;
     case EffectiveSceneEnvironment::Source::InvalidWorld:
-        ImGui::TextColored(warning, "Owning World unavailable: %s Inherited groups use the Engine defaults.",
+        InspectorLayout::TextColored(warning, "Owning World unavailable: %s Inherited groups use the Engine defaults.",
             effective.worldProblem.c_str());
         break;
     case EffectiveSceneEnvironment::Source::World:
@@ -189,14 +190,14 @@ void Editor::DrawEnvironmentOverrideControls(IDemoScene& scene)
         bool enabled = FileBackedDemoScene::GetOverride(document->environmentOverrides, info.group);
         ImGui::PushID(static_cast<int>(info.group));
 
-        if(ImGui::Checkbox(info.label, &enabled))
+        if(InspectorLayout::Checkbox(info.label, &enabled))
         {
             std::string error;
             m_environmentOverrideStatus = CommitEnvironmentOverride(scene, static_cast<int>(info.group), enabled, &error) ? std::string{} : error;
         }
 
         ImGui::SameLine();
-        ImGui::TextDisabled(enabled ? "(own %s)" : "(%s from %s)", info.fields, inheritedFrom);
+        InspectorLayout::TextDisabled(enabled ? "(own %s)" : "(%s from %s)", info.fields, inheritedFrom);
         ImGui::PopID();
     }
 
@@ -207,7 +208,7 @@ void Editor::DrawEnvironmentOverrideControls(IDemoScene& scene)
         const AirSimulationSettings stored = document->airSimulation.value_or(AirSimulationSettings{});
         float wind[3] = {stored.ambientVelocity.x, stored.ambientVelocity.y, stored.ambientVelocity.z};
         const float limit = AirSimulationSettings::MaximumAmbientSpeed;
-        ImGui::DragFloat3("Wind (m/s)", wind, 0.05f, -limit, limit, "%.2f");
+        InspectorLayout::DragFloat3("Wind (m/s)", wind, 0.05f, -limit, limit, "%.2f");
 
         if(ImGui::IsItemDeactivatedAfterEdit())
         {
@@ -220,13 +221,13 @@ void Editor::DrawEnvironmentOverrideControls(IDemoScene& scene)
         // Foliage wind: the gusts are part of the wind group.
         float gustStrength = stored.gustStrength;
         float gustSize = stored.gustSize;
-        ImGui::DragFloat("Gust strength", &gustStrength, 0.01f, 0.0f, AirSimulationSettings::MaximumGustStrength, "%.2f");
+        InspectorLayout::DragFloat("Gust strength", &gustStrength, 0.01f, 0.0f, AirSimulationSettings::MaximumGustStrength, "%.2f");
         const bool strengthEdited = ImGui::IsItemDeactivatedAfterEdit();
-        ImGui::DragFloat("Gust size (m)", &gustSize, 0.5f, AirSimulationSettings::MinimumGustSize,
+        InspectorLayout::DragFloat("Gust size (m)", &gustSize, 0.5f, AirSimulationSettings::MinimumGustSize,
             AirSimulationSettings::MaximumGustSize, "%.1f");
         const bool sizeEdited = ImGui::IsItemDeactivatedAfterEdit();
         float canopyShelter = stored.canopyShelter;
-        ImGui::DragFloat("Canopy shelter", &canopyShelter, 0.01f, 0.0f, AirSimulationSettings::MaximumCanopyShelter, "%.2f");
+        InspectorLayout::DragFloat("Canopy shelter", &canopyShelter, 0.01f, 0.0f, AirSimulationSettings::MaximumCanopyShelter, "%.2f");
         const bool shelterEdited = ImGui::IsItemDeactivatedAfterEdit();
 
         if(strengthEdited || sizeEdited || shelterEdited)
@@ -244,7 +245,7 @@ void Editor::DrawEnvironmentOverrideControls(IDemoScene& scene)
 
     if(!m_environmentOverrideStatus.empty())
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_environmentOverrideStatus.c_str());
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_environmentOverrideStatus.c_str());
     }
 }
 

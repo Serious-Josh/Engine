@@ -3,6 +3,7 @@
 // the geometry rules live in Scene/ThreadSetEditing (tested without the Editor).
 
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/SliderInput.h"
 #include "Editor/ScenePrimitiveCreation.h"
 #include "Editor/ViewportLineClip.h"
@@ -266,7 +267,7 @@ bool InputName(const char* label, std::string& value)
     std::array<char, 96> buffer{};
     std::snprintf(buffer.data(), buffer.size(), "%s", value.c_str());
 
-    if(ImGui::InputText(label, buffer.data(), buffer.size()))
+    if(InspectorLayout::InputText(label, buffer.data(), buffer.size()))
     {
         value = buffer.data();
         return true;
@@ -303,13 +304,13 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
     const auto dragCount = [&](const char* label, std::uint32_t& value, int maximum)
     {
         int count = static_cast<int>(value);
-        ImGui::DragInt(label, &count, 0.25f, 0, maximum);
+        InspectorLayout::DragInt(label, &count, 0.25f, 0, maximum);
         value = static_cast<std::uint32_t>((std::clamp)(count, 0, maximum));
         edited(false);
     };
     const auto drag = [&](const char* label, float& value, float speed, float minimum, float maximum, const char* format = "%.3f")
     {
-        ImGui::DragFloat(label, &value, speed, minimum, maximum, format);
+        InspectorLayout::DragFloat(label, &value, speed, minimum, maximum, format);
         edited(false);
     };
     const auto slider = [&](const char* label, float& value)
@@ -318,7 +319,7 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
         edited(false);
     };
 
-    if(!data.fills.empty() && ImGui::TreeNode("Fills"))
+    if(!data.fills.empty() && InspectorLayout::TreeNode("Fills"))
     {
         std::optional<std::uint32_t> removeFill;
         std::optional<std::uint32_t> bakeFill;
@@ -327,11 +328,11 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
         {
             ImGui::PushID(static_cast<int>(fill.id));
 
-            if(ImGui::TreeNode("##Fill", "%s %u (%u threads)", FillKindLabel(fill.kind), fill.id, fill.count))
+            if(InspectorLayout::TreeNode("##Fill", "%s %u (%u threads)", FillKindLabel(fill.kind), fill.id, fill.count))
             {
                 const Threads::ThreadStyle& style = StyleOf(data, fill.style);
 
-                if(ImGui::BeginCombo("Style", style.name.c_str()))
+                if(InspectorLayout::BeginCombo("Style", style.name.c_str()))
                 {
                     for(std::uint32_t index = 0; index < data.styles.size(); ++index)
                     {
@@ -363,7 +364,7 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
                     slider("Crossing", fill.crossing);
                     bool styleWaviness = fill.waviness < 0.0f;
 
-                    if(ImGui::Checkbox("Style waviness", &styleWaviness))
+                    if(InspectorLayout::Checkbox("Style waviness", &styleWaviness))
                     {
                         fill.waviness = styleWaviness ? -1.0f : style.waviness;
                         commit = true;
@@ -404,15 +405,15 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
                         ImGui::PushID(static_cast<int>(index));
                         int type = static_cast<int>(entry.type);
                         ImGui::SetNextItemWidth(130.0f);
-                        edited(ImGui::Combo("##Type", &type, "Scene geometry\0Ceiling hanger\0Wall bracket\0Tray\0Free\0"));
+                        edited(InspectorLayout::Combo("##Type", &type, "Scene geometry\0Ceiling hanger\0Wall bracket\0Tray\0Free\0"));
                         entry.type = static_cast<Threads::SupportType>(type);
                         ImGui::SameLine();
                         ImGui::SetNextItemWidth(80.0f);
-                        ImGui::DragFloat("##Weight", &entry.weight, 0.01f, 0.0f, 100.0f, "weight %.2f");
+                        InspectorLayout::DragFloat("##Weight", &entry.weight, 0.01f, 0.0f, 100.0f, "weight %.2f");
                         edited(false);
                         ImGui::SameLine();
 
-                        if(ImGui::SmallButton("x"))
+                        if(InspectorLayout::SmallButton("x"))
                         {
                             removeType = index;
                         }
@@ -426,7 +427,7 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
                         commit = true;
                     }
 
-                    if(ImGui::SmallButton("Add support type"))
+                    if(InspectorLayout::SmallButton("Add support type"))
                     {
                         fill.supportMix.push_back({Threads::SupportType::WallBracket, 1.0f});
                         commit = true;
@@ -434,10 +435,10 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
 
                     if(!fill.supportEdits.empty())
                     {
-                        ImGui::Text("%zu hand edits", fill.supportEdits.size());
+                        InspectorLayout::Text("%zu hand edits", fill.supportEdits.size());
                         ImGui::SameLine();
 
-                        if(ImGui::SmallButton("Clear edits"))
+                        if(InspectorLayout::SmallButton("Clear edits"))
                         {
                             fill.supportEdits.clear();
                             commit = true;
@@ -452,15 +453,15 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
                 {
                     ImGui::PushID(static_cast<int>(index));
                     ImGui::SetNextItemWidth(110.0f);
-                    ImGui::DragFloat("##Radius", &fill.radiusMix[index].radius, 0.0005f, 0.0005f, 2.0f, "r %.4f m");
+                    InspectorLayout::DragFloat("##Radius", &fill.radiusMix[index].radius, 0.0005f, 0.0005f, 2.0f, "r %.4f m");
                     edited(false);
                     ImGui::SameLine();
                     ImGui::SetNextItemWidth(90.0f);
-                    ImGui::DragFloat("##Weight", &fill.radiusMix[index].weight, 0.01f, 0.0f, 100.0f, "weight %.2f");
+                    InspectorLayout::DragFloat("##Weight", &fill.radiusMix[index].weight, 0.01f, 0.0f, 100.0f, "weight %.2f");
                     edited(false);
                     ImGui::SameLine();
 
-                    if(ImGui::SmallButton("x"))
+                    if(InspectorLayout::SmallButton("x"))
                     {
                         removeRadius = index;
                     }
@@ -474,7 +475,7 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
                     commit = true;
                 }
 
-                if(ImGui::SmallButton("Add radius"))
+                if(InspectorLayout::SmallButton("Add radius"))
                 {
                     fill.radiusMix.push_back({style.radius, 1.0f});
                     commit = true;
@@ -486,13 +487,13 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
                 {
                     ImGui::PushID(static_cast<int>(1000 + index));
                     ImGui::SetNextItemWidth(90.0f);
-                    ImGui::DragFloat("##Weight", &fill.materialMix[index].weight, 0.01f, 0.0f, 100.0f, "weight %.2f");
+                    InspectorLayout::DragFloat("##Weight", &fill.materialMix[index].weight, 0.01f, 0.0f, 100.0f, "weight %.2f");
                     edited(false);
                     ImGui::SameLine();
-                    ImGui::TextUnformatted(fill.materialMix[index].material.c_str());
+                    InspectorLayout::TextUnformatted(fill.materialMix[index].material.c_str());
                     ImGui::SameLine();
 
-                    if(ImGui::SmallButton("x"))
+                    if(InspectorLayout::SmallButton("x"))
                     {
                         removeMaterial = index;
                     }
@@ -506,14 +507,14 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
                     commit = true;
                 }
 
-                ImGui::TextDisabled("Alt-drop a material on a fill thread to add it to the mix.");
+                InspectorLayout::TextDisabled("Alt-drop a material on a fill thread to add it to the mix.");
 
                 if(!fill.threadOverrides.empty())
                 {
-                    ImGui::Text("%zu per-thread overrides", fill.threadOverrides.size());
+                    InspectorLayout::Text("%zu per-thread overrides", fill.threadOverrides.size());
                     ImGui::SameLine();
 
-                    if(ImGui::SmallButton("Clear overrides"))
+                    if(InspectorLayout::SmallButton("Clear overrides"))
                     {
                         fill.threadOverrides.clear();
                         commit = true;
@@ -521,10 +522,10 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
                 }
 
                 ImGui::Separator();
-                ImGui::Text("Seed %llu", static_cast<unsigned long long>(fill.seed));
+                InspectorLayout::Text("Seed %llu", static_cast<unsigned long long>(fill.seed));
                 ImGui::SameLine();
 
-                if(ImGui::SmallButton("Reroll"))
+                if(InspectorLayout::SmallButton("Reroll"))
                 {
                     if(Threads::FillHasTies(data, fill.id))
                     {
@@ -540,9 +541,9 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
 
                 if(ImGui::BeginPopup("RerollTied"))
                 {
-                    ImGui::TextUnformatted("This fill has ties. A reroll keeps them, but they may gather other threads.");
+                    InspectorLayout::TextUnformatted("This fill has ties. A reroll keeps them, but they may gather other threads.");
 
-                    if(ImGui::Button("Reroll"))
+                    if(InspectorLayout::Button("Reroll"))
                     {
                         Threads::RerollFill(data, rerollAsk);
                         rerollAsk = 0;
@@ -552,7 +553,7 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
 
                     ImGui::SameLine();
 
-                    if(ImGui::Button("Cancel"))
+                    if(InspectorLayout::Button("Cancel"))
                     {
                         rerollAsk = 0;
                         ImGui::CloseCurrentPopup();
@@ -565,7 +566,7 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
                 {
                     ImGui::SameLine();
 
-                    if(ImGui::SmallButton("Bake to paths"))
+                    if(InspectorLayout::SmallButton("Bake to paths"))
                     {
                         bakeFill = fill.id;
                     }
@@ -573,7 +574,7 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
 
                 ImGui::SameLine();
 
-                if(ImGui::SmallButton("Remove Fill"))
+                if(InspectorLayout::SmallButton("Remove Fill"))
                 {
                     removeFill = fill.id;
                 }
@@ -598,7 +599,7 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
         ImGui::TreePop();
     }
 
-    if(!data.ties.empty() && ImGui::TreeNode("Ties"))
+    if(!data.ties.empty() && InspectorLayout::TreeNode("Ties"))
     {
         std::optional<std::uint32_t> untie;
 
@@ -606,17 +607,17 @@ void FillAndTieRows(Threads::ThreadSetData& data, bool& commit, std::uint32_t& r
         {
             ImGui::PushID(static_cast<int>(tie.id));
 
-            if(ImGui::TreeNode("##Tie", "Tie %u (%zu threads)", tie.id, tie.members.size()))
+            if(InspectorLayout::TreeNode("##Tie", "Tie %u (%zu threads)", tie.id, tie.members.size()))
             {
                 slider("Tightness", tie.tightness);
                 drag("Wrap length (m)", tie.wrapLength, 0.005f, 0.0f, 5.0f);
                 drag("Fan-out (m)", tie.fanOut, 0.005f, 0.0f, 5.0f);
-                ImGui::Checkbox("Ends here", &tie.endsHere);
+                InspectorLayout::Checkbox("Ends here", &tie.endsHere);
                 edited(ImGui::IsItemEdited());
-                ImGui::Checkbox("Tie mesh", &tie.showMesh);
+                InspectorLayout::Checkbox("Tie mesh", &tie.showMesh);
                 edited(ImGui::IsItemEdited());
 
-                if(ImGui::SmallButton("Untie"))
+                if(InspectorLayout::SmallButton("Untie"))
                 {
                     untie = tie.id;
                 }
@@ -2226,7 +2227,7 @@ void Editor::DrawThreadsWindow(IDemoScene& scene)
 
     if(target)
     {
-        ImGui::Text("Thread Set: %s", target->selection.name.c_str());
+        InspectorLayout::Text("Thread Set: %s", target->selection.name.c_str());
     }
     else
     {
@@ -2258,7 +2259,7 @@ void Editor::DrawThreadsWindow(IDemoScene& scene)
     const Threads::ThreadSetData& data = target ? target->component.data : defaults;
     m_threads.style = (std::min)(m_threads.style, static_cast<std::uint32_t>(data.styles.size() - 1));
 
-    if(ImGui::BeginCombo("Style", data.styles[m_threads.style].name.c_str()))
+    if(InspectorLayout::BeginCombo("Style", data.styles[m_threads.style].name.c_str()))
     {
         for(std::uint32_t index = 0; index < data.styles.size(); ++index)
         {
@@ -2290,20 +2291,20 @@ void Editor::DrawThreadsWindow(IDemoScene& scene)
             "Hold Shift on release to continue the thread from its end. Esc ends the chain.");
         break;
     case ThreadsTool::Line:
-        ImGui::Checkbox("Guide (rail or route, not drawn)", &m_threads.guide);
-        ImGui::Checkbox("Angle snap", &m_threads.angleSnap);
+        InspectorLayout::Checkbox("Guide (rail or route, not drawn)", &m_threads.guide);
+        InspectorLayout::Checkbox("Angle snap", &m_threads.angleSnap);
 
         if(m_threads.angleSnap)
         {
             ImGui::SameLine();
             ImGui::SetNextItemWidth(80.0f);
-            ImGui::Combo("##Step", &m_threads.angleStep, "90\xC2\xB0\00045\xC2\xB0\00015\xC2\xB0\0");
+            InspectorLayout::Combo("##Step", &m_threads.angleStep, "90\xC2\xB0\00045\xC2\xB0\00015\xC2\xB0\0");
         }
 
-        ImGui::Checkbox("Orthogonal routing", &m_threads.orthogonal);
+        InspectorLayout::Checkbox("Orthogonal routing", &m_threads.orthogonal);
         ImGui::TextWrapped("Click to place points; double-click or Enter finishes, Backspace removes the last point, Esc cancels. "
             "Ctrl snaps to the grid, Shift keeps a segment horizontal or vertical.");
-        ImGui::Text("Points: %zu", m_threads.linePoints.size());
+        InspectorLayout::Text("Points: %zu", m_threads.linePoints.size());
         break;
     case ThreadsTool::Edit:
         ImGui::TextWrapped("Drag an anchor to move it, a green diamond to change the sag, a square to shape a curve. "
@@ -2326,11 +2327,11 @@ void Editor::DrawThreadsWindow(IDemoScene& scene)
                 threads += mine ? 1 : 0;
             }
 
-            ImGui::Text("Selected: %zu threads (%zu drawn paths)", threads, paths.size());
+            InspectorLayout::Text("Selected: %zu threads (%zu drawn paths)", threads, paths.size());
             const auto run = [&](const char* label, bool enabled, const char* tooltip, const auto& edit)
             {
                 ImGui::BeginDisabled(!enabled);
-                const bool pressed = ImGui::Button(label);
+                const bool pressed = InspectorLayout::Button(label);
                 ImGui::EndDisabled();
 
                 if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
@@ -2371,13 +2372,13 @@ void Editor::DrawThreadsWindow(IDemoScene& scene)
     ImGui::TextWrapped("Drop a material from the Asset Browser onto a thread of the selected set to override its material "
         "(hold Alt for the whole style).");
     ImGui::Separator();
-    ImGui::Text("Sets %zu, cells %zu, threads %zu", m_threadsStatistics.sets, m_threadsStatistics.cells, m_threadsStatistics.threads);
-    ImGui::Text("Triangles %zu, last generation %.1f ms", m_threadsStatistics.triangles, m_threadsStatistics.lastGenerationMs);
+    InspectorLayout::Text("Sets %zu, cells %zu, threads %zu", m_threadsStatistics.sets, m_threadsStatistics.cells, m_threadsStatistics.threads);
+    InspectorLayout::Text("Triangles %zu, last generation %.1f ms", m_threadsStatistics.triangles, m_threadsStatistics.lastGenerationMs);
 
     if(!m_threads.status.empty())
     {
         ImGui::Separator();
-        ImGui::TextWrapped("%s", m_threads.status.c_str());
+        InspectorLayout::TextLine("%s", m_threads.status.c_str());
     }
 
     ImGui::End();
@@ -2427,11 +2428,11 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
     ImGui::PushID(selection.objectID.c_str());
     ImGui::PushID("ThreadSet");
     ImGui::Separator();
-    ImGui::TextUnformatted("Thread Set");
+    InspectorLayout::TextUnformatted("Thread Set");
     ImGui::SameLine();
     ImGui::BeginDisabled(blocked);
 
-    if(ImGui::SmallButton("..."))
+    if(InspectorLayout::SmallButton("..."))
     {
         ImGui::OpenPopup("ThreadSetManagement");
     }
@@ -2453,11 +2454,11 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
     }
 
     ImGui::BeginDisabled(blocked);
-    ImGui::Checkbox("Enabled", &draft.enabled);
+    InspectorLayout::Checkbox("Enabled", &draft.enabled);
     edited(ImGui::IsItemEdited());
     ImGui::SameLine();
 
-    if(ImGui::Button("Edit Threads..."))
+    if(InspectorLayout::Button("Edit Threads..."))
     {
         m_threads.windowOpen = true;
         m_threads.tool = ThreadsTool::Edit;
@@ -2470,9 +2471,9 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
         hidden += path.guide ? 1 : 0;
     }
 
-    ImGui::Text("%zu threads, %zu guides, %zu fills, %zu ties", data.paths.size() - hidden, hidden, data.fills.size(), data.ties.size());
+    InspectorLayout::Text("%zu threads, %zu guides, %zu fills, %zu ties", data.paths.size() - hidden, hidden, data.fills.size(), data.ties.size());
 
-    if(ImGui::TreeNode("Styles"))
+    if(InspectorLayout::TreeNode("Styles"))
     {
         std::optional<size_t> removeStyle;
 
@@ -2481,37 +2482,37 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
             Threads::ThreadStyle& style = data.styles[index];
             ImGui::PushID(static_cast<int>(index));
 
-            if(ImGui::TreeNode("##Style", "%s", style.name.c_str()))
+            if(InspectorLayout::TreeNode("##Style", "%s", style.name.c_str()))
             {
                 InputName("Name", style.name);
                 edited(false);
-                ImGui::DragFloat("Radius (m)", &style.radius, 0.0005f, 0.0005f, 2.0f, "%.4f");
+                InspectorLayout::DragFloat("Radius (m)", &style.radius, 0.0005f, 0.0005f, 2.0f, "%.4f");
                 edited(false);
-                ImGui::TextWrapped("Material: %s", style.material.empty() ? "(default)" : style.material.c_str());
+                InspectorLayout::TextLine("Material: %s", style.material.empty() ? "(default)" : style.material.c_str());
 
                 if(!style.material.empty())
                 {
                     ImGui::SameLine();
 
-                    if(ImGui::SmallButton("Clear"))
+                    if(InspectorLayout::SmallButton("Clear"))
                     {
                         style.material.clear();
                         commit = true;
                     }
                 }
 
-                ImGui::Checkbox("Rigid (pipe, conduit)", &style.rigid);
+                InspectorLayout::Checkbox("Rigid (pipe, conduit)", &style.rigid);
                 edited(ImGui::IsItemEdited());
 
                 if(style.rigid)
                 {
-                    ImGui::DragFloat("Bend radius (m)", &style.bendRadius, 0.005f, 0.0f, 10.0f, "%.3f");
+                    InspectorLayout::DragFloat("Bend radius (m)", &style.bendRadius, 0.005f, 0.0f, 10.0f, "%.3f");
                     edited(false);
                 }
                 else
                 {
                     int mode = static_cast<int>(style.defaultSpanMode);
-                    edited(ImGui::Combo("Default span", &mode, "Taut\0Hanging\0Curve\0"));
+                    edited(InspectorLayout::Combo("Default span", &mode, "Taut\0Hanging\0Curve\0"));
                     style.defaultSpanMode = static_cast<Threads::SpanMode>(mode);
                     float tautness = Threads::SlackToTautness(style.defaultSlack);
 
@@ -2521,16 +2522,16 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
                     }
 
                     edited(false);
-                    ImGui::DragFloat("Waviness", &style.waviness, 0.001f, 0.0f, 1.0f, "%.3f");
+                    InspectorLayout::DragFloat("Waviness", &style.waviness, 0.001f, 0.0f, 1.0f, "%.3f");
                     edited(false);
                 }
 
                 int detail = static_cast<int>(style.detail.preset);
-                edited(ImGui::Combo("Detail", &detail, "Low\0Medium\0High\0Custom\0"));
+                edited(InspectorLayout::Combo("Detail", &detail, "Low\0Medium\0High\0Custom\0"));
                 style.detail.preset = static_cast<Threads::DetailPreset>(detail);
-                ImGui::Checkbox("Cast shadows", &style.castShadows);
+                InspectorLayout::Checkbox("Cast shadows", &style.castShadows);
                 edited(ImGui::IsItemEdited());
-                ImGui::Checkbox("Visible in reflections", &style.visibleInReflections);
+                InspectorLayout::Checkbox("Visible in reflections", &style.visibleInReflections);
                 edited(ImGui::IsItemEdited());
                 const bool used = std::any_of(data.paths.begin(), data.paths.end(),
                     [index](const Threads::ThreadPath& path) { return path.style == index; }) ||
@@ -2538,7 +2539,7 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
                     [index](const Threads::ThreadFill& fill) { return fill.style == index; });
                 ImGui::BeginDisabled(used || data.styles.size() == 1);
 
-                if(ImGui::SmallButton("Remove Style"))
+                if(InspectorLayout::SmallButton("Remove Style"))
                 {
                     removeStyle = index;
                 }
@@ -2568,7 +2569,7 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
             commit = true;
         }
 
-        if(ImGui::SmallButton("Add Style"))
+        if(InspectorLayout::SmallButton("Add Style"))
         {
             Threads::ThreadStyle style;
             style.name = "Style " + std::to_string(data.styles.size() + 1);
@@ -2579,7 +2580,7 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
         ImGui::TreePop();
     }
 
-    if(ImGui::TreeNode("Threads"))
+    if(InspectorLayout::TreeNode("Threads"))
     {
         std::optional<std::uint32_t> removePath;
 
@@ -2588,10 +2589,10 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
             ImGui::PushID(static_cast<int>(path.id));
             const Threads::ThreadStyle& style = StyleOf(data, path.style);
 
-            if(ImGui::TreeNode("##Path", "%s %u (%s, %zu anchors)", path.guide ? "Guide" : "Thread", path.id, style.name.c_str(),
+            if(InspectorLayout::TreeNode("##Path", "%s %u (%s, %zu anchors)", path.guide ? "Guide" : "Thread", path.id, style.name.c_str(),
                 path.anchors.size()))
             {
-                if(ImGui::BeginCombo("Style", style.name.c_str()))
+                if(InspectorLayout::BeginCombo("Style", style.name.c_str()))
                 {
                     for(std::uint32_t index = 0; index < data.styles.size(); ++index)
                     {
@@ -2609,22 +2610,22 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
                     ImGui::EndCombo();
                 }
 
-                ImGui::DragFloat("Radius override (m)", &path.radius, 0.0005f, 0.0f, 2.0f, path.radius > 0.0f ? "%.4f" : "style");
+                InspectorLayout::DragFloat("Radius override (m)", &path.radius, 0.0005f, 0.0f, 2.0f, path.radius > 0.0f ? "%.4f" : "style");
                 edited(false);
-                ImGui::TextWrapped("Material: %s", path.material.empty() ? "(style)" : path.material.c_str());
+                InspectorLayout::TextLine("Material: %s", path.material.empty() ? "(style)" : path.material.c_str());
 
                 if(!path.material.empty())
                 {
                     ImGui::SameLine();
 
-                    if(ImGui::SmallButton("Clear"))
+                    if(InspectorLayout::SmallButton("Clear"))
                     {
                         path.material.clear();
                         commit = true;
                     }
                 }
 
-                ImGui::Checkbox("Guide", &path.guide);
+                InspectorLayout::Checkbox("Guide", &path.guide);
                 edited(ImGui::IsItemEdited());
 
                 for(size_t span = 0; span < path.spans.size(); ++span)
@@ -2634,7 +2635,7 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
                     int mode = static_cast<int>(value.mode);
                     ImGui::SetNextItemWidth(90.0f);
 
-                    if(ImGui::Combo("##Mode", &mode, "Taut\0Hanging\0Curve\0"))
+                    if(InspectorLayout::Combo("##Mode", &mode, "Taut\0Hanging\0Curve\0"))
                     {
                         const auto chosen = static_cast<Threads::SpanMode>(mode);
 
@@ -2666,13 +2667,13 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
                     else
                     {
                         ImGui::SameLine();
-                        ImGui::TextUnformatted(SpanModeLabel(value.mode));
+                        InspectorLayout::TextUnformatted(SpanModeLabel(value.mode));
                     }
 
                     ImGui::PopID();
                 }
 
-                if(ImGui::SmallButton(path.guide ? "Remove Guide" : "Remove Thread"))
+                if(InspectorLayout::SmallButton(path.guide ? "Remove Guide" : "Remove Thread"))
                 {
                     removePath = path.id;
                 }
@@ -2698,11 +2699,11 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
     ImGui::SeparatorText("Settle");
     int settleMode = static_cast<int>(data.settleMode);
     ImGui::SetNextItemWidth(140.0f);
-    edited(ImGui::Combo("Mode", &settleMode, "Sequential\0Full\0"));
+    edited(InspectorLayout::Combo("Mode", &settleMode, "Sequential\0Full\0"));
     data.settleMode = static_cast<Threads::SettleMode>(settleMode);
 
     // T17: objects whose triangles Settle ignores.
-    if(ImGui::TreeNode("Ignored by Settle", "Ignored by Settle (%zu)", data.settleIgnore.size()))
+    if(InspectorLayout::TreeNode("Ignored by Settle", "Ignored by Settle (%zu)", data.settleIgnore.size()))
     {
         std::optional<size_t> removeIgnore;
 
@@ -2710,10 +2711,10 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
         {
             ImGui::PushID(static_cast<int>(index));
             const auto metadata = owner->GetObjectMetadata(std::string_view(data.settleIgnore[index]));
-            ImGui::TextUnformatted(metadata ? metadata->name.c_str() : "(missing object)");
+            InspectorLayout::TextUnformatted(metadata ? metadata->name.c_str() : "(missing object)");
             ImGui::SameLine();
 
-            if(ImGui::SmallButton("x"))
+            if(InspectorLayout::SmallButton("x"))
             {
                 removeIgnore = index;
             }
@@ -2727,7 +2728,7 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
             commit = true;
         }
 
-        if(ImGui::BeginCombo("Add", "Pick an object..."))
+        if(InspectorLayout::BeginCombo("Add", "Pick an object..."))
         {
             const auto& slots = scene.GetScene().GetSlots();
 
@@ -2771,7 +2772,7 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
             m_threadSettle->progress->threadsDone.load(), m_threadSettle->total);
         ImGui::ProgressBar((std::min)(done, 1.0f), ImVec2(-1.0f, 0.0f), overlay);
 
-        if(ImGui::SmallButton("Cancel Settle"))
+        if(InspectorLayout::SmallButton("Cancel Settle"))
         {
             m_threadSettle->progress->cancel = true;
         }
@@ -2780,7 +2781,7 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
     {
         ImGui::BeginDisabled(m_threadSettle != nullptr || (data.paths.empty() && data.fills.empty()));
 
-        if(ImGui::Button("Settle"))
+        if(InspectorLayout::Button("Settle"))
         {
             StartThreadSettle(scene);
         }
@@ -2791,7 +2792,7 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
         {
             ImGui::SameLine();
 
-            if(ImGui::SmallButton("Clear Settle"))
+            if(InspectorLayout::SmallButton("Clear Settle"))
             {
                 data.strandsFile.clear();
                 data.settleStale = false;
@@ -2801,7 +2802,7 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
     }
 
     const std::string& settleState = ThreadsSettleState(current.data);
-    ImGui::TextWrapped("%s", settleState.empty() ? "Settled; the shapes match the threads." : settleState.c_str());
+    InspectorLayout::TextLine("%s", settleState.empty() ? "Settled; the shapes match the threads." : settleState.c_str());
 
     ImGui::EndDisabled();
 
@@ -2818,7 +2819,7 @@ void Editor::DrawObjectThreadSetControls(IDemoScene& scene)
 
     if(!m_threads.status.empty() && !m_threads.windowOpen)
     {
-        ImGui::TextWrapped("%s", m_threads.status.c_str());
+        InspectorLayout::TextLine("%s", m_threads.status.c_str());
     }
 
     ImGui::PopID();

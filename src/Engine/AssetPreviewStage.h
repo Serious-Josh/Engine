@@ -2,6 +2,8 @@
 
 #include "Editor/AssetPreviewStageRequest.h"
 #include "Renderer/Material.h"
+#include "Renderer/Matter/MatterFrame.h"
+#include "Renderer/Texture.h"
 #include "Scene/FileSceneAssetCatalog.h"
 #include "Scene/Scene.h"
 #include "Scene/SceneLighting.h"
@@ -11,6 +13,8 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <unordered_map>
+#include <utility>
 #include <vector>
 
 class ProjectAssetRegistry;
@@ -115,6 +119,11 @@ public:
         return m_assetMaterial;
     }
 
+    // Matter MP3b (Josh's feedback #1): a Substance tab's particles for the preview frame (the Engine hands them to the renderer):
+    // one emitter of the working substance 2 m above the floor, pointing down, in a Matter Volume over the floor. Empty for other
+    // tabs (and the level's particles are not drawn in the preview). After Update and ConfigureFrame.
+    void CaptureMatter(MatterFrameInput& frame, double deltaSeconds, const ProjectAssetRegistry& registry);
+
 private:
     // What a scene build depends on: a change rebuilds the scene (the slot is re-initialized in the background).
     struct StructureKey
@@ -128,8 +137,20 @@ private:
         std::string savedBytes;
         // Mesh tabs: each slot's default material ("slot=reference;"), so an edited default rebuilds the view.
         std::string slotDefaults;
+        // Matter MP3b: a Substance tab (the floor only; the particles are not scene objects).
+        bool substance = false;
 
         bool operator==(const StructureKey&) const = default;
+    };
+
+    // Matter MP3b: the Substance preview's rows (the working copy at row 0, its glint row, and the substances it turns into, read
+    // from their files), the sprite atlases being loaded and the resident ones with their leases.
+    struct SubstanceRows
+    {
+        std::vector<MatterSubstanceGpu> rows;
+        std::vector<std::pair<std::uint32_t, std::string>> pendingSprites;
+        std::vector<Texture*> spriteTextures;
+        std::unordered_map<const Texture*, Texture::Dependency> leases;
     };
 
     // Kept until no retired slot can still reference them.
@@ -138,6 +159,8 @@ private:
         std::unique_ptr<FileSceneAssetCatalog> catalog;
         std::unique_ptr<Scene> scene;
         std::unique_ptr<Material> groundMaterial;
+        // Matter MP3b: the Substance preview's sprite leases (textures of the retired catalog).
+        std::unordered_map<const Texture*, Texture::Dependency> spriteLeases;
     };
 
     std::unique_ptr<FileSceneAssetCatalog> m_catalog;
@@ -155,6 +178,12 @@ private:
     bool m_frameWind = false;
     float m_frameWindStrength = 1.0f;
     float m_frameWindDirectionDegrees = 0.0f;
+    // Matter MP3b: the frame's Substance preview (none for other tabs), its rows (built for m_substanceRowsFor) and the wind velocity
+    // ConfigureVolumetricsAndWind resolved.
+    std::optional<SubstancePreviewRequest> m_frameSubstance;
+    std::optional<SubstanceData> m_substanceRowsFor;
+    SubstanceRows m_substanceRows;
+    Vector3 m_frameWindVelocity{0.0f, 0.0f, 0.0f};
     // The wind clock (seconds the preview's wind ran) and its identity, new with every scene build (the springs start at rest).
     double m_windSeconds = 0.0;
     std::uint64_t m_windClockIdentity = 0;
@@ -179,4 +208,5 @@ private:
     void ConfigureVolumetricsAndWind(RendererOptions& options, Renderer& renderer, AssetPreviewLighting preset);
     void UpdateCamera(const MaterialPreviewView& view);
     void PublishDraft(const AssetPreviewStageRequest& request, Renderer& renderer);
+    void BuildSubstanceRows(const SubstanceData& draft, const std::filesystem::path& projectRoot, const ProjectAssetRegistry& registry);
 };

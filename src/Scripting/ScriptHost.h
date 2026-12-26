@@ -484,6 +484,38 @@ public:
 
 using SaveValue = std::variant<bool, std::int64_t, float, std::string, std::array<float, 3>>;
 
+// Matter MP6 (design 12.4): a burst of particles a script asks for (namespace Matter): of a substance (asset:<uuid> of a .substance)
+// or as an emitter emits (`emitterKey`, its object key), at a world position, `count` particles at up to `speed` m/s within `spread`
+// degrees of up (a substance burst; an emitter burst uses the emitter's own).
+struct MatterBurstRequest
+{
+    std::string substance;
+    std::string emitterKey;
+    float position[3] = {0.0f, 0.0f, 0.0f};
+    std::uint32_t count = 0;
+    float speed = 1.0f;
+    float spreadDegrees = 180.0f;
+};
+
+// Matter's controls for scripts (namespace Matter). Bursts and emissions happen at the next frame, in the volume containing the place;
+// none outside every volume. Absent (Matter off): every call answers "nothing" (false, 0).
+class MatterService
+{
+public:
+    virtual ~MatterService() = default;
+
+    virtual bool SpawnBurst(const MatterBurstRequest& request) = 0;
+    // An emitter's rate (particles a second) for the rest of the session.
+    virtual bool SetEmitterRate(const std::string& objectKey, float rate) = 0;
+    // A volume on or off for the rest of the session (off: its particles go; its emitters emit nothing).
+    virtual bool SetVolumeEnabled(const std::string& objectKey, bool enabled) = 0;
+    // The water system's interface (MatterReference::ImpactSpray): spray parcels thrown up where a body hits water at `speed` (m/s)
+    // over `area` (m^2). Gives the parcels emitted.
+    virtual std::uint32_t EmitFromImpact(const float (&position)[3], float speed, float area) = 0;
+    // A volume's live particles (the last frame read back; 0 when it is not running).
+    virtual std::uint32_t GetVolumeCount(const std::string& objectKey) const = 0;
+};
+
 // Saved games for scripts (namespace Save). Variables belong to the game, to a level (loaded or not) or to an object; a "place" names
 // one of them while the game runs, 0 is none. Absent: nothing is kept.
 class SaveService
@@ -597,10 +629,16 @@ public:
     // Level streaming (namespace World in scripts); scripts reach it only while their code executes.
     void SetLevelService(LevelService* levels) noexcept;
     void SetSaveService(SaveService* saves) noexcept;
+    // Matter MP6 (namespace Matter in scripts); scripts reach it only while their code executes.
+    void SetMatterService(MatterService* matter) noexcept;
     // Calls the instance's touch callback. `other` is none when that object is already gone: the script gets an invalid handle.
     Result DeliverTouch(InstanceID instance, TouchEventName event, std::optional<std::uint32_t> other, ExecutionLimits limits = {});
     // Calls the instance's OnLevelEvent (EAScript's default does nothing).
     Result DeliverLevelEvent(InstanceID instance, LevelEventName event, const std::string& level, ExecutionLimits limits = {});
+    // Matter MP6 (design 12.4): calls the instance's OnMatterImpact for a hard particle impact (a hero: a few frames late) at a world
+    // position, its energy (joules) and kind ("Drops", "Hot", "Grains", "Ice").
+    Result DeliverMatterImpact(InstanceID instance, const float (&position)[3], float energy, const std::string& kind,
+        ExecutionLimits limits = {});
 
 private:
     friend class ScriptHostVerification;

@@ -1,5 +1,6 @@
 #include "Renderer/Passes/EditorMistPass.h"
 #include "Renderer/ColorSpace.h"
+#include "Renderer/AirHumidity.h"
 #include "Debug/MemoryRegistry.h"
 
 #include "Renderer/DepthBuffer.h"
@@ -7,6 +8,8 @@
 #include "Renderer/RenderTarget.h"
 #include "Renderer/ResourceUploader.h"
 #include "Renderer/MemoryBudget.h"
+#include "Renderer/Matter/MatterSystem.h"
+#include "Renderer/Passes/MistLightingModel.h"
 #include "Renderer/TextureMemoryAllocator.h"
 #include "Renderer/Shader/ShaderLibrary.h"
 #include "Renderer/UploadBuffer.h"
@@ -202,9 +205,60 @@ struct EditorMistConstants
     std::uint32_t hazeLampTilesX = 0;
     // HazeVisibilityPass: the sun and ambient light that reach the haze (UINT32_MAX: open air).
     std::uint32_t hazeVisibilityIndex = UINT32_MAX;
+    // Matter MP3b: the enclosed mist's fill light (EditorMist.hlsl MistAmbientLight; 0: none).
+    float mistIndoorFill = 0.0f;
+    // AIR humidity H0 (MistLightingModel.h): EditorMist.hlsl's MistLightingReference and MistLightingOctaves.
+    std::uint32_t mistLightingFlags = 0;
+    // H0 GM3: the Lights' visibility volume (EditorMist.hlsl CSMistLightShadows; UINT32_MAX: none), its history and mapping.
+    std::uint32_t lightShadowIndex = UINT32_MAX;
+    std::uint32_t lightShadowHistoryIndex = UINT32_MAX;
+    std::uint32_t lightShadowHistoryValid = 0;
+    std::uint32_t lightShadowFrame = 0;
+    float lightShadowNear = 0.0f;
+    float lightShadowSlicesPerLog = 0.0f;
+    std::uint32_t lightShadowSize[3] = {0, 0, 0};
+    float lightShadowLogPerSlice = 0.0f;
+    float lightShadowFar = 0.0f;
+    float lightShadowPreviousNear = 0.0f;
+    float lightShadowPreviousSlicesPerLog = 0.0f;
+    std::uint32_t lightShadowPadding0 = 0;
+    std::uint32_t lightShadowPreviousSize[3] = {0, 0, 0};
+    std::uint32_t lightShadowPadding1 = 0;
+    float lightShadowPreviousCamera[3] = {0.0f, 0.0f, 0.0f};
+    std::uint32_t lightShadowPadding2 = 0;
+    Matrix4 lightShadowWorldToClip;
+    Matrix4 lightShadowPreviousWorldToClip;
+    // AIR humidity H1: AirMistBillows (AirMistRender.hlsli; enabled 0: the Worley detail as before), one 64-byte struct.
+    float billowOffsetA[3] = {0.0f, 0.0f, 0.0f};
+    float billowInverseScale = 0.0f;
+    float billowOffsetB[3] = {0.0f, 0.0f, 0.0f};
+    float billowTimeA = 0.0f;
+    float billowTimeB = 0.0f;
+    float billowWeightA = 1.0f;
+    float billowStill = 0.0f;
+    float billowMaximum = 0.0f;
+    float billowTurbulenceInverse = 0.0f;
+    float billowThicknessLength = 0.0f;
+    std::uint32_t billowNoiseIndex = UINT32_MAX;
+    std::uint32_t billowEnabled = 0;
+    // AIR humidity H2: the humidity words (UINT32_MAX: no water) and g/m^3 of liquid water to mist density.
+    std::uint32_t humidity0Index = UINT32_MAX;
+    std::uint32_t humidity1Index = UINT32_MAX;
+    float waterScale = 0.0f;
+    std::uint32_t humidityPadding = 0;
 };
 
-static_assert(sizeof(EditorMistConstants) == 880);
+static_assert(sizeof(EditorMistConstants) == 1184);
+static_assert(offsetof(EditorMistConstants, billowOffsetA) == 1104);
+static_assert(offsetof(EditorMistConstants, mistLightingFlags) == 884);
+static_assert(offsetof(EditorMistConstants, lightShadowSize) == 912);
+static_assert(offsetof(EditorMistConstants, lightShadowPreviousSize) == 944);
+static_assert(offsetof(EditorMistConstants, lightShadowPreviousCamera) == 960);
+static_assert(offsetof(EditorMistConstants, lightShadowWorldToClip) == 976);
+
+// EditorMist.hlsl's mistLightingFlags (AIR humidity H0).
+constexpr std::uint32_t MistLightingReference = 1;
+constexpr std::uint32_t MistLightingOctaves = 2;
 static_assert(offsetof(EditorMistConstants, hazeLampLighting) == 864);
 static_assert(offsetof(EditorMistConstants, froxelClipToWorld) == 800);
 static_assert(offsetof(EditorMistConstants, previousWorldToClip) == 512);
@@ -447,13 +501,21 @@ AirMistRenderRequest MakeAirMistRenderRequest(const MistRenderSettings& settings
     request.wispScale = settings.wispScale;
     request.densityDetail = settings.densityDetail;
     request.densityDetailStrength = settings.densityDetailStrength;
+    // AIR humidity H1: the Billows mode draws as the Worley detail with ENGINE_MIST_BILLOWS=0.
+    request.billows = settings.detailMode == MistDetailMode::Billows && MistLightingModel::Billows();
+    request.billowStrength = settings.billowStrength;
+    request.billowStill = settings.billowStill;
+    request.billowScale = settings.billowScale;
+    request.dropletSize = settings.dropletSize;
     request.lighting = settings.lighting;
     request.sunShadows = settings.sunShadows;
     request.scattering = settings.scattering;
     request.anisotropy = settings.anisotropy;
-    request.ambient = settings.ambient;
+    // AIR humidity H0: the multiplier on the mean light that arrives and the octaves' strength, unless their revert switches are set.
+    request.ambient = MistLightingModel::AmbientLegacy() ? settings.ambient : settings.ambientScale;
     request.scatteringTint = settings.scatteringTint;
-    request.multipleScattering = settings.multipleScattering;
+    request.multipleScattering = MistLightingModel::MultipleScatteringOctaves() ? settings.multipleScatteringOctaves :
+        settings.multipleScattering;
     request.indirectScattering = settings.indirectScattering;
     request.mistNearDistance = settings.nearDistance;
     request.mistNearTransition = settings.nearTransition;
@@ -532,6 +594,17 @@ void RestrictToPackagedVolumetrics(AirMistRenderRequest& request) noexcept
     request.froxelIndirect = false;
     request.froxelLocalLights = false;
     request.froxelIntegrated = false;
+}
+
+AirMistDetailPhases EditorMistPass::BillowPhasesAt(double mistSeconds) noexcept
+{
+    // The detail's phases over a longer period: the same restarts (each while its weight is zero) and cycle offsets, the seconds since
+    // each restart in real seconds (they carry the noise with the air).
+    constexpr double Stretch = BillowPhaseSeconds / DetailPhaseSeconds;
+    AirMistDetailPhases phases = DetailPhasesAt(mistSeconds / Stretch);
+    phases.timeA = static_cast<float>(phases.timeA * Stretch);
+    phases.timeB = static_cast<float>(phases.timeB * Stretch);
+    return phases;
 }
 
 AirMistDetailPhases EditorMistPass::DetailPhasesAt(double mistSeconds) noexcept
@@ -971,6 +1044,15 @@ void EditorMistPass::Shutdown()
 
     m_hybridLightSize = {0, 0, 0};
     m_hybridLightBytes = 0;
+
+    for(FroxelTexture& texture : m_lightShadows)
+    {
+        ReleaseFroxelTexture(texture);
+    }
+
+    m_lightShadowSize = {0, 0, 0};
+    m_lightShadowHistory = LightShadowHistory{};
+    m_lightShadowPipeline.Shutdown();
     m_fogLightCountBuffer.Shutdown();
     m_fogLightCountReadback.Reset();
     m_fogLightCountSlots = {};
@@ -1067,6 +1149,7 @@ void EditorMistPass::RetireStorage(std::uint64_t fence)
     RetireFroxelTextures(fence);
     RetireRenderVolume(fence);
     RetireHybridLights(fence);
+    RetireLightShadows(fence);
     m_width = 0;
     m_height = 0;
     m_bricks = 0;
@@ -1178,6 +1261,77 @@ bool EditorMistPass::EnsureHybridLightTextures(const std::array<std::uint32_t, 3
 
     m_hybridLightSize = size;
     m_hybridLightBytes = bytes;
+    return true;
+}
+
+// AIR humidity H0 GM3: CSMistLightShadows (the constants, the Light table and the TLAS).
+bool EditorMistPass::EnsureLightShadowPipeline()
+{
+    if(m_lightShadowPipeline.GetRootSignature() != nullptr)
+    {
+        return true;
+    }
+
+    if(m_lightShadowPipelineFailed || m_shaderLibrary == nullptr)
+    {
+        return false;
+    }
+
+    m_lightShadowPipelineFailed = !MakeComputePipeline(m_device, *m_shaderLibrary, "CSMistLightShadows", m_lightShadowPipeline,
+        {false, true, true, false});
+
+    if(m_lightShadowPipelineFailed)
+    {
+        Log::Warning("Mist Light shadows: their pipeline could not be created; Lights light the mist unshadowed on Path Tracing frames.");
+    }
+
+    return !m_lightShadowPipelineFailed;
+}
+
+// As the hybrid lights: frames still in flight may read the visibility volumes, so they wait for `fence`.
+void EditorMistPass::RetireLightShadows(std::uint64_t fence)
+{
+    for(FroxelTexture& texture : m_lightShadows)
+    {
+        if(texture.resource != nullptr)
+        {
+            RetiredTexture retired;
+            retired.texture = std::move(texture);
+            retired.fence = fence;
+            m_retiredTextures.push_back(std::move(retired));
+        }
+
+        texture = FroxelTexture{};
+    }
+
+    m_lightShadowSize = {0, 0, 0};
+    m_lightShadowHistory = LightShadowHistory{};
+}
+
+bool EditorMistPass::EnsureLightShadowTextures(const std::array<std::uint32_t, 3>& size, std::uint64_t lastSubmissionFence)
+{
+    if(m_lightShadows[0].resource != nullptr && size == m_lightShadowSize)
+    {
+        return true;
+    }
+
+    // A new size: the old pair waits for the frames that may read it.
+    RetireLightShadows(lastSubmissionFence);
+
+    for(FroxelTexture& texture : m_lightShadows)
+    {
+        if(!CreateFroxelTexture(size, DXGI_FORMAT_R32G32B32A32_UINT, texture))
+        {
+            for(FroxelTexture& created : m_lightShadows)
+            {
+                ReleaseFroxelTexture(created);
+            }
+
+            return false;
+        }
+    }
+
+    m_lightShadowSize = size;
     return true;
 }
 
@@ -1735,7 +1889,8 @@ bool EditorMistPass::PrepareFirstUsePipelines()
     const bool transparentAtmosphere = EnsureTransparentAtmospherePipelines();
     const bool hybridLights = EnsureHybridLightPipelines();
     const bool hazeLamps = EnsureHazeLampPipeline();
-    return renderVolume && transparentAtmosphere && hybridLights && hazeLamps;
+    const bool lightShadows = !MistLightingModel::LightShadows() || EnsureLightShadowPipeline();
+    return renderVolume && transparentAtmosphere && hybridLights && hazeLamps && lightShadows;
 }
 
 bool EditorMistPass::EnsureMistPipelines()
@@ -2102,6 +2257,16 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     constants.field = field;
     constants.mist0Index = mist.piece0Index;
     constants.mist1Index = mist.piece1Index;
+
+    // AIR humidity H2: the liquid water draws as white mist, its extinction 3 LWC / (rho_w r_eff) at the droplet size.
+    if(mist.humidity0Index != UINT32_MAX && constants.extinction > 0.0f && std::isfinite(request.dropletSize))
+    {
+        const double droplet = std::clamp(double(request.dropletSize), double(MistRenderSettings::MinimumDropletSize),
+            double(MistRenderSettings::MaximumDropletSize));
+        constants.humidity0Index = mist.humidity0Index;
+        constants.humidity1Index = mist.humidity1Index;
+        constants.waterScale = static_cast<float>(AirHumidity::ExtinctionPerGram(droplet) / constants.extinction);
+    }
     constants.occupancyIndex = m_occupancy.GetUAVDescriptorIndex();
     constants.depthIndex = viewportDepth.GetSRVIndex();
     constants.fullSize[0] = fullWidth;
@@ -2172,8 +2337,35 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     // offset, tau back to 0) exactly when its weight 1 - |2 * phase - 1| is 0.
     const bool detail = request.detail && m_noise != nullptr && std::isfinite(request.detailStrength) && request.detailStrength > 0.0f &&
         std::isfinite(request.detailScale) && request.detailScale > 0.0f && std::isfinite(mistSeconds);
+    // AIR humidity H1: billows replace the Worley detail once the sky's detail noise exists (until then the Worley detail draws).
+    const bool billows = request.billows && request.billowNoiseIndex != UINT32_MAX && std::isfinite(request.billowScale) &&
+        request.billowScale > 0.0f && std::isfinite(request.billowStrength) && std::isfinite(request.billowStill) &&
+        std::isfinite(mistSeconds);
 
-    if(detail)
+    if(billows)
+    {
+        const AirMistDetailPhases phases = BillowPhasesAt(mistSeconds);
+
+        for(std::size_t axis = 0; axis < 3; ++axis)
+        {
+            constants.billowOffsetA[axis] = phases.offsetA[axis];
+            constants.billowOffsetB[axis] = phases.offsetB[axis];
+        }
+
+        constants.billowTimeA = phases.timeA;
+        constants.billowTimeB = phases.timeB;
+        constants.billowWeightA = phases.weightA;
+        constants.billowInverseScale = 1.0f / request.billowScale;
+        constants.billowStill = std::clamp(request.billowStill, 0.0f, 1.0f);
+        constants.billowMaximum = std::clamp(request.billowStrength, 0.0f, 1.0f);
+        constants.billowTurbulenceInverse = 1.0f / BillowTurbulenceSaturation;
+        constants.billowThicknessLength = BillowThicknessLength;
+        constants.billowNoiseIndex = request.billowNoiseIndex;
+        constants.billowEnabled = 1;
+        // The march gathers the air's velocity where detail is on.
+        constants.detailEnabled = 1;
+    }
+    else if(detail)
     {
         const AirMistDetailPhases phases = DetailPhasesAt(mistSeconds);
 
@@ -2242,7 +2434,12 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         constants.visibilityIndex = shadowed ? m_visibility.GetUAVDescriptorIndex() : UINT32_MAX;
         constants.scattering = std::clamp(finiteOr(request.scattering, 0.0f), 0.0f, 1.0f);
         constants.anisotropy = std::clamp(finiteOr(request.anisotropy, 0.0f), -0.9f, 0.9f);
-        constants.ambient = std::clamp(finiteOr(request.ambient, 0.0f), 0.0f, 1.0f);
+        // AIR humidity H0: a multiplier on the mean light that arrives (0 to MaximumAmbientScale), or with ENGINE_MIST_AMBIENT_LEGACY=1 the
+        // fraction of the environment (0 to 1) as before.
+        constants.ambient = std::clamp(finiteOr(request.ambient, 0.0f), 0.0f,
+            MistLightingModel::AmbientLegacy() ? 1.0f : MistRenderSettings::MaximumAmbientScale);
+        constants.mistLightingFlags = (MistLightingModel::AmbientLegacy() ? 0u : MistLightingReference) |
+            (MistLightingModel::MultipleScatteringOctaves() ? MistLightingOctaves : 0u);
         // AIR.4F.2d.2: each tint channel within [0, 1] (a non-finite one is white), the strength within [0, 1].
         constants.scatteringTint[0] = std::clamp(finiteOr(request.scatteringTint[0], 1.0f), 0.0f, 1.0f);
         constants.scatteringTint[1] = std::clamp(finiteOr(request.scatteringTint[1], 1.0f), 0.0f, 1.0f);
@@ -2257,6 +2454,11 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         constants.localShadowDataIndex = lighting->localShadowData;
         constants.skyFrameInfoIndex = lighting->skyFrameInfo;
         constants.hazeVisibilityIndex = lighting->hazeVisibility;
+        // Matter MP3b (Josh's feedback #4): enclosed mist takes the light the haze light cache says arrives, so indoor dust is not
+        // black outside a lamp's beam (open air keeps its Ambient exactly). ENGINE_MIST_INDOOR_FILL: the fill, 0 to 1 (0: off); by
+        // default 1 with Matter on and 0 with ENGINE_MATTER=0 (which renders as before Matter).
+        // MP3c: the same fill lights the Matter sprites (MatterSystem::IndoorFill).
+        constants.mistIndoorFill = MatterSystem::IndoorFill();
         // AIR.4F.2d.3d: 1, 2, 4 or 8 samples per piece (anything else falls back to 4).
         // V1c-3: a profiler's override of the rays per piece (0: the request's).
         const std::uint32_t samples = m_diagnosticSunSamples != 0 ? m_diagnosticSunSamples : request.sunVisibilitySamples;
@@ -2471,36 +2673,37 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     const bool lightsRequested = lightsMode == AirMistFroxelLights::On || (lightsMode == AirMistFroxelLights::Automatic && m_automaticFroxelLights);
     bool hybridLights = lightsRequested && lightsEligible && EnsureHybridLightPipelines();
 
-    if(hybridLights || countLights)
+    // The hybrid lights' froxels (also the Lights' visibility volume's, AIR humidity H0 GM3): the reduced target / froxelLightDivisor in x
+    // and y, and froxelLightSlices slices from the near distance to the window's farthest corner (the farthest mist sample) or, with haze,
+    // at least 256 m: the haze reaches beyond the window. Samples beyond the far distance light every Light per sample.
+    const std::uint32_t divisor = std::clamp(request.froxelLightDivisor, 1u, 64u);
+    const std::uint32_t slices = std::clamp(request.froxelLightSlices, 1u, 256u);
+    const std::array<std::uint32_t, 3> lightFroxelSize{(width + divisor - 1) / divisor, (height + divisor - 1) / divisor, slices};
+    const double camera[3] = {cameraPosition.x, cameraPosition.y, cameraPosition.z};
+    double farthest = 0.0;
+
+    for(std::uint32_t corner = 0; corner < 8; ++corner)
     {
-        const std::uint32_t divisor = std::clamp(request.froxelLightDivisor, 1u, 64u);
-        const std::uint32_t slices = std::clamp(request.froxelLightSlices, 1u, 256u);
-        const std::array<std::uint32_t, 3> size{(width + divisor - 1) / divisor, (height + divisor - 1) / divisor, slices};
+        double squared = 0.0;
 
-        // Slices from the near distance to the window's farthest corner (the farthest mist sample) or, with haze, at least 256 m: the haze
-        // reaches beyond the window. Samples beyond the far distance light every Light per sample.
-        const double camera[3] = {cameraPosition.x, cameraPosition.y, cameraPosition.z};
-        double farthest = 0.0;
-
-        for(std::uint32_t corner = 0; corner < 8; ++corner)
+        for(std::size_t axis = 0; axis < 3; ++axis)
         {
-            double squared = 0.0;
-
-            for(std::size_t axis = 0; axis < 3; ++axis)
-            {
-                const std::int64_t cell = static_cast<std::int64_t>(field.minimum[axis]) + ((corner >> axis) & 1u ? field.dimensions[axis] : 0);
-                const double offset = static_cast<double>(cell) * field.cellSize - camera[axis];
-                squared += offset * offset;
-            }
-
-            farthest = (std::max)(farthest, std::sqrt(squared));
+            const std::int64_t cell = static_cast<std::int64_t>(field.minimum[axis]) + ((corner >> axis) & 1u ? field.dimensions[axis] : 0);
+            const double offset = static_cast<double>(cell) * field.cellSize - camera[axis];
+            squared += offset * offset;
         }
 
-        constexpr double NearDistance = 0.5;
-        const double farDistance = (std::max)(hazeActive ? (std::max)(farthest, 256.0) : farthest, NearDistance * 1.01);
-        const double logRange = std::log(farDistance / NearDistance);
+        farthest = (std::max)(farthest, std::sqrt(squared));
+    }
+
+    constexpr double NearDistance = 0.5;
+    const double farDistance = (std::max)(hazeActive ? (std::max)(farthest, 256.0) : farthest, NearDistance * 1.01);
+    const double logRange = std::log(farDistance / NearDistance);
+
+    if(hybridLights || countLights)
+    {
         m_lastSubmissionFenceForHybrid = lastSubmissionFence;
-        hybridLights = hybridLights && EnsureHybridLightTextures(size);
+        hybridLights = hybridLights && EnsureHybridLightTextures(lightFroxelSize);
         // Step 2b: the count's haze reach (CSCountFogLights) is the froxels' far distance, whether or not the hybrid runs this frame.
         constants.froxelLightFar = static_cast<float>(farDistance);
         constants.fogLightCountIndex = countLights ? m_fogLightCountBuffer.GetUAVDescriptorIndex() : UINT32_MAX;
@@ -2509,9 +2712,9 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         {
             const float nearOverride = m_diagnosticFroxelLightNear >= 0.0f ? m_diagnosticFroxelLightNear : environmentOverrides.froxelLightNear;
             const float nearRadius = nearOverride >= 0.0f ? nearOverride : request.froxelLightNearRadius;
-            constants.froxelSize[0] = size[0];
-            constants.froxelSize[1] = size[1];
-            constants.froxelSize[2] = size[2];
+            constants.froxelSize[0] = lightFroxelSize[0];
+            constants.froxelSize[1] = lightFroxelSize[1];
+            constants.froxelSize[2] = lightFroxelSize[2];
             constants.froxelNear = static_cast<float>(NearDistance);
             constants.froxelSlicesPerLog = static_cast<float>(static_cast<double>(slices) / logRange);
             constants.froxelLogPerSlice = static_cast<float>(logRange / static_cast<double>(slices));
@@ -2526,6 +2729,53 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
     if(!hybridLights && m_hybridLights[0].resource != nullptr)
     {
         RetireHybridLights(lastSubmissionFence);
+    }
+
+    // AIR humidity H0 GM3: the Lights' visibility in the mist and haze on lit frames without shadow maps (Path Tracing), on the hybrid
+    // lights' froxels whether or not the hybrid runs (ENGINE_MIST_LIGHT_SHADOWS=0: the Lights stay unshadowed there, as before).
+    const bool lightShadows = lit && MistLightingModel::LightShadows() && lighting != nullptr && lighting->topLevel != 0 &&
+        lighting->localShadowData == UINT32_MAX && !volumeCounting && EnsureLightShadowPipeline() &&
+        EnsureLightShadowTextures(lightFroxelSize, lastSubmissionFence);
+    FroxelTexture* lightShadowOutput = nullptr;
+    FroxelTexture* lightShadowPrevious = nullptr;
+    D3D12_GPU_VIRTUAL_ADDRESS lightShadowAddress = 0;
+
+    if(lightShadows)
+    {
+        lightShadowPrevious = &m_lightShadows[m_lightShadowLatest];
+        lightShadowOutput = &m_lightShadows[1 - m_lightShadowLatest];
+        // The last frame's volume is its history only when that frame wrote it, with this size.
+        const bool history = m_lightShadowHistory.valid && m_lightShadowHistory.execution + 1 == m_executions &&
+            m_lightShadowHistory.size == lightFroxelSize;
+        constants.lightShadowIndex = lightShadowOutput->uav;
+        constants.lightShadowHistoryIndex = lightShadowPrevious->srv;
+        constants.lightShadowHistoryValid = history ? 1u : 0u;
+        constants.lightShadowFrame = static_cast<std::uint32_t>(m_executions);
+        constants.lightShadowNear = static_cast<float>(NearDistance);
+        constants.lightShadowSlicesPerLog = static_cast<float>(static_cast<double>(slices) / logRange);
+        constants.lightShadowLogPerSlice = static_cast<float>(logRange / static_cast<double>(slices));
+        constants.lightShadowFar = static_cast<float>(farDistance);
+        std::copy(lightFroxelSize.begin(), lightFroxelSize.end(), constants.lightShadowSize);
+        constants.lightShadowWorldToClip = froxelViewProjection;
+        constants.lightShadowPreviousWorldToClip = m_lightShadowHistory.worldToClip;
+        constants.lightShadowPreviousCamera[0] = m_lightShadowHistory.cameraPosition.x;
+        constants.lightShadowPreviousCamera[1] = m_lightShadowHistory.cameraPosition.y;
+        constants.lightShadowPreviousCamera[2] = m_lightShadowHistory.cameraPosition.z;
+        std::copy(m_lightShadowHistory.size.begin(), m_lightShadowHistory.size.end(), constants.lightShadowPreviousSize);
+        constants.lightShadowPreviousNear = m_lightShadowHistory.nearDistance;
+        constants.lightShadowPreviousSlicesPerLog = m_lightShadowHistory.slicesPerLog;
+        lightShadowAddress = upload.Allocate(&constants, sizeof(constants), D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
+        // Every later reader (the hybrid lights, the march, the transparents' fog) reads the written volume.
+        constants.lightShadowIndex = lightShadowOutput->srv;
+
+        if(lightShadowAddress == 0)
+        {
+            return false;
+        }
+    }
+    else if(m_lightShadows[0].resource != nullptr)
+    {
+        RetireLightShadows(lastSubmissionFence);
     }
 
     if(froxelTexture)
@@ -2983,6 +3233,20 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         ++m_fogLightCountNext;
     }
 
+    // AIR humidity H0 GM3: 1f'. The Lights' visibility volume, one thread per froxel, published to the hybrid lights and the march by its
+    // transition.
+    if(lightShadows)
+    {
+        TransitionFroxelTexture(front, *lightShadowPrevious, ComputeReadState);
+        TransitionFroxelTexture(front, *lightShadowOutput, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+        m_lightShadowPipeline.Bind(front);
+        front->SetComputeRootConstantBufferView(0, lightShadowAddress);
+        front->SetComputeRootConstantBufferView(1, lighting->lightTable);
+        front->SetComputeRootShaderResourceView(2, lighting->topLevel);
+        front->Dispatch((lightFroxelSize[0] + 3) / 4, (lightFroxelSize[1] + 3) / 4, (lightFroxelSize[2] + 3) / 4);
+        TransitionFroxelTexture(front, *lightShadowOutput, ComputeReadState);
+    }
+
     // Fog step 2: 1g. The hybrid lights, one thread per froxel (the Light table only), published to the march by their transitions.
     // Inside the 4-to-1 interval; a profiler's render-volume stamp + 1 marks its start.
     if(hybridLights)
@@ -3262,6 +3526,20 @@ bool EditorMistPass::Execute(ID3D12GraphicsCommandList* commandList, DescriptorH
         m_froxelHistory.sequence = froxelSequence;
         m_froxelHistory.seed = request.froxelSeed;
         m_froxelHistory.decorrelate = froxelDecorrelate;
+    }
+
+    // AIR humidity H0 GM3: the written volume is the next frame's history.
+    m_lightShadowHistory.valid = lightShadows;
+
+    if(lightShadows)
+    {
+        m_lightShadowLatest = 1 - m_lightShadowLatest;
+        m_lightShadowHistory.execution = m_executions;
+        m_lightShadowHistory.worldToClip = froxelViewProjection;
+        m_lightShadowHistory.cameraPosition = cameraPosition;
+        m_lightShadowHistory.size = lightFroxelSize;
+        m_lightShadowHistory.nearDistance = constants.lightShadowNear;
+        m_lightShadowHistory.slicesPerLog = constants.lightShadowSlicesPerLog;
     }
 
     m_lastStampCount = froxels ? (froxelLocalLights || froxelIntegrated ? 9u : (froxelIndirect ? 8u : (froxelTexture ? 7u : 6u))) : 5u;

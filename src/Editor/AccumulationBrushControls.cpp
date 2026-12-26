@@ -9,6 +9,7 @@
 // when it is a volume stroke.
 
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/SliderInput.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
@@ -113,19 +114,36 @@ namespace
 
     void DrawChannelsSection(AccumulationBrushShapes::Target& target)
     {
-        ImGui::TextDisabled("Each channel's share of a dab (Flow sets the dab).");
+        InspectorLayout::TextDisabled("Each channel's share of a dab (Flow sets the dab).");
 
         for(std::size_t channel = 0; channel < Accumulation::ChannelCount; ++channel)
         {
             ImGui::PushID(static_cast<int>(channel));
             bool used = target.channelAmounts[channel] > 0.0f;
 
-            if(ImGui::Checkbox(ChannelNames[channel], &used))
+            // Inspector rows: the channel name in the label column, the box and the amount slider in the value column.
+            bool clicked = false;
+            bool laid = false;
+
+            {
+                InspectorLayout::Row row(ChannelNames[channel], InspectorLayout::ValueShape::Square);
+                laid = row.Laid();
+                clicked = ImGui::Checkbox(ChannelNames[channel], &used);
+            }
+
+            if(clicked)
             {
                 target.channelAmounts[channel] = used ? 1.0f : 0.0f;
             }
 
-            ImGui::SameLine(110.0f);
+            if(laid)
+            {
+                ImGui::SameLine();
+            }
+            else
+            {
+                ImGui::SameLine(110.0f);
+            }
             ImGui::SetNextItemWidth(-FLT_MIN);
             float percent = target.channelAmounts[channel] * 100.0f;
 
@@ -142,7 +160,7 @@ namespace
     void DrawStorageSection(AccumulationBrushShapes::Target& target, float radius)
     {
         using AccumulationBrushShapes::Storage;
-        ImGui::TextUnformatted("Store in:");
+        InspectorLayout::TextUnformatted("Store in:");
         ImGui::SameLine();
 
         if(ImGui::RadioButton("Auto", target.storage == Storage::Auto))
@@ -165,11 +183,11 @@ namespace
         }
 
         const bool canvas = AccumulationBrushShapes::StrokeUsesCanvas(target, radius);
-        ImGui::TextWrapped("%s", canvas ?
+        InspectorLayout::TextLine("%s", canvas ?
             "This brush paints canvases: 2 mm detail on the surface it starts on (leaks, streaks, glass). Snow and ice go to "
             "the volume." :
             "This brush paints the volume: 6.25 cm voxels that wrap around objects.");
-        ImGui::TextDisabled("Auto: canvases below 25 cm radius, the volume above.");
+        InspectorLayout::TextDisabled("Auto: canvases below 25 cm radius, the volume above.");
     }
 }
 
@@ -212,14 +230,14 @@ void Editor::DrawAccumulationBrushWindow(IDemoScene& scene, const ProjectPaths& 
 
     ImGui::BeginDisabled(!editable);
 
-    if(ImGui::Checkbox("Paint (drag in the viewport)", &brush.armed) && brush.armed)
+    if(InspectorLayout::Checkbox("Paint (drag in the viewport)", &brush.armed) && brush.armed)
     {
         m_decalPlacement = DecalPlacementState{};
     }
 
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::TextDisabled("Alt + wheel: size. Ctrl: one object. X: paint / erase. Shift: erase.");
+    InspectorLayout::TextDisabled("Alt + wheel: size. Ctrl: one object. X: paint / erase. Shift: erase.");
 
     // Stage 1: the brush panel, with this tool's sections.
     AccumulationBrushShapes::Target& target = brush.target;
@@ -291,7 +309,7 @@ void Editor::DrawAccumulationBrushWindow(IDemoScene& scene, const ProjectPaths& 
     ImGui::Separator();
     ImGui::BeginDisabled(brush.undo.empty() || brush.stroking);
 
-    if(ImGui::Button("Undo stroke"))
+    if(InspectorLayout::Button("Undo stroke"))
     {
         UndoAccumulationStroke(scene, false);
     }
@@ -300,14 +318,14 @@ void Editor::DrawAccumulationBrushWindow(IDemoScene& scene, const ProjectPaths& 
     ImGui::SameLine();
     ImGui::BeginDisabled(brush.redo.empty() || brush.stroking);
 
-    if(ImGui::Button("Redo stroke"))
+    if(InspectorLayout::Button("Redo stroke"))
     {
         UndoAccumulationStroke(scene, true);
     }
 
     ImGui::EndDisabled();
     ImGui::SameLine();
-    ImGui::TextDisabled("%zu / %zu", brush.undo.size(), brush.redo.size());
+    InspectorLayout::TextDisabled("%zu / %zu", brush.undo.size(), brush.redo.size());
 
     // Stage 3: the volume's use against its caps.
     const Accumulation::Store::Statistics store = owner && owner->m_runtime ? owner->m_runtime->GetAccumulation().GetStatistics() :
@@ -318,19 +336,19 @@ void Editor::DrawAccumulationBrushWindow(IDemoScene& scene, const ProjectPaths& 
         (1024.0f * 1024.0f);
     const Accumulation::CanvasStore::Statistics canvases = owner && owner->m_runtime ?
         owner->m_runtime->GetCanvases().GetStatistics() : Accumulation::CanvasStore::Statistics{};
-    ImGui::Text("Bricks %u (snow pages %u), canvas tiles %u / %u", store.bricks, store.snowPages, canvases.tiles,
+    InspectorLayout::Text("Bricks %u (snow pages %u), canvas tiles %u / %u", store.bricks, store.snowPages, canvases.tiles,
         Accumulation::CanvasTileCapacity);
     ImGui::ProgressBar(megabytes / poolMegabytes, ImVec2(-1.0f, 0.0f), (std::to_string(static_cast<int>(megabytes)) + " / " +
         std::to_string(static_cast<int>(poolMegabytes)) + " MB").c_str());
 
     if(owner && owner->HasUnsavedAccumulation())
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Unsaved paint: saved with the scene (Ctrl+S).");
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "Unsaved paint: saved with the scene (Ctrl+S).");
     }
 
     if(!brush.status.empty())
     {
-        ImGui::TextWrapped("%s", brush.status.c_str());
+        InspectorLayout::TextLine("%s", brush.status.c_str());
     }
 
     ImGui::End();

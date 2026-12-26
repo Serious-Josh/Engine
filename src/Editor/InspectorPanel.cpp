@@ -1,4 +1,5 @@
 #include "InspectorPanel.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/SliderInput.h"
 #include "InspectorNumericDrag.h"
 #include "EditorWorkspace.h"
@@ -79,8 +80,9 @@ void InspectorPanel::DrawSceneObject(const EditorWorkspaceRect& rectangle, const
 
     if(ImGui::Begin("Inspector", nullptr, flags))
     {
+        InspectorLayout::Scope inspectorRows;
         EditorWorkspace::KeepCurrentWindowBehindFloatingUI();
-        ImGui::TextWrapped("Object: %s", object.name.c_str());
+        InspectorLayout::TextLine("Object: %s", object.name.c_str());
         ImGui::Separator();
         drawTransformControls();
 
@@ -93,12 +95,12 @@ void InspectorPanel::DrawSceneObject(const EditorWorkspaceRect& rectangle, const
 
             if(!m_materialLocateStatus.empty())
             {
-                ImGui::TextWrapped("%s", m_materialLocateStatus.c_str());
+                InspectorLayout::TextLine("%s", m_materialLocateStatus.c_str());
             }
 
             if(!assignmentStatus.empty())
             {
-                ImGui::TextWrapped("%s", assignmentStatus.c_str());
+                InspectorLayout::TextLine("%s", assignmentStatus.c_str());
             }
         }
         else
@@ -229,7 +231,7 @@ void InspectorPanel::DrawSceneAssetTiles(const SceneObjectInspectorView& object,
     }
 
     const float extent = (std::max)(16.0f, (std::min)(128.0f, ImGui::GetContentRegionAvail().x));
-    ImGui::TextUnformatted("Mesh");
+    InspectorLayout::TextUnformatted("Mesh");
     const auto meshID = AssetID::ParseReference(object.meshReference);
     const char* meshPlaceholder = object.meshResidency == SceneMeshResidency::Pending ? "Pending / unavailable" :
         object.mesh == "No mesh" ? "No mesh" :
@@ -238,15 +240,15 @@ void InspectorPanel::DrawSceneAssetTiles(const SceneObjectInspectorView& object,
     {
         return GetSceneMeshThumbnail(paths, registry, object.meshReference);
     });
-    ImGui::TextWrapped("%s", object.mesh.c_str());
+    InspectorLayout::TextLine("%s", object.mesh.c_str());
 
     if(!object.levelTriangles.empty())
     {
-        ImGui::TextDisabled("Level of detail %zu of %zu", object.drawnLevel, object.levelTriangles.size() - 1);
+        InspectorLayout::TextDisabled("Level of detail %zu of %zu", object.drawnLevel, object.levelTriangles.size() - 1);
 
         for(std::size_t level = 0; level < object.levelTriangles.size(); ++level)
         {
-            ImGui::TextDisabled("%s LOD %zu: %zu triangles", level == object.drawnLevel ? ">" : " ", level,
+            InspectorLayout::TextDisabled("%s LOD %zu: %zu triangles", level == object.drawnLevel ? ">" : " ", level,
                 object.levelTriangles[level]);
         }
     }
@@ -256,9 +258,9 @@ void InspectorPanel::DrawSceneAssetTiles(const SceneObjectInspectorView& object,
 
     if(object.meshResidency == SceneMeshResidency::Pending && !object.materialSlotMetadataAvailable)
     {
-        ImGui::TextUnformatted("Materials");
-        ImGui::TextDisabled("Mesh metadata unavailable. Authored overrides are retained.");
-        ImGui::TextWrapped("Fallback: %s", object.material.c_str());
+        InspectorLayout::TextUnformatted("Materials");
+        InspectorLayout::TextDisabled("Mesh metadata unavailable. Authored overrides are retained.");
+        InspectorLayout::TextLine("Fallback: %s", object.material.c_str());
         if(object.metadata) HandleMaterialLocateItem(object.metadata->materialReference);
 
         if(object.metadata)
@@ -268,8 +270,9 @@ void InspectorPanel::DrawSceneAssetTiles(const SceneObjectInspectorView& object,
                 const auto id = AssetID::ParseReference(reference);
                 const auto* record = id ? registry.Find(*id) : nullptr;
                 const auto materialName = record && record->type == AssetType::Material ?
-                    record->relativePath.stem().generic_string() : "Unavailable: " + reference;
-                ImGui::TextWrapped("Override %s: %s", slotID.c_str(), materialName.c_str());
+                    (record->missing ? "Missing: " + record->relativePath.generic_string() :
+                        record->relativePath.stem().generic_string()) : "Unavailable: " + reference;
+                InspectorLayout::TextLine("Override %s: %s", slotID.c_str(), materialName.c_str());
                 HandleMaterialLocateItem(reference);
             }
         }
@@ -279,7 +282,7 @@ void InspectorPanel::DrawSceneAssetTiles(const SceneObjectInspectorView& object,
 
     if (object.meshResidency == SceneMeshResidency::Pending)
     {
-        ImGui::TextDisabled("Geometry pending; using retained mesh-slot metadata.");
+        InspectorLayout::TextDisabled("Geometry pending; using retained mesh-slot metadata.");
 
         if (object.metadata)
         {
@@ -300,7 +303,7 @@ void InspectorPanel::DrawSceneAssetTiles(const SceneObjectInspectorView& object,
 
     if(object.materialSlots.size() > 1)
     {
-        ImGui::Text("Materials (%zu)", object.materialSlots.size());
+        InspectorLayout::Text("Materials (%zu)", object.materialSlots.size());
         const bool interactive = object.metadata.has_value() && !assignmentPending && !m_slotAssignmentPending;
         const auto selectedSlot = DrawCompactMaterialSlots(object, interactive);
 
@@ -312,11 +315,11 @@ void InspectorPanel::DrawSceneAssetTiles(const SceneObjectInspectorView& object,
         return;
     }
 
-    ImGui::TextUnformatted("Materials");
+    InspectorLayout::TextUnformatted("Materials");
 
     if(object.materialSlots.empty())
     {
-        ImGui::TextDisabled("No material slots available.");
+        InspectorLayout::TextDisabled("No material slots available.");
         return;
     }
 
@@ -326,7 +329,7 @@ void InspectorPanel::DrawSceneAssetTiles(const SceneObjectInspectorView& object,
     {
         ImGui::PushID(slot.id.c_str());
         ImGui::Spacing();
-        ImGui::TextWrapped("%s", slot.name.c_str());
+        InspectorLayout::TextLine("%s", slot.name.c_str());
         const auto materialID = AssetID::ParseReference(slot.materialReference);
         const char* materialPlaceholder = !slot.available ? "Unavailable" :
             materialID ? "Pending / unavailable" : object.metadata ? "Default material" : "Runtime material";
@@ -350,9 +353,9 @@ void InspectorPanel::DrawSceneAssetTiles(const SceneObjectInspectorView& object,
             selectedSlot = slot.id;
         }
 
-        ImGui::TextWrapped("%s", slot.materialName.c_str());
+        InspectorLayout::TextLine("%s", slot.materialName.c_str());
         HandleMaterialLocateItem(slot.materialReference);
-        ImGui::TextDisabled("%s", slot.explicitBinding ? "Explicit slot override" : "Inherited fallback");
+        InspectorLayout::TextDisabled("%s", slot.explicitBinding ? "Explicit slot override" : "Inherited fallback");
         ImGui::PopID();
     }
 
@@ -383,7 +386,7 @@ std::optional<std::string> InspectorPanel::DrawCompactMaterialSlots(
         ImGui::TableNextColumn();
         ImGui::AlignTextToFramePadding();
         const auto label = slot.name.empty() ? "Slot " + std::to_string(slotIndex) : slot.name;
-        ImGui::TextUnformatted(label.c_str());
+        InspectorLayout::TextUnformatted(label.c_str());
 
         if(ImGui::IsItemHovered())
         {
@@ -399,7 +402,7 @@ std::optional<std::string> InspectorPanel::DrawCompactMaterialSlots(
 
         const auto materialName = slot.materialName.empty() ? std::string("Unavailable material") : slot.materialName;
 
-        if(ImGui::Button(materialName.c_str(), ImVec2(-1.0f, 0.0f)))
+        if(InspectorLayout::Button(materialName.c_str(), ImVec2(-1.0f, 0.0f)))
         {
             selectedSlot = slot.id;
         }
@@ -417,7 +420,7 @@ std::optional<std::string> InspectorPanel::DrawCompactMaterialSlots(
 
         ImGui::TableNextColumn();
         ImGui::AlignTextToFramePadding();
-        ImGui::TextDisabled("%s", slot.explicitBinding ? "Override" : "Fallback");
+        InspectorLayout::TextDisabled("%s", slot.explicitBinding ? "Override" : "Fallback");
         ImGui::PopID();
         ++slotIndex;
     }
@@ -433,7 +436,7 @@ void InspectorPanel::OpenSceneMaterialPicker(const SceneObjectInspectorView& obj
     m_materialPickerObject = object.metadata;
     m_materialPickerProject = paths.GetRoot();
     m_materialPickerSlot = slotID;
-    m_materialSearch.fill(0);
+    m_materialList.Reset();
 
     ImGui::OpenPopup("SceneMaterialSlotPicker");
 }
@@ -529,79 +532,44 @@ void InspectorPanel::RequestSlotMaterial(const SceneObjectInspectorView& object,
 void InspectorPanel::DrawSlotMaterialGrid(const SceneObjectInspectorView& object, const SceneMaterialSlotInspectorView& slot,
     const ProjectPaths& paths, const ProjectAssetRegistry& registry)
 {
-    const auto lowercase = [](unsigned char character) { return static_cast<char>(std::tolower(character)); };
-    std::string search(m_materialSearch.data());
-    std::transform(search.begin(), search.end(), search.begin(), lowercase);
-    m_materialChoices = registry.GetAssets(AssetType::Material);
-    std::sort(m_materialChoices.begin(), m_materialChoices.end(), [](const auto& left, const auto& right)
+    // Assets in any folder (D5): every registered material wherever it lives, with its thumbnail and folder. Thumbnails are
+    // requested for the visible rows only, at most the renderer's capacity per frame.
+    std::size_t thumbnailRequests = 0;
+    AssetPicker::Options options;
+    options.type = AssetType::Material;
+    options.current = slot.materialReference;
+    options.thumbnailSize = 48.0f;
+    options.searchHint = "Search materials (name or folder)...";
+    options.emptyText = "No matching registered materials.";
+    options.drawThumbnail = [&](const AssetRecord& record, ImVec2 minimum, ImVec2 maximum)
     {
-        return left.relativePath < right.relativePath;
-    });
+        auto* draw = ImGui::GetWindowDrawList();
+        draw->AddRectFilled(minimum, maximum, IM_COL32(55, 55, 55, 255));
 
-    if(!ImGui::BeginTable("SlotMaterialGrid", 2, ImGuiTableFlags_SizingStretchSame))
-    {
-        return;
-    }
-
-    size_t matching = 0;
-    size_t thumbnailRequests = 0;
-
-    for(const auto& record : m_materialChoices)
-    {
-        std::string filtered = record.relativePath.generic_string();
-        std::transform(filtered.begin(), filtered.end(), filtered.begin(), lowercase);
-
-        if(filtered.find(search) == std::string::npos)
+        if(!m_thumbnailRenderer || thumbnailRequests++ >= MaterialPreviewRenderer::kThumbnailCapacity)
         {
-            continue;
+            return;
         }
 
-        ++matching;
-        ImGui::TableNextColumn();
-        const auto reference = record.id.ToReference();
-        const bool selected = slot.materialReference == reference;
-        ImGui::PushID(reference.c_str());
-        const float extent = (std::max)(32.0f, (std::min)(120.0f, ImGui::GetContentRegionAvail().x));
-        const bool pressed = DrawScenePreviewTile(extent, "Pending / unavailable",
-            [&]() -> std::optional<D3D12_GPU_DESCRIPTOR_HANDLE>
-        {
-            if(!m_thumbnailRenderer || thumbnailRequests++ >= MaterialPreviewRenderer::kThumbnailCapacity)
-            {
-                return std::nullopt;
-            }
+        std::string error;
+        m_thumbnailRenderer->RequestSavedMaterialThumbnail(paths, registry, record.id, error);
 
-            std::string error;
-            m_thumbnailRenderer->RequestSavedMaterialThumbnail(paths, registry, record.id, error);
-            const auto image = m_thumbnailRenderer->GetSavedMaterialThumbnailImage(paths, record.id);
-            return image ? std::optional<D3D12_GPU_DESCRIPTOR_HANDLE>(image->srv) : std::nullopt;
-        }, true, selected);
-        ImGui::TextWrapped("%s", record.relativePath.stem().generic_string().c_str());
-
-        if(selected)
+        if(const auto image = m_thumbnailRenderer->GetSavedMaterialThumbnailImage(paths, record.id))
         {
-            ImGui::TextDisabled("%s", slot.explicitBinding ? "Current override" : "Current fallback");
+            draw->AddImage(static_cast<ImTextureID>(image->srv.ptr), minimum, maximum);
         }
+    };
 
-        if(pressed)
-        {
-            RequestSlotMaterial(object, paths, registry, record.id);
-        }
-
-        ImGui::PopID();
-    }
-
-    ImGui::EndTable();
-
-    if(matching == 0)
+    if(const auto picked = m_materialList.Draw("SlotMaterials", registry, options))
     {
-        ImGui::TextDisabled("No matching registered materials.");
+        RequestSlotMaterial(object, paths, registry, picked->id);
     }
 }
 
 void InspectorPanel::DrawSceneMaterialPicker(const SceneObjectInspectorView& object,
     const ProjectPaths& paths, const ProjectAssetRegistry& registry, bool assignmentPending)
 {
-    ImGui::SetNextWindowSize(ImVec2(360.0f, 480.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(460.0f, 480.0f), ImGuiCond_Appearing);
 
     if(!ImGui::BeginPopup("SceneMaterialSlotPicker"))
     {
@@ -623,13 +591,13 @@ void InspectorPanel::DrawSceneMaterialPicker(const SceneObjectInspectorView& obj
 
     const auto selectedSlot = std::find_if(object.materialSlots.begin(), object.materialSlots.end(),
         [&](const auto& slot) { return slot.id == m_materialPickerSlot; });
-    ImGui::TextWrapped("Material: %s", selectedSlot->name.c_str());
-    ImGui::TextWrapped("Current: %s", selectedSlot->materialName.c_str());
-    ImGui::TextDisabled("%s", selectedSlot->explicitBinding ? "Explicit override" : "Inherited fallback");
+    InspectorLayout::TextLine("Material: %s", selectedSlot->name.c_str());
+    InspectorLayout::TextLine("Current: %s", selectedSlot->materialName.c_str());
+    InspectorLayout::TextDisabled("%s", selectedSlot->explicitBinding ? "Explicit override" : "Inherited fallback");
 
     if(!m_materialPickerStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_materialPickerStatus.c_str());
+        InspectorLayout::TextLine("%s", m_materialPickerStatus.c_str());
     }
 
     const bool blocked = assignmentPending || m_slotAssignmentPending;
@@ -639,28 +607,20 @@ void InspectorPanel::DrawSceneMaterialPicker(const SceneObjectInspectorView& obj
         ImGui::BeginDisabled();
     }
 
-    if(ImGui::Button("Use fallback material"))
+    if(InspectorLayout::Button("Use fallback material"))
     {
         RequestSlotMaterial(object, paths, registry, std::nullopt);
     }
 
     ImGui::SameLine();
 
-    if(ImGui::Button("Close"))
+    if(InspectorLayout::Button("Close"))
     {
         ImGui::CloseCurrentPopup();
     }
 
-    ImGui::SetNextItemWidth(-1.0f);
-    ImGui::InputTextWithHint("##SlotMaterialSearch", "Search materials...", m_materialSearch.data(), m_materialSearch.size());
     ImGui::Separator();
-
-    if(ImGui::BeginChild("SlotMaterialChoices", ImVec2(0.0f, 0.0f)))
-    {
-        DrawSlotMaterialGrid(object, *selectedSlot, paths, registry);
-    }
-
-    ImGui::EndChild();
+    DrawSlotMaterialGrid(object, *selectedSlot, paths, registry);
 
     if(blocked)
     {
@@ -707,6 +667,7 @@ void InspectorPanel::Draw(
 
     if(ImGui::Begin("Inspector", nullptr, flags))
     {
+        InspectorLayout::Scope inspectorRows;
         EditorWorkspace::KeepCurrentWindowBehindFloatingUI();
         const ImVec2 available = ImGui::GetContentRegionAvail();
         const float spacing = ImGui::GetStyle().ItemSpacing.y;
@@ -724,7 +685,7 @@ void InspectorPanel::Draw(
         }
         else
         {
-            if(ImGui::Button("Refresh"))
+            if(InspectorLayout::Button("Refresh"))
             {
                 m_refreshRequested = true;
             }
@@ -733,9 +694,9 @@ void InspectorPanel::Draw(
             {
                 const auto name = m_record->relativePath.stem().string();
                 const auto path = m_record->relativePath.generic_string();
-                ImGui::TextWrapped("%s: %s", m_record->type == AssetType::AcousticMaterial ? "Acoustic Material" :
+                InspectorLayout::TextLine("%s: %s", m_record->type == AssetType::AcousticMaterial ? "Acoustic Material" :
                     "Material", name.c_str());
-                ImGui::TextWrapped("Path: %s", path.c_str());
+                InspectorLayout::TextLine("Path: %s", path.c_str());
             }
 
             if(m_acousticMaterial)
@@ -748,7 +709,7 @@ void InspectorPanel::Draw(
             }
             else
             {
-                ImGui::TextWrapped("%s", m_status.c_str());
+                InspectorLayout::TextLine("%s", m_status.c_str());
             }
         }
 
@@ -756,7 +717,7 @@ void InspectorPanel::Draw(
         {
             ImGui::EndChild();
             ImGui::Separator();
-            ImGui::TextUnformatted("Material Preview");
+            InspectorLayout::TextUnformatted("Material Preview");
             GetPreviewRequest();
             const ImVec2 remaining = ImGui::GetContentRegionAvail();
             const float size = (std::max)(0.0f, (std::min)(previewSize,
@@ -782,16 +743,16 @@ void InspectorPanel::Draw(
 
     if(ImGui::BeginPopupModal("External material changes", &conflictOpen, ImGuiWindowFlags_AlwaysAutoResize))
     {
-        ImGui::TextWrapped("%s", m_status.c_str());
+        InspectorLayout::TextLine("%s", m_status.c_str());
 
-        if(ImGui::Button("Overwrite external changes") && Save(paths, registry, true))
+        if(InspectorLayout::Button("Overwrite external changes") && Save(paths, registry, true))
         {
             ImGui::CloseCurrentPopup();
         }
 
         ImGui::SameLine();
 
-        if(ImGui::Button("Cancel"))
+        if(InspectorLayout::Button("Cancel"))
         {
             m_showConflictConfirmation = false;
             ImGui::CloseCurrentPopup();
@@ -1005,16 +966,16 @@ void InspectorPanel::DrawAcousticMaterial(const ProjectPaths& paths, const Proje
     }
 
     ImGui::Separator();
-    ImGui::TextUnformatted(m_persistenceState == PersistenceState::Saved ? "Saved" :
+    InspectorLayout::TextUnformatted(m_persistenceState == PersistenceState::Saved ? "Saved" :
         m_persistenceState == PersistenceState::Failed ? "Save failed - working values retained" : "Unsaved changes");
 
-    if(m_persistenceState == PersistenceState::Failed && ImGui::Button("Retry"))
+    if(m_persistenceState == PersistenceState::Failed && InspectorLayout::Button("Retry"))
     {
         Save(paths, registry);
     }
 
-    ImGui::TextWrapped("%s", m_status.c_str());
-    ImGui::TextDisabled("Used the next time Play starts.");
+    InspectorLayout::TextLine("%s", m_status.c_str());
+    InspectorLayout::TextDisabled("Used the next time Play starts.");
 }
 
 bool InspectorPanel::SaveAcousticMaterial(const ProjectPaths& paths, const ProjectAssetRegistry& registry, bool overwriteConflict)
@@ -1167,17 +1128,17 @@ InspectorPanel::LeaveDecision InspectorPanel::DrawUnsavedConfirmation(
 
     if(ImGui::BeginPopupModal(title, &confirmationOpen, ImGuiWindowFlags_AlwaysAutoResize))
     {
-        ImGui::TextUnformatted("Material changes could not be saved. Retry, discard, or cancel?");
-        ImGui::TextWrapped("%s", m_status.c_str());
+        InspectorLayout::TextUnformatted("Material changes could not be saved. Retry, discard, or cancel?");
+        InspectorLayout::TextLine("%s", m_status.c_str());
 
-        if(ImGui::Button("Retry") && Save(paths, registry))
+        if(InspectorLayout::Button("Retry") && Save(paths, registry))
         {
             decision = LeaveDecision::Proceed;
         }
 
         ImGui::SameLine();
 
-        if(ImGui::Button("Discard"))
+        if(InspectorLayout::Button("Discard"))
         {
             Revert();
             decision = LeaveDecision::Proceed;
@@ -1185,7 +1146,7 @@ InspectorPanel::LeaveDecision InspectorPanel::DrawUnsavedConfirmation(
 
         ImGui::SameLine();
 
-        if(ImGui::Button("Cancel"))
+        if(InspectorLayout::Button("Cancel"))
         {
             m_showConflictConfirmation = false;
             decision = LeaveDecision::Cancel;
@@ -1195,7 +1156,7 @@ InspectorPanel::LeaveDecision InspectorPanel::DrawUnsavedConfirmation(
         {
             ImGui::TextWrapped("The file changed outside Engine. Overwrite replaces those external changes.");
 
-            if(ImGui::Button("Overwrite external changes") && Save(paths, registry, true))
+            if(InspectorLayout::Button("Overwrite external changes") && Save(paths, registry, true))
             {
                 decision = LeaveDecision::Proceed;
             }

@@ -26,10 +26,10 @@ std::string CanonicalScriptSection(std::string_view name)
     Require(!name.empty() && name.size() <= 1024 && name.find('\0') == std::string_view::npos,
         "Invalid script section length/encoding.");
     const auto wide = WindowsText::FromUTF8(name);
-    Require(name.find_first_of("\\:<>\"|?*") == std::string_view::npos &&
-        name.starts_with("Content/Scripts/") &&
+    // Assets in any folder: a script section is the script's project-relative path, in any project folder.
+    Require(name.find_first_of("\\:<>\"|?*") == std::string_view::npos && name.front() != '/' &&
         std::none_of(name.begin(), name.end(), [](unsigned char value) { return value < 32; }),
-        "Scripts must use canonical project-relative Content/Scripts paths.");
+        "Scripts must use canonical project-relative paths.");
     const std::filesystem::path path(wide);
 
     for(const auto& part : path)
@@ -54,9 +54,10 @@ std::string ResolveScriptInclude(std::string_view from, std::string_view include
 {
     Require(!include.empty() && include.front() != '/' && include.find(':') == std::string_view::npos,
         "Absolute script includes are forbidden.");
+    // A script in the project root has no parent folder: its includes are relative to the root.
     const auto slash = from.find_last_of('/');
-    Require(slash != std::string_view::npos, "Include has no canonical parent section.");
-    return CanonicalScriptSection(std::string(from.substr(0, slash + 1)) + std::string(include));
+    const std::string_view parent = slash == std::string_view::npos ? std::string_view{} : from.substr(0, slash + 1);
+    return CanonicalScriptSection(std::string(parent) + std::string(include));
 }
 
 bool ScriptNamesEqual(std::string_view left, std::string_view right)

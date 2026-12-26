@@ -110,6 +110,28 @@ bool ProjectAssetRegistry::UpdatePath(const AssetID& id, const std::filesystem::
     return true;
 }
 
+bool ProjectAssetRegistry::UpdateState(const AssetID& id, bool missing, const std::string& digest)
+{
+    const auto found = m_index.find(id.ToString());
+
+    if(found == m_index.end())
+    {
+        return false;
+    }
+
+    AssetRecord& record = m_records[found->second];
+
+    if(record.missing == missing && record.digest == digest)
+    {
+        return true;
+    }
+
+    record.missing = missing;
+    record.digest = digest;
+    Stamp();
+    return true;
+}
+
 bool ProjectAssetRegistry::Unregister(const AssetID& id)
 {
     const auto oldSize = m_records.size();
@@ -161,6 +183,46 @@ bool ProjectAssetRegistry::UpdateMeshDefaultMaterials(const AssetID& id, const s
         {
             record.defaultMaterials = defaults;
             record.defaultMaterialsSource = defaults.empty() ? std::string() : source;
+            Stamp();
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool ProjectAssetRegistry::UpdateMeshDefaultUVTransforms(const AssetID& id, const std::vector<MeshSlotUVTransform>& defaults)
+{
+    for(std::size_t index = 0; index < defaults.size(); ++index)
+    {
+        if(defaults[index].slot.empty() || !SurfaceUV::IsValid(defaults[index].transform))
+        {
+            return false;
+        }
+
+        for(std::size_t other = 0; other < index; ++other)
+        {
+            if(defaults[other].slot == defaults[index].slot)
+            {
+                return false;
+            }
+        }
+    }
+
+    for(auto& record : m_records)
+    {
+        if(record.id == id && record.type == AssetType::Mesh)
+        {
+            record.defaultUVTransforms.clear();
+
+            for(const auto& entry : defaults)
+            {
+                if(!entry.transform.IsIdentity())
+                {
+                    record.defaultUVTransforms.push_back(entry);
+                }
+            }
+
             Stamp();
             return true;
         }

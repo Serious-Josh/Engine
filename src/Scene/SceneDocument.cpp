@@ -575,6 +575,26 @@ bool ValidateSceneObjectComponents(const SceneObjectDocument& object, std::strin
         return Fail(errorMessage, "Invalid Post Volume for object " + object.id + ": " + componentError);
     }
 
+    if(object.matterVolume && !ValidateMatterVolume(*object.matterVolume, &componentError))
+    {
+        return Fail(errorMessage, "Invalid Matter Volume for object " + object.id + ": " + componentError);
+    }
+
+    if(object.matterEmitter && !ValidateMatterEmitter(*object.matterEmitter, &componentError))
+    {
+        return Fail(errorMessage, "Invalid Matter Emitter for object " + object.id + ": " + componentError);
+    }
+
+    if(object.matterSurface && !ValidateMatterSurface(*object.matterSurface, &componentError))
+    {
+        return Fail(errorMessage, "Invalid Matter Surface for object " + object.id + ": " + componentError);
+    }
+
+    if(object.surfaceUV && !ValidateSurfaceUVComponent(*object.surfaceUV, &componentError))
+    {
+        return Fail(errorMessage, "Invalid Surface UV for object " + object.id + ": " + componentError);
+    }
+
     if(object.voxel && !ValidateVoxelSettings(*object.voxel, &componentError))
     {
         return Fail(errorMessage, "Invalid voxel settings for object " + object.id + ": " + componentError);

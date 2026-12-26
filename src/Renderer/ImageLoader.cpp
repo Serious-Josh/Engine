@@ -9,6 +9,7 @@
 #include <DirectXTex.h>
 
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstring>
@@ -226,6 +227,43 @@ bool ImageLoader::LoadHDR(
 
     stbi_image_free(pixels);
 
+    return true;
+}
+
+bool ImageLoader::LoadHDRFromMemory(
+    const std::vector<std::uint8_t>& bytes,
+    HDRImageData& image)
+{
+    int width = 0;
+    int height = 0;
+    int channels = 0;
+
+    if(bytes.empty() || bytes.size() > static_cast<std::size_t>(INT_MAX))
+    {
+        return false;
+    }
+
+    const stbi_uc* data = bytes.data();
+    const int length = static_cast<int>(bytes.size());
+
+    if(!stbi_info_from_memory(data, length, &width, &height, &channels) || width <= 0 || height <= 0 || width > 8192 ||
+        height > 8192 || static_cast<std::uint64_t>(width) * height > 8 * 1024 * 1024)
+    {
+        return false;
+    }
+
+    float* pixels = stbi_loadf_from_memory(data, length, &width, &height, &channels, 4);
+
+    if(!pixels)
+    {
+        return false;
+    }
+
+    image.width = static_cast<unsigned int>(width);
+    image.height = static_cast<unsigned int>(height);
+    image.channels = 4;
+    image.pixels.assign(pixels, pixels + static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4);
+    stbi_image_free(pixels);
     return true;
 }
 

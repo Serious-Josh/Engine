@@ -231,6 +231,7 @@ bool BuildFrameLighting(const DirectionalLight& legacySun, const SceneLightingSn
             candidate.sun.intensity = owner.intensity;
             candidate.sun.angularRadius = owner.angularRadius;
             candidate.sunObjectID = owner.objectID;
+            candidate.sunCelestial = owner.celestial;
         }
     }
 
@@ -298,6 +299,7 @@ bool BuildFrameLighting(const DirectionalLight& legacySun, const SceneLightingSn
             const Vector3 tint = Photometry::UnitLuminanceColor(light.color, light.colorInput);
             candidate.moonPresent = true;
             candidate.moonAngularRadius = light.angularRadius;
+            candidate.moonCelestial = light.celestial;
             candidate.atmosphereMoon.direction = travel;
             candidate.atmosphereMoon.irradiance = tint * float(double(light.intensity) * renderScale);
             candidate.atmosphereMoon.referenceEV100 = settings.referenceEV100;
@@ -844,8 +846,9 @@ bool SameLocalLightInputs(const SceneLightTable& left, const SceneLightTable& ri
     std::uint32_t rightIndex = 0;
     const auto skipDirectionals = [](const SceneLightTable& table, std::uint32_t& index)
     {
-        while(index < table.lightCount &&
-            table.lights[index].type == static_cast<std::uint32_t>(LightType::Directional))
+        // Matter MP5: nor the ember light block (placeholders; their GPU records change every frame anyway).
+        while(index < table.lightCount && (table.lights[index].type == static_cast<std::uint32_t>(LightType::Directional) ||
+            IsMatterEmberLight(table.lights[index])))
         {
             ++index;
         }

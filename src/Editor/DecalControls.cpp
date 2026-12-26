@@ -1,8 +1,10 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/SliderInput.h"
 
 #include "Core/Log.h"
 #include "DemoContent/FileBackedDemoScene.h"
+#include "Editor/AssetPicker.h"
 #include "Editor/ColorInputControls.h"
 #include "Editor/ViewportLineClip.h"
 #include "Editor/ViewportPicking.h"
@@ -287,45 +289,60 @@ namespace
         }
     }
 
-    // A combo of the project's assets of one type (and None); true when the choice changed.
+    // A combo of the project's assets of one type (and None); true when the choice changed. Assets in any folder (D5): the
+    // dropdown is the shared flat picker (search, folder, narrow-to-folder; Missing assets listed greyed), one per combo.
     bool AssetCombo(const char* label, const ProjectAssetRegistry& registry, AssetType type, std::optional<std::string>& reference)
     {
+        static std::unordered_map<ImGuiID, AssetPicker> pickers;
         std::string current = "None";
-        const std::vector<AssetRecord> assets = registry.GetAssets(type);
+        const auto id = reference ? AssetID::ParseReference(*reference) : std::nullopt;
+        const AssetRecord* record = id ? registry.Find(*id) : nullptr;
 
-        for(const AssetRecord& record : assets)
+        if(record && record->type == type)
         {
-            if(reference && record.id.ToReference() == *reference)
-            {
-                current = record.relativePath.stem().string();
-            }
+            current = (record->missing ? "Missing: " : "") + record->relativePath.stem().string();
+        }
+        else if(reference)
+        {
+            current = "Unavailable reference";
         }
 
         bool changed = false;
+        AssetPicker& picker = pickers[ImGui::GetID(label)];
+        ImGui::SetNextWindowSizeConstraints(ImVec2(360.0f, 0.0f), ImVec2(FLT_MAX, FLT_MAX));
 
-        if(ImGui::BeginCombo(label, current.c_str()))
+        if(InspectorLayout::BeginCombo(label, current.c_str(), ImGuiComboFlags_HeightLargest))
         {
+            if(ImGui::IsWindowAppearing())
+            {
+                picker.Reset();
+            }
+
             if(ImGui::Selectable("None", !reference))
             {
                 changed = reference.has_value();
                 reference.reset();
             }
 
-            for(const AssetRecord& record : assets)
+            AssetPicker::Options options;
+            options.type = type;
+            options.current = reference.value_or(std::string());
+            options.listHeight = 300.0f;
+
+            if(const auto picked = picker.Draw("Assets", registry, options))
             {
-                const std::string itemReference = record.id.ToReference();
-                const std::string itemLabel = record.relativePath.stem().string() + "##" + itemReference;
-
-                if(ImGui::Selectable(itemLabel.c_str(), reference && *reference == itemReference))
-                {
-                    changed = !reference || *reference != itemReference;
-                    reference = itemReference;
-                }
-
-                ImGui::SetItemTooltip("%s", record.relativePath.generic_string().c_str());
+                const std::string pickedReference = picked->id.ToReference();
+                changed = !reference || *reference != pickedReference;
+                reference = pickedReference;
+                ImGui::CloseCurrentPopup();
             }
 
             ImGui::EndCombo();
+        }
+
+        if(record && ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("%s%s", record->missing ? "Missing: " : "", record->relativePath.generic_string().c_str());
         }
 
         return changed;
@@ -411,10 +428,10 @@ void Editor::DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& proj
     ImGui::PushID("Decal");
     ImGui::PushID(selection.objectID.c_str());
     ImGui::Separator();
-    ImGui::TextUnformatted("Decal");
+    InspectorLayout::TextUnformatted("Decal");
     ImGui::SameLine();
     ImGui::BeginDisabled(blocked);
-    const bool remove = ImGui::SmallButton("Remove");
+    const bool remove = InspectorLayout::SmallButton("Remove");
 
     // Stage 1: the material.
     std::optional<std::string> material = edited.material.empty() ? std::nullopt : std::optional<std::string>(edited.material);
@@ -427,7 +444,7 @@ void Editor::DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& proj
 
     ImGui::SameLine();
 
-    if(ImGui::SmallButton("New") && !m_decalMaterialCreationRequest)
+    if(InspectorLayout::SmallButton("New") && !m_decalMaterialCreationRequest)
     {
         // A new material in Decals/, named after the first free "Decal N", assigned to this decal once created.
         std::error_code error;
@@ -447,22 +464,22 @@ void Editor::DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& proj
     ImGui::SetItemTooltip("A new decal material in Decals/, assigned to this decal.");
 
     // Stage 2: the projection.
-    add(ImGui::DragInt("Priority", &edited.priority, 0.2f));
+    add(InspectorLayout::DragInt("Priority", &edited.priority, 0.2f));
     ImGui::SetItemTooltip("Where decals overlap, the higher priority lands on top.");
     add(SliderInput::SliderFloat("Opacity", &edited.opacity, 0.0f, 1.0f, "%.2f"));
-    add(ImGui::DragFloatRange2("Angle fade (deg)", &edited.angleFadeStartDegrees, &edited.angleFadeEndDegrees, 0.25f, 0.0f,
+    add(InspectorLayout::DragFloatRange2("Angle fade (deg)", &edited.angleFadeStartDegrees, &edited.angleFadeEndDegrees, 0.25f, 0.0f,
         DecalComponent::MaximumAngleDegrees, "%.1f", "%.1f", ImGuiSliderFlags_AlwaysClamp));
     ImGui::SetItemTooltip("Surfaces turned away from the projection by more than the first angle fade out, gone by the second.");
     add(SliderInput::SliderFloat("Depth fade", &edited.depthFade, 0.0f, 0.5f, "%.2f"));
     ImGui::SetItemTooltip("The share of the box's depth over which the decal fades out at its front and back.");
 
-    if(ImGui::TreeNode("Receivers"))
+    if(InspectorLayout::TreeNode("Receivers"))
     {
         for(unsigned int group = 0; group < MaterialDecalGroup::Count; ++group)
         {
             bool receives = (edited.receiverMask >> group) & 1u;
 
-            if(ImGui::Checkbox(MaterialDecalGroup::Names[group], &receives))
+            if(InspectorLayout::Checkbox(MaterialDecalGroup::Names[group], &receives))
             {
                 edited.receiverMask = receives ? (edited.receiverMask | (1u << group)) : (edited.receiverMask & ~(1u << group));
                 addInstant(true);
@@ -482,15 +499,15 @@ void Editor::DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& proj
     // Phase P2: the object the decal follows (set when it is placed on a moving physics body).
     if(edited.parent.id.empty())
     {
-        ImGui::TextDisabled("Follows: nothing (stays where it is placed)");
+        InspectorLayout::TextDisabled("Follows: nothing (stays where it is placed)");
     }
     else
     {
         const std::string parentName = owner && owner->m_runtime ? owner->m_runtime->GetAuthoredName(edited.parent.id) : std::string();
-        ImGui::Text("Follows: %s", parentName.empty() ? edited.parent.id.c_str() : parentName.c_str());
+        InspectorLayout::Text("Follows: %s", parentName.empty() ? edited.parent.id.c_str() : parentName.c_str());
         ImGui::SameLine();
 
-        if(ImGui::SmallButton("Detach"))
+        if(InspectorLayout::SmallButton("Detach"))
         {
             edited.parent = {};
             addInstant(true);
@@ -500,7 +517,7 @@ void Editor::DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& proj
     }
 
     // Stage 3: tools.
-    if(ImGui::Button(m_decalPlacement.armed ? "Placing... (Esc)" : "Place copies"))
+    if(InspectorLayout::Button(m_decalPlacement.armed ? "Placing... (Esc)" : "Place copies"))
     {
         if(m_decalPlacement.armed)
         {
@@ -514,10 +531,9 @@ void Editor::DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& proj
 
     ImGui::SetItemTooltip("Each click on a surface places a new decal with these settings (Scatter: a drag places several).");
     ImGui::SameLine();
-    ImGui::Checkbox("Scatter", &m_decalScatter.enabled);
+    InspectorLayout::Checkbox("Scatter", &m_decalScatter.enabled);
     ImGui::SetItemTooltip("Dragging places decals around the cursor, turned and sized at random.");
-    ImGui::SameLine();
-    ImGui::Checkbox("Show bounds", &m_showDecalBounds);
+    InspectorLayout::Checkbox("Show bounds", &m_showDecalBounds);
     ImGui::SetItemTooltip("Draw every decal's box, not only the selected one's.");
 
     if(m_decalScatter.enabled)
@@ -530,7 +546,7 @@ void Editor::DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& proj
 
         if(!m_decalPlacement.queued.empty())
         {
-            ImGui::Text("Placing %zu more...", m_decalPlacement.queued.size());
+            InspectorLayout::Text("Placing %zu more...", m_decalPlacement.queued.size());
         }
     }
     ImGui::EndDisabled();
@@ -538,18 +554,18 @@ void Editor::DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& proj
     // Stage 4: crowding. A 1 m cell draws at most 32 decals; warn from 24 so there is room before any are dropped.
     if(m_decalCellStatistics.droppedEntries > 0)
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%u decal entries are not drawn: their 1 m cells already hold 32.",
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%u decal entries are not drawn: their 1 m cells already hold 32.",
             m_decalCellStatistics.droppedEntries);
     }
     else if(m_decalCellStatistics.crowdedCells > 0)
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "%u cells hold 24 or more decals (32 at most draw per 1 m cell).",
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.8f, 0.3f, 1.0f), "%u cells hold 24 or more decals (32 at most draw per 1 m cell).",
             m_decalCellStatistics.crowdedCells);
     }
 
     if(m_decalCellStatistics.refusedCells > 0)
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "The decal cell table is full: %u cells were refused.",
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "The decal cell table is full: %u cells were refused.",
             m_decalCellStatistics.refusedCells);
     }
 
@@ -563,13 +579,13 @@ void Editor::DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& proj
 
     if(staticAccumulation)
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Static grime: paint it instead.");
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "Static grime: paint it instead.");
         ImGui::SetItemTooltip("This Accumulation decal follows nothing, so it never moves. Grime painted with Accumulation Paint\n"
             "(Tools > Accumulation Paint) costs nothing per decal and blends into the surface; keep Accumulation decals for\n"
             "objects that move (attached) and for runtime grime.");
         ImGui::SameLine();
 
-        if(ImGui::SmallButton("Open Accumulation Paint"))
+        if(InspectorLayout::SmallButton("Open Accumulation Paint"))
         {
             m_accumulationBrush.windowOpen = true;
         }
@@ -603,7 +619,7 @@ void Editor::DrawObjectDecalControls(IDemoScene& scene, const ProjectPaths& proj
 
     if(!m_decalEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_decalEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_decalEditStatus.c_str());
     }
 }
 
@@ -633,14 +649,14 @@ void Editor::DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& proj
         }
     }
 
-    if(!ImGui::TreeNode("Decal material"))
+    if(!InspectorLayout::TreeNode("Decal material"))
     {
         return;
     }
 
     if(draft.path.empty())
     {
-        ImGui::TextWrapped("%s", draft.error.c_str());
+        InspectorLayout::TextLine("%s", draft.error.c_str());
         ImGui::TreePop();
         return;
     }
@@ -656,7 +672,7 @@ void Editor::DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& proj
     int blendMode = static_cast<int>(values.blendMode);
     const char* blendNames[] = {"Paint", "Multiply", "Normal only", "Emissive", "Accumulation"};
 
-    if(ImGui::Combo("Blend", &blendMode, blendNames, IM_ARRAYSIZE(blendNames)))
+    if(InspectorLayout::Combo("Blend", &blendMode, blendNames, IM_ARRAYSIZE(blendNames)))
     {
         values.blendMode = static_cast<DecalBlendMode>(blendMode);
         finished = true;
@@ -675,7 +691,7 @@ void Editor::DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& proj
     add(SliderInput::SliderFloat("Roughness", &values.roughness, 0.0f, 1.0f, "%.2f"));
     add(SliderInput::SliderFloat("Metalness", &values.metalness, 0.0f, 1.0f, "%.2f"));
 
-    if(ImGui::TreeNode("Channel opacity"))
+    if(InspectorLayout::TreeNode("Channel opacity"))
     {
         add(SliderInput::SliderFloat("Color##opacity", &values.colorOpacity, 0.0f, 1.0f, "%.2f"));
         add(SliderInput::SliderFloat("Normal##opacity", &values.normalOpacity, 0.0f, 1.0f, "%.2f"));
@@ -687,7 +703,7 @@ void Editor::DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& proj
         ImGui::TreePop();
     }
 
-    if(ImGui::TreeNode("Emission and specular"))
+    if(InspectorLayout::TreeNode("Emission and specular"))
     {
         // CS10/CS10c: input mode and purity of the emission color.
         ColorInputControls::Options colorOptions;
@@ -697,9 +713,9 @@ void Editor::DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& proj
             colorOptions);
         colorEdit |= ColorInputControls::PuritySlider("Emission purity", values.emissionInput);
         finished |= colorEdit.finished || (colorEdit.changed && !ImGui::IsAnyItemActive());
-        add(ImGui::DragFloat("Emission (nits)", &values.emissionLuminance, 1.0f, 0.0f, 1.0e6f, "%.1f"));
+        add(InspectorLayout::DragFloat("Emission (nits)", &values.emissionLuminance, 1.0f, 0.0f, 1.0e6f, "%.1f"));
         finished |= AssetCombo("Emission texture", registry, AssetType::Texture, values.emissionTexture);
-        finished |= ImGui::Checkbox("Casts light", &values.castsLight);
+        finished |= InspectorLayout::Checkbox("Casts light", &values.castsLight);
         ImGui::SetItemTooltip("Path Tracing: the decal also lights its surroundings directly, as an emissive mesh does (up to\n"
             "256 decal lights per frame, the brightest and nearest first). Off: its glow reaches them only through bounces.");
         add(SliderInput::SliderFloat("Specular", &values.specular, 0.0f, 1.0f, "%.2f"));
@@ -708,9 +724,9 @@ void Editor::DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& proj
         ImGui::TreePop();
     }
 
-    if(ImGui::TreeNode("Height blending"))
+    if(InspectorLayout::TreeNode("Height blending"))
     {
-        finished |= ImGui::Checkbox("Height blend", &values.heightBlend);
+        finished |= InspectorLayout::Checkbox("Height blend", &values.heightBlend);
         ImGui::SetItemTooltip("Keeps the decal in the receiver's low areas (its own height map): grime in mortar lines, paint\n"
             "chipping off the peaks first. Receivers without a height map take the decal everywhere.");
         add(SliderInput::SliderFloat("Height threshold", &values.heightBlendThreshold, 0.0f, 1.0f, "%.2f"));
@@ -718,11 +734,11 @@ void Editor::DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& proj
         ImGui::TreePop();
     }
 
-    finished |= ImGui::Checkbox("Save runtime decals", &values.saveRuntimeDecals);
+    finished |= InspectorLayout::Checkbox("Save runtime decals", &values.saveRuntimeDecals);
     ImGui::SetItemTooltip("Decals of this material that scripts spawn during play (Decals::Spawn) are kept in saved games.\n"
         "Off: they last until they fade or their level unloads.");
 
-    if(ImGui::TreeNode("Accumulation amounts"))
+    if(InspectorLayout::TreeNode("Accumulation amounts"))
     {
         add(SliderInput::SliderFloat("Grime", &values.grime, 0.0f, 1.0f, "%.2f"));
         add(SliderInput::SliderFloat("Soot", &values.soot, 0.0f, 1.0f, "%.2f"));
@@ -748,7 +764,7 @@ void Editor::DrawDecalMaterialEditor(IDemoScene& scene, const ProjectPaths& proj
 
     if(!draft.error.empty())
     {
-        ImGui::TextWrapped("%s", draft.error.c_str());
+        InspectorLayout::TextLine("%s", draft.error.c_str());
     }
 
     ImGui::TreePop();

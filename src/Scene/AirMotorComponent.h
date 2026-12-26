@@ -149,4 +149,7 @@ struct AirMotorEmissionStatus
     std::uint32_t samples = 0;
     std::uint32_t blocked = 0;
     std::uint32_t unknown = 0;
+    // AIR fix B: the fluid pieces the motor actually drives (inside its region with a non-zero weight, and seen from its emission
+    // geometry), as of its latest visibility computation. 0 means the motor applies no force at all, whatever its points' states.
+    std::uint32_t driven = 0;
 };

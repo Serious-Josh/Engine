@@ -342,9 +342,23 @@ namespace
         // past its early-out (above 1: none).
         float cloudDiskCosine;
         std::uint32_t nightPadding[2];
+
+        // Custom sky SK-2: the sun's glow in the environment bake (SkyGlowRadiance).
+        float glowRadiance[3];
+        float glowRadius;
+
+        float glowFalloff;
+        std::uint32_t glowTextureIndex;
+        float glowTextureNormalization;
+        // CK6: the sun's angular radius (radians), and whether the sun's terms average over its disk.
+        float sunAngularRadius;
+
+        std::uint32_t sunDiskAverage;
+        std::uint32_t glowEnabled;
+        std::uint32_t customSkyPadding[2];
     };
 
-    static_assert(sizeof(SkyAtmosphereConstants) == 400, "SkyAtmosphereConstants must match the HLSL cbuffer layout.");
+    static_assert(sizeof(SkyAtmosphereConstants) == 448, "SkyAtmosphereConstants must match the HLSL cbuffer layout.");
 
     // S5: the star field's mean irradiance over the sphere, lux (the distribution SkyFrame.hlsli draws: about 9,000 stars to
     // magnitude 6.5, N(<m) proportional to 10^(0.43 m), E(m) = 2.54e-6 * 10^(-0.4 m) lux), as mean radiance cd/m^2.
@@ -637,9 +651,35 @@ namespace
         float cloudShadowBottomY;
         float cloudShadowTopY;
         std::uint32_t padding2[2];
+
+        // Custom sky SK-1: the sun's and the moon's disk look.
+        struct DiskStyle
+        {
+            std::uint32_t textureIndex;
+            std::uint32_t cells;
+            float limbDarkening;
+            float normalization;
+
+            float peak;
+            float rotationCos;
+            float rotationSin;
+            std::uint32_t padding;
+        };
+
+        DiskStyle sunStyle;
+        DiskStyle moonStyle;
+
+        // Custom sky SK-2: the sun's glow drawn per pixel.
+        float glowRadiance[3];
+        float glowRadius;
+
+        float glowFalloff;
+        std::uint32_t glowTextureIndex;
+        float glowTextureNormalization;
+        float sunAngularRadius;
     };
 
-    static_assert(sizeof(SkyFrameInfoData) == 144, "SkyFrameInfoData must match SkyFrame.hlsli.");
+    static_assert(sizeof(SkyFrameInfoData) == 240, "SkyFrameInfoData must match SkyFrame.hlsli.");
 
     // SkyAerialPerspective.hlsl's composite constants.
     struct AerialCompositeConstants
@@ -787,6 +827,23 @@ namespace
         return scale > 0.0 ? change / scale : 0.0;
     }
 
+    // A custom sky revert switch set to 0.
+    bool CustomSkySwitchedOff(const char* name);
+
+    // Custom sky (large suns): the planet hides the part of a sun or moon disk below the horizon (before, the disk was drawn over
+    // the ground; unnoticeable at 0.27 degrees, obvious at 5). ENGINE_SUN_DISK_GROUND=0 draws it over the ground again.
+    bool DiskGroundOcclusion()
+    {
+        static const bool on = !CustomSkySwitchedOff("ENGINE_SUN_DISK_GROUND");
+        return on;
+    }
+
+    bool CustomSkySwitchedOff(const char* name)
+    {
+        const char* value = std::getenv(name);
+        return value && std::strcmp(value, "0") == 0;
+    }
+
     SkyAtmosphereConstants MakeConstants(const SkyAtmosphere::BakeInputs& inputs, const EnvironmentMap::PersistentSkyLayout& layout)
     {
         const PhysicalSkySettings& sky = inputs.settings;
@@ -855,6 +912,20 @@ namespace
         constants.planetRotation = float(double(sky.planetRotationDegrees) * 3.14159265358979323846 / 180.0);
         constants.cloudEnvironmentIndex = 0xFFFFFFFFu;
         constants.cloudDiskCosine = 2.0f;
+
+        // Custom sky SK-2 / CK6. Revert switches: ENGINE_SUN_GLOW=0 (no glow), ENGINE_SKY_DISK_AVERAGE=0 (point sun for the sky).
+        static const bool glowSwitchedOff = CustomSkySwitchedOff("ENGINE_SUN_GLOW");
+        static const bool averageSwitchedOff = CustomSkySwitchedOff("ENGINE_SKY_DISK_AVERAGE");
+        constants.sunAngularRadius = inputs.sunAngularRadius;
+        constants.sunDiskAverage = !averageSwitchedOff && inputs.sunAngularRadius > SkyAtmosphere::DiskAverageMinimumRadius ? 1u : 0u;
+        constants.glowEnabled = !glowSwitchedOff && inputs.glow.Active() ? 1u : 0u;
+        constants.glowRadiance[0] = inputs.glow.radiance.x;
+        constants.glowRadiance[1] = inputs.glow.radiance.y;
+        constants.glowRadiance[2] = inputs.glow.radiance.z;
+        constants.glowRadius = inputs.glow.radius;
+        constants.glowFalloff = inputs.glow.falloff;
+        constants.glowTextureIndex = inputs.glow.textureIndex;
+        constants.glowTextureNormalization = inputs.glow.textureNormalization;
         return constants;
     }
 
@@ -2434,6 +2505,16 @@ bool SkyAtmosphere::NeedsBake(const BakeInputs& inputs) const
         return true;
     }
 
+    // Custom sky: the sun's size (CK6) and its glow (SK-2) are baked into the environment.
+    if(inputs.sunAngularRadius != published.sunAngularRadius || inputs.glow.Active() != published.glow.Active() ||
+        (inputs.glow.Active() && (inputs.glow.radius != published.glow.radius || inputs.glow.falloff != published.glow.falloff ||
+        inputs.glow.textureIndex != published.glow.textureIndex ||
+        inputs.glow.textureNormalization != published.glow.textureNormalization ||
+        RelativeChange(inputs.glow.radiance, published.glow.radiance) > RelativeIrradianceChange)))
+    {
+        return true;
+    }
+
     // S5: clouds follow the wind and the camera: a rebuild once either has moved them by CloudRebuildDistanceMeters.
     if(!inputs.settings.cloudLayers.empty())
     {
@@ -3953,7 +4034,30 @@ void SkyAtmosphere::RecordFrame(ID3D12GraphicsCommandList* commandList, Descript
     SkyFrameInfoData info{};
     info.flags = (sky.nightSkyIntensity > 0.0f && m_starsForTesting ? 1u : 0u) | (moon && frame.moonAngularRadius > 0.0f ? 2u : 0u) |
         (clouds && shadows ? 4u : 0u) | (clouds ? 8u : 0u) | (clouds && shadows && moonShadows ? 16u : 0u) |
-        (clouds && shadows && m_cloudShadowFarAge != 0u ? 32u : 0u);
+        (clouds && shadows && m_cloudShadowFarAge != 0u ? 32u : 0u) | (frame.sunStyle.styled ? 64u : 0u) |
+        (moon && frame.moonStyle.styled ? 128u : 0u) | (frame.glow.active ? 256u : 0u) | (DiskGroundOcclusion() ? 512u : 0u);
+    // Custom sky SK-1: the disks' look; SK-2: the glow.
+    const auto packStyle = [](const FrameParameters::DiskStyle& style, SkyFrameInfoData::DiskStyle& packed)
+    {
+        packed.textureIndex = style.textureIndex;
+        packed.cells = style.cells;
+        packed.limbDarkening = style.limbDarkening;
+        packed.normalization = float(style.normalization);
+        packed.peak = float(style.peak);
+        packed.rotationCos = float(std::cos(style.rotation));
+        packed.rotationSin = float(std::sin(style.rotation));
+        packed.padding = 0u;
+    };
+    packStyle(frame.sunStyle, info.sunStyle);
+    packStyle(frame.moonStyle, info.moonStyle);
+    info.glowRadiance[0] = frame.glow.radiance.x;
+    info.glowRadiance[1] = frame.glow.radiance.y;
+    info.glowRadiance[2] = frame.glow.radiance.z;
+    info.glowRadius = frame.glow.radius;
+    info.glowFalloff = frame.glow.falloff;
+    info.glowTextureIndex = frame.glow.textureIndex;
+    info.glowTextureNormalization = frame.glow.textureNormalization;
+    info.sunAngularRadius = frame.sunAngularRadius;
     // Clouds pass 2: the far plane (same centre as the near one): its index and 1 / extent in the padding.
     info.padding[0] = m_cloudShadowFar.GetDescriptorIndex();
     const float farInvExtent = 1.0f / CloudShadowFarExtentMeters;
@@ -3987,7 +4091,9 @@ void SkyAtmosphere::RecordFrame(ID3D12GraphicsCommandList* commandList, Descript
     // The moon's disk: its light at the camera spread over the disk, clamped as the sun's disk is.
     const double sinSquared = std::sin(double(frame.moonAngularRadius)) * std::sin(double(frame.moonAngularRadius));
     const double diskScale = sinSquared > 0.0 ? 1.0 / (3.14159265358979323846 * sinSquared) : 0.0;
-    const double diskLuminance = Photometry::Luminance(frame.moonGroundIrradiance) * diskScale;
+    // SK-1: a styled moon's brightest point is peak times its mean.
+    const double diskLuminance = Photometry::Luminance(frame.moonGroundIrradiance) * diskScale *
+        (frame.moonStyle.styled ? (std::max)(frame.moonStyle.peak, 1.0e-6) : 1.0);
     const double clamp = diskLuminance > 60000.0 ? 60000.0 / diskLuminance : 1.0;
     info.moonDiskRadiance[0] = float(double(frame.moonGroundIrradiance.x) * diskScale * clamp);
     info.moonDiskRadiance[1] = float(double(frame.moonGroundIrradiance.y) * diskScale * clamp);

@@ -45,9 +45,18 @@ cbuffer AirFieldConstants : register(b0)
     // AIR.4E.1: the face connections (CSBuildApertures), writable.
     uint apertureUnordered;
     uint maintenancePadding;
+    // AIR humidity H2: the humidity pairs (AirHumidity.hlsli; piece 0's, then piece 1's), current as the mist's (currentMist), and
+    // whether they are allocated (0: not read).
+    uint humidityUnordered0;
+    uint humidityUnordered1;
+    uint humidityPiece1Unordered0;
+    uint humidityPiece1Unordered1;
+    uint humidityEnabled;
+    uint3 humidityPadding;
 };
 
 #include "AirGeometryBuild.hlsli"
+#include "AirHumidity.hlsli"
 
 bool Entering(int3 cell)
 {
@@ -84,6 +93,18 @@ void CSInitializeVelocity(uint3 slot : SV_DispatchThreadID)
         {
             RWByteAddressBuffer mist = ResourceDescriptorHeap[NonUniformResourceIndex(mistBuffers[index])];
             mist.Store4(address, uint4(0, 0, 0, 0));
+        }
+    }
+
+    // AIR humidity H2: and no excess water (the outside is ambient air).
+    if(humidityEnabled != 0)
+    {
+        const uint humidityBuffers[4] = {humidityUnordered0, humidityUnordered1, humidityPiece1Unordered0, humidityPiece1Unordered1};
+
+        for(uint index = 0; index < 4; ++index)
+        {
+            RWByteAddressBuffer humidity = ResourceDescriptorHeap[NonUniformResourceIndex(humidityBuffers[index])];
+            humidity.Store(AirHumidityAddress(address), 0u);
         }
     }
 }
@@ -223,6 +244,19 @@ void CSBuildPieces(uint3 slot : SV_DispatchThreadID)
             const float4 previousMist1 = asfloat(mist1.Load4(address));
             mist0.Store4(address, asuint(RemappedMist(pieces.piece0, previous, previousMist0, previousMist1)));
             mist1.Store4(address, asuint(RemappedMist(pieces.piece1, previous, previousMist0, previousMist1)));
+        }
+
+        // AIR humidity H2: v and w are amounts per volume, remapped as the mist.
+        if(humidityEnabled != 0)
+        {
+            RWByteAddressBuffer humidity0 = ResourceDescriptorHeap[NonUniformResourceIndex(currentMist == 0 ? humidityUnordered0 : humidityUnordered1)];
+            RWByteAddressBuffer humidity1 = ResourceDescriptorHeap[NonUniformResourceIndex(currentMist == 0 ? humidityPiece1Unordered0 :
+                humidityPiece1Unordered1)];
+            const uint humidityAddress = AirHumidityAddress(address);
+            const float4 previousWater0 = float4(AirHumidityUnpack(humidity0.Load(humidityAddress)), 0.0, 0.0);
+            const float4 previousWater1 = float4(AirHumidityUnpack(humidity1.Load(humidityAddress)), 0.0, 0.0);
+            humidity0.Store(humidityAddress, AirHumidityPack(RemappedMist(pieces.piece0, previous, previousWater0, previousWater1).xy));
+            humidity1.Store(humidityAddress, AirHumidityPack(RemappedMist(pieces.piece1, previous, previousWater0, previousWater1).xy));
         }
     }
 

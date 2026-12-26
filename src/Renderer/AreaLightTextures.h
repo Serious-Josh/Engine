@@ -4,12 +4,14 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <map>
 #include <memory>
 #include <string>
 #include <vector>
 
 class DescriptorHeap;
+struct HDRImageData;
 class UploadBuffer;
 struct ID3D12Device;
 struct ID3D12GraphicsCommandList;
@@ -34,6 +36,21 @@ class AreaLightTextures
         // Linear working color, and its luminance (> 0 when valid).
         float average[3] = {};
         float averageLuminance = 0.0f;
+        // Custom sky (Options::keepLuminance): the base level's size and Rec.709 luminance per texel (row 0 at the top), for
+        // statistics the caller computes (CelestialDisk). Empty otherwise.
+        std::uint32_t width = 0;
+        std::uint32_t height = 0;
+        std::shared_ptr<const std::vector<float>> luminance;
+    };
+
+    // Custom sky SK-1 (celestial textures share this cache): what the log calls the texture, whether the entry keeps the base
+    // level's luminance, and a loader used instead of reading root / relativePath (packaged games read the cooked bytes). An
+    // entry with options is cached apart from one without (the key carries the label).
+    struct Options
+    {
+        const char* label = "Area light source texture";
+        bool keepLuminance = false;
+        std::function<bool(HDRImageData&)> load;
     };
 
     AreaLightTextures() = default;
@@ -43,6 +60,8 @@ class AreaLightTextures
     // The texture at root / relativePath, loaded and its upload recorded on first use. An invalid entry when it cannot be read.
     const Entry& Resolve(ID3D12Device* device, DescriptorHeap& descriptorHeap, ID3D12GraphicsCommandList* commandList,
         UploadBuffer& upload, const std::filesystem::path& root, const std::string& relativePath);
+    const Entry& Resolve(ID3D12Device* device, DescriptorHeap& descriptorHeap, ID3D12GraphicsCommandList* commandList,
+        UploadBuffer& upload, const std::filesystem::path& root, const std::string& relativePath, const Options& options);
 
     // Releases every texture. Only after the renderer's GPU drain.
     void Shutdown();

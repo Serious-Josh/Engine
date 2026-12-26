@@ -2465,6 +2465,8 @@ bool Renderer::ResizeSceneResources(const SceneResolution& resolution)
     m_forwardFrontMotion.Shutdown();
     m_forwardFrontDepth.Shutdown();
     ReleaseForwardSceneColor();
+    // Matter MP0: the particles' depth snapshots follow the render extent.
+    m_matter.ReleaseSizeDependent();
     m_dlssEvaluatedLastFrame = false;
 
     m_sceneWidth = width;
@@ -3262,6 +3264,13 @@ void Renderer::ReadGeometryCullingSettings()
 
     // Forward transparency F2: option (a), RR's transparency overlay, for the A/B against the default composite (option b).
     // 1: the 6-channel form (color + RGB opacity); 4: the 4-channel form (premultiplied color, coverage in its alpha).
+    // Matter MP3b: ENGINE_MATTER_AFTER_UPSCALING=0 draws the particles before upscaling on reconstructed frames, as through MP3a.
+    if(const char* after = std::getenv("ENGINE_MATTER_AFTER_UPSCALING"); after && std::string_view(after) == "0")
+    {
+        m_matterAfterUpscaling = false;
+        Log::Info("Matter: the particles are drawn before upscaling (ENGINE_MATTER_AFTER_UPSCALING=0).");
+    }
+
     if(const char* layer = std::getenv("ENGINE_RR_TRANSPARENCY_LAYER");
         layer && (std::string_view(layer) == "1" || std::string_view(layer) == "4"))
     {
@@ -4502,6 +4511,108 @@ void Renderer::EndGeometryPass(ID3D12GraphicsCommandList* commandList, unsigned 
     }
 }
 
+void Renderer::SetSceneMatter(MatterFrameInput&& input)
+{
+    if(!MatterSystem::EnabledByEnvironment())
+    {
+        return;
+    }
+
+    m_matter.SetFrame(std::move(input));
+}
+
+std::uint32_t Renderer::MatterEmberLightCount() const
+{
+    if(!m_scene || m_scene->slot != SceneSlot::Level || !MatterSystem::EnabledByEnvironment() || !m_matter.HasWork() ||
+        !(m_emissionRenderScale > 0.0f) || !m_matter.EmberLightsWanted())
+    {
+        return 0;
+    }
+
+    return MatterSystem::EmberLightsByEnvironment();
+}
+
+void Renderer::RecordMatterSimulation(ID3D12GraphicsCommandList* list, const RendererOptions& options, unsigned int frameIndex,
+    bool computeQueue)
+{
+    if(!m_matter.HasWork())
+    {
+        return;
+    }
+
+    // Matter MP5 (MD9): the ember lights this recording selects, for a later frame's light table (glow in render units per cd).
+    m_matter.SetEmberLights(MatterEmberLightCount(), m_emissionRenderScale, m_gpuProfilerFrameSerial);
+
+    // This frame's camera (RecordRenderFrame builds frameView after AIR the same way): particle positions are relative to it.
+    const RenderView view = options.view ? *options.view : DefaultFlyRenderView(m_frameViewSettings->GetCamera());
+    m_matter.SetAirMist(m_scene->airField.GetMistBinding(), m_matterSourcesThisFrame);
+
+    // Matter MP4: the accumulation volume the surface kernels read (lifts, beads, the dust and snow ceilings) and the decal spawn queue
+    // for impact marks. On AIR's compute queue the read must follow this frame's accumulation copies and apply jobs (recorded on the
+    // frame list with the decal resolve), so the compute work is then ordered after the frame's first part.
+    const AccumulationVolume& accumulation = m_decalResolvePass.Accumulation();
+
+    if(m_matter.SurfacesLive() && accumulation.IsInitialized() && accumulation.HasBricks())
+    {
+        m_matter.SetAccumulation(accumulation.PoolIndex(), accumulation.HashIndex(), accumulation.MaximumProbe(),
+            AccumulationVolume::HashSlotCount - 1u);
+
+        if(computeQueue)
+        {
+            m_commandContext.RequireAsyncComputeAfterFrame();
+        }
+    }
+    else
+    {
+        m_matter.SetAccumulation(UINT32_MAX, UINT32_MAX, 0, 0);
+    }
+
+    // The queue's end-of-frame copy and reset are on the frame list: on the compute queue the marks follow the whole frame (they
+    // count towards the next frame's requests, as DecalSpawnQueue::BeginFrame expects of another queue's appends).
+    const bool marks = m_matter.SurfacesLive() && m_matter.WantsDecalQueue();
+    m_matter.SetDecalQueue(marks ? GetDecalSpawnQueueIndex() : UINT32_MAX);
+
+    if(marks && computeQueue)
+    {
+        m_commandContext.RequireAsyncComputeAfterFrame();
+    }
+
+    m_matter.RecordSimulation(m_graphicsDevice.GetDevice(), list, m_resourceDescriptorHeap, m_shaderLibrary, m_uploadBuffer, frameIndex,
+        view.position, m_scene->airField.GetBinding(), computeQueue);
+}
+
+void Renderer::AppendMatterDraws()
+{
+    std::vector<MatterSystem::VolumeDraw> draws;
+    m_matter.CollectDraws(m_forwardCullViewProjection, draws);
+    // mp3c (Josh's card, "Split at glass depth"): with glass drawn before upscaling, the particles behind it are drawn there too.
+    const bool glassBefore = std::any_of(m_forwardDraws.begin(), m_forwardDraws.end(),
+        [](const ForwardDraw& draw) { return draw.matterVolume < 0 && !draw.afterUpscaling; });
+    m_matterGlassDepth = {};
+
+    for(const MatterSystem::VolumeDraw& volume : draws)
+    {
+        // One transparent object per volume, sorted with the glass by the box's point nearest the camera (design §9.2).
+        ForwardDraw draw{};
+        draw.matterVolume = static_cast<int>(volume.activeIndex);
+
+        for(int axis = 0; axis < 3; ++axis)
+        {
+            draw.centre[axis] = volume.centre[axis];
+            draw.boundsMin[axis] = volume.boundsMin[axis];
+            draw.boundsMax[axis] = volume.boundsMax[axis];
+        }
+
+        draw.boundsValid = true;
+        // MP2: droplet lenses read the glass color copy, so the volume counts as a refracting draw (its copy region is its box).
+        draw.refracts = volume.lens;
+        // MP3b: drawn after upscaling on reconstructed frames (the upscalers remove sprites a few pixels across).
+        draw.afterUpscaling = m_matterAfterUpscaling;
+        draw.matterGlassSplit = m_matterAfterUpscaling && glassBefore;
+        m_forwardDraws.push_back(draw);
+    }
+}
+
 void Renderer::SetSceneDecals(DecalFrameInput& frame)
 {
     // Slots freed before this frame were read at most by the last submitted frame.
@@ -5500,7 +5611,8 @@ bool Renderer::HasForwardDraws(ForwardDrawSet set) const
 {
     return std::any_of(m_forwardDraws.begin(), m_forwardDraws.end(), [set](const ForwardDraw& draw)
     {
-        return set == ForwardDrawSet::All || draw.afterUpscaling == (set == ForwardDrawSet::AfterUpscaling);
+        return set == ForwardDrawSet::All || draw.afterUpscaling == (set == ForwardDrawSet::AfterUpscaling) ||
+            (draw.matterGlassSplit && set == ForwardDrawSet::BeforeUpscaling);
     });
 }
 
@@ -5568,9 +5680,11 @@ bool Renderer::RecordForwardTransparency(ID3D12GraphicsCommandList* commandList,
     commandList->SetDescriptorHeaps(1, heaps);
     ForwardTransparencyConstants passConstants = constants;
 
+    // mp3c: a split particle volume is in both sets of a reconstructed frame (behind the glass before upscaling, the rest after).
     const auto inSet = [&](const ForwardDraw& draw)
     {
-        return recording.set == ForwardDrawSet::All || draw.afterUpscaling == (recording.set == ForwardDrawSet::AfterUpscaling);
+        return recording.set == ForwardDrawSet::All || draw.afterUpscaling == (recording.set == ForwardDrawSet::AfterUpscaling) ||
+            (draw.matterGlassSplit && recording.set == ForwardDrawSet::BeforeUpscaling);
     };
 
     // Josh 21:58Z: thick glass without screen refraction refracts only with "Glass refraction: all thick glass".
@@ -5605,7 +5719,7 @@ bool Renderer::RecordForwardTransparency(ID3D12GraphicsCommandList* commandList,
     // F3: the front-layer depth, for the rays only the nearest transparent traces (and, glass noise, where the smoothed background
     // goes).
     bool frontDepth = (recording.frontDepth && (passConstants.flags & (ForwardTransparencyFlags::Mirror |
-        ForwardTransparencyFlags::DiffuseRay)) != 0u) || smoothedRefraction;
+        ForwardTransparencyFlags::DiffuseRay)) != 0u) || smoothedRefraction || recording.matterFrontDepth;
 
     if(frontDepth && (m_forwardFrontDepth.GetWidth() != color.GetWidth() || m_forwardFrontDepth.GetHeight() != color.GetHeight()))
     {
@@ -5679,6 +5793,12 @@ bool Renderer::RecordForwardTransparency(ID3D12GraphicsCommandList* commandList,
     commandList->RSSetViewports(1, &viewport);
     commandList->RSSetScissorRects(1, &scissor);
     commandList->IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+
+    // Matter MP2: the particles take the tile Lights Begin just listed (once a frame, before their first draw).
+    if(std::any_of(m_forwardDraws.begin(), m_forwardDraws.end(), [&](const ForwardDraw& draw) { return draw.matterVolume >= 0 && inSet(draw); }))
+    {
+        m_matter.RecordTileLights(commandList, m_forwardTransparencyPass.GetPassConstantsAddress());
+    }
 
     // F3: a refracting light draw copies the color first (takeCopy) so the glass drawn behind it shows through it; at most
     // ForwardSceneColorCopyLimit copies a recording, chosen below (copy budget). Glass cost (Josh 2026-12-06): one by default, as
@@ -5912,13 +6032,84 @@ bool Renderer::RecordForwardTransparency(ID3D12GraphicsCommandList* commandList,
         ++sceneColorCopies;
     };
 
+    // Matter MP0: a particle volume draws its sprites in the light draws (no front depth or layer opacity). MP2: and its motion in the
+    // motion draws; droplet lenses read the glass color copy (taken before the volume like a refracting draw's); a soft volume draws
+    // into its half-resolution target, then composites over the color.
+    const auto drawMatter = [&](std::size_t index, ForwardDrawKind kind, const MatterSystem::GlassSplit& glass)
+    {
+        const ForwardDraw& draw = m_forwardDraws[index];
+
+        if(kind == ForwardDrawKind::Shade)
+        {
+            if(refraction && takeCopy[index] && sceneColorCopies < ForwardSceneColorCopyLimit && glass.side != MatterSystem::GlassSide::Behind)
+            {
+                copySceneColor();
+            }
+
+            if(m_matter.RecordDraw(commandList, static_cast<std::uint32_t>(draw.matterVolume),
+                m_forwardTransparencyPass.GetPassConstantsAddress(), MatterSystem::DrawKind::Shade, glass))
+            {
+                RenderTarget* const colorTargets[1] = {&color};
+                m_forwardTransparencyPass.BindTargets(commandList, colorTargets, 1u, depth);
+                commandList->RSSetViewports(1, &viewport);
+                commandList->RSSetScissorRects(1, &scissor);
+                m_matter.RecordComposite(commandList, m_forwardTransparencyPass.GetPassConstantsAddress());
+            }
+        }
+        else if(kind == ForwardDrawKind::Motion)
+        {
+            m_matter.RecordDraw(commandList, static_cast<std::uint32_t>(draw.matterVolume),
+                m_forwardTransparencyPass.GetPassConstantsAddress(), MatterSystem::DrawKind::Motion, glass);
+        }
+    };
+
     const auto drawList = [&](ForwardDrawKind kind)
     {
+        // mp3c glass split: before upscaling, the particles behind the nearest glass draw first, under every transparent (none without
+        // the front depth: the volume then draws whole after upscaling); after upscaling, the rest, in the volume's sort place.
+        if(recording.set == ForwardDrawSet::BeforeUpscaling && m_matterGlassDepth.frontDepth != UINT32_MAX)
+        {
+            for(std::size_t index = 0; index < m_forwardDraws.size(); ++index)
+            {
+                if(m_forwardDraws[index].matterVolume >= 0 && m_forwardDraws[index].matterGlassSplit)
+                {
+                    MatterSystem::GlassSplit glass = m_matterGlassDepth;
+                    glass.side = MatterSystem::GlassSide::Behind;
+                    drawMatter(index, kind, glass);
+                }
+            }
+        }
+
         for(std::size_t index = 0; index < m_forwardDraws.size(); ++index)
         {
             const ForwardDraw& draw = m_forwardDraws[index];
 
             if(!inSet(draw))
+            {
+                continue;
+            }
+
+            if(draw.matterVolume >= 0)
+            {
+                MatterSystem::GlassSplit glass;
+
+                if(draw.matterGlassSplit && recording.set == ForwardDrawSet::BeforeUpscaling)
+                {
+                    continue;
+                }
+
+                if(draw.matterGlassSplit && recording.set == ForwardDrawSet::AfterUpscaling && m_matterGlassDepth.frontDepth != UINT32_MAX)
+                {
+                    glass = m_matterGlassDepth;
+                    glass.side = MatterSystem::GlassSide::Front;
+                }
+
+                drawMatter(index, kind, glass);
+                continue;
+            }
+
+            // MP2: a Ray Reconstruction frame's motion draws are the particles' only (glass writes no motion under RR, option (b)).
+            if(kind == ForwardDrawKind::Motion && recording.matterMotionOnly)
             {
                 continue;
             }
@@ -5958,6 +6149,14 @@ bool Renderer::RecordForwardTransparency(ID3D12GraphicsCommandList* commandList,
         m_forwardTransparencyPass.BindTargets(commandList, frontTargets, 1u, depth);
         drawList(ForwardDrawKind::FrontDepth);
         m_forwardFrontDepth.Transition(commandList, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+
+        // Matter mp3c: the glass split reads it in this recording and the After upscaling one (left in PIXEL_SHADER_RESOURCE).
+        if(recording.matterFrontDepth)
+        {
+            m_matterGlassDepth.frontDepth = m_forwardFrontDepth.GetSRVIndex();
+            m_matterGlassDepth.size[0] = m_forwardFrontDepth.GetWidth();
+            m_matterGlassDepth.size[1] = m_forwardFrontDepth.GetHeight();
+        }
         RenderTarget* const colorTargets[1] = {&color};
         m_forwardTransparencyPass.BindTargets(commandList, colorTargets, 1u, depth);
     }
@@ -9737,6 +9936,27 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
         return false;
     }
 
+    // Matter MP5: the ember lights' GPU records over their placeholders in RTXDI's light data too (its local lights keep table order,
+    // so the block stays contiguous). MP6 feedback 3: its place, for the uniform candidates to skip its empty slots.
+    std::uint32_t matterEmberBlock = 0;
+
+    if(m_frameMatterEmberSource && m_frameMatterEmberLights > 0)
+    {
+        const auto first = std::find_if(lights.identities.begin(), lights.identities.end(),
+            [](const RtxdiLightIdentity& identity) { return identity.objectID == "matter-ember:0"; });
+
+        if(first != lights.identities.end())
+        {
+            const auto firstIndex = static_cast<std::uint32_t>(first - lights.identities.begin());
+            m_rtxdiResources.RecordLightDataPatch(commandList, m_frameMatterEmberSource, 0, firstIndex, m_frameMatterEmberLights);
+
+            if(firstIndex < (1u << 22) && m_frameMatterEmberLights < (1u << 10))
+            {
+                matterEmberBlock = firstIndex | (m_frameMatterEmberLights << 22);
+            }
+        }
+    }
+
     PathTraceRtxdiConstants rtxdiConstants{};
     rtxdiConstants.lightBuffer = frame.lightBufferParameters;
     rtxdiConstants.reservoirBuffer = frame.reservoirBufferParameters;
@@ -9783,7 +10003,32 @@ bool Renderer::PrepareRtxdiFrame(ID3D12GraphicsCommandList* commandList, const F
         rtxdiConstants.giBoilingStart = boiling.startDistance;
         rtxdiConstants.giBoilingEnd = boiling.endDistance;
     }
+
+    // Default-path diagnostics (ENGINE_PTS_CHECK=<n>): the in-run exactness check's counts, in former padding of both
+    // constant blocks.
+    {
+        static const bool exactnessCheck = []
+        {
+            const char* value = std::getenv("ENGINE_PTS_CHECK");
+            return value != nullptr && *value != '\0' && std::string(value) != "0";
+        }();
+
+        if(exactnessCheck && !m_ptsCheckForTesting.GetResource())
+        {
+            if(!m_ptsCheckForTesting.InitializeGPUWritable(m_graphicsDevice.GetDevice(), 256u) ||
+                !m_ptsCheckForTesting.CreateRawUAV(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap))
+            {
+                m_ptsCheckForTesting.Shutdown();
+            }
+        }
+
+        const std::uint32_t checkIndex = m_ptsCheckForTesting.GetResource() ?
+            m_ptsCheckForTesting.GetUAVDescriptorIndex() : 0xFFFFFFFFu;
+        rtxdiConstants.giBoilingPadding = checkIndex;
+        m_restirPtPass.m_ptsCheckIndexForTesting = checkIndex;
+    }
     rtxdiConstants.reuseInitialVisibility = m_rtxdiReuseInitialVisibility ? 1u : 0u;
+    rtxdiConstants.matterEmberBlock = matterEmberBlock;
     rtxdiConstants.neighborOffsetsIndex = m_rtxdiResources.GetNeighborOffsetsSRVIndex();
     // M4.3 ReGIR (experimental): this frame's presampled slots (their UAV, read by the DirectLighting/ReGIR permutation the
     // pass then selects), or none. Production permutations never read padding0.
@@ -11277,7 +11522,8 @@ bool Renderer::RecordPathTraceReference(
     key.settings.primarySurfaceReplacementInPlace = m_psrInPlaceReplacedLastFrame;
     key.settings.primarySurfaceReplacementChain = m_psrInPlaceReplacedLastFrame ? m_psrChainThisFrame : 1u;
     key.sun = frameLighting.sun;
-    key.lights = frameLighting.table;
+    // Matter MP5: without the ember light block (placeholders; WithoutMatterEmberLights).
+    key.lights = WithoutMatterEmberLights(frameLighting.table);
     key.topLevelAddress = m_scene->rayTracingScene.GetTopLevel().GetGPUAddress();
     key.topLevelRecording = m_scene->rayTracingScene.GetTLASRecordingIdentity();
     key.materialRevision = m_scene->materialPublication.contentRevision; // Phase E: mip swaps keep the lighting key.
@@ -11905,7 +12151,8 @@ Renderer::PathTraceTemporalKey Renderer::MakePathTraceTemporalKey(
     key.maxPathDepth = settings.maxPathDepth;
     key.russianRouletteDepth = settings.russianRouletteDepth;
     key.sun = frameLighting.sun;
-    key.lights = frameLighting.table;
+    // Matter MP5: without the ember light block (placeholders; WithoutMatterEmberLights).
+    key.lights = WithoutMatterEmberLights(frameLighting.table);
     return key;
 }
 
@@ -12640,6 +12887,14 @@ Renderer::FrameRenderResult Renderer::Render(
     CollectBLASMemory();
     CollectTextureMemory();
     UpdateMemoryBudget();
+
+    // Matter MP6 feedback 2: a new pool size (Project Settings, Matter) is taken before this frame records anything (AIR reads
+    // Matter's source buffer before the particles simulate). The GPU drains first: the submitted frames use the old pool. The next
+    // simulated frame allocates the new size; the live particles are dropped.
+    if(options.matterPoolCapacity != m_matter.GetPoolCapacity() && (!m_matter.IsInitialized() || m_commandContext.WaitForGPU()))
+    {
+        m_matter.SetPoolCapacity(options.matterPoolCapacity);
+    }
 
     if (!RecordRenderFrame(scene, options))
     {
@@ -13895,6 +14150,46 @@ bool Renderer::RecordRenderFrame(
 
     m_cutLighting = builtLighting;
 
+    // Matter MP5 (design 10.7, MD9): the ember lights' reserved block at the end of the scene's Lights (before the mesh, decal and area
+    // records, so every consumer counts them as the scene Lights they are, in both lighting modes). The CPU records are constant
+    // placeholders (ShaderData.h MatterEmberLightPlaceholder: zero radiance and range, the nominal intensity for light sampling): the
+    // table's content, its revision and every history key change only when the block appears or goes. Its GPU records are Matter's
+    // newest selection, copied over the published ones below (and into RTXDI's light data). Particles stay out of the TLAS.
+    std::optional<FrameLighting> emberLighting;
+    m_frameMatterEmberFirst = 0;
+    m_frameMatterEmberLights = 0;
+    m_frameMatterEmberSource = nullptr;
+
+    if(const std::uint32_t emberLights = MatterEmberLightCount(); emberLights > 0)
+    {
+        emberLighting = *activeLighting;
+        SceneLightTable& table = emberLighting->table;
+        const std::uint32_t first = table.lightCount;
+        table.lights.resize(first);
+        table.lights.insert(table.lights.end(), emberLights,
+            MatterEmberLightPlaceholder(MatterGpu::Ember::NominalCandela * m_emissionRenderScale));
+        table.lightCount = first + emberLights;
+        FrameLighting::SharedStringList::Strings ids = emberLighting->tableLightIDs.Get();
+        ids.resize(first);
+
+        for(std::uint32_t light = 0; light < emberLights; ++light)
+        {
+            ids.push_back("matter-ember:" + std::to_string(light));
+        }
+
+        emberLighting->tableLightIDs = std::move(ids);
+        // The table's content: the scene's revision and the block's size (0 stays unknown).
+        if(lightingRevision != 0)
+        {
+            lightingRevision = (lightingRevision * 1099511628211ull) ^ (0x4D45000000000000ull | emberLights);
+            lightingRevision = lightingRevision == 0 ? 1 : lightingRevision;
+        }
+        activeLighting = &*emberLighting;
+        m_recordedAdditionalLightCount = activeLighting->table.lightCount;
+        m_frameMatterEmberFirst = first;
+        m_frameMatterEmberLights = emberLights;
+    }
+
     m_renderedViewIdentity = frameView.identity;
     m_recordedView = frameView.view;
     m_recordedProjection = frameView.projection;
@@ -14476,6 +14771,19 @@ bool Renderer::RecordRenderFrame(
 
     m_frameSceneLightBufferIndex = sceneLightConstants.lightCount != 0 ? sceneLightConstants.lightBufferIndex : UINT_MAX;
 
+    // Matter MP5: the ember block's GPU records (the newest selection an earlier recording made with this block size), over the
+    // placeholders. Without one (the block's first frames) the placeholders light nothing.
+    if(m_frameMatterEmberLights > 0 && lightBufferResult == SceneLightBuffer::RecordResult::Published)
+    {
+        ID3D12Resource* const source = m_matter.EmberRecordsForPublication(m_frameMatterEmberLights, m_gpuProfilerFrameSerial);
+
+        if(source && m_scene->sceneLightBuffer.RecordPatch(commandList, source, 0, m_frameMatterEmberFirst, m_frameMatterEmberLights,
+            uploadedLighting->table.lightCount))
+        {
+            m_frameMatterEmberSource = source;
+        }
+    }
+
     // Every consumer outside the path tracer reads the scene's Lights only.
     if(meshLighting && lightBufferResult == SceneLightBuffer::RecordResult::Published)
     {
@@ -14501,6 +14809,8 @@ bool Renderer::RecordRenderFrame(
 
     if(!tablePublished)
     {
+        m_frameMatterEmberLights = 0;
+        m_frameMatterEmberSource = nullptr;
         unpublishedLighting.emplace();
         unpublishedLighting->sun = activeLighting->sun;
         unpublishedLighting->atmosphereSun = activeLighting->atmosphereSun;
@@ -14864,6 +15174,8 @@ bool Renderer::RecordRenderFrame(
     RecordGeometryDraws(commandList, slots, cameraConstants, cameraConstantsAddress);
     RecordDisplacementDraws(commandList, cameraConstants, cameraConstantsAddress);
     RecordPathTracedGlassDraws(commandList, cameraConstantsAddress);
+    // Matter MP0: one forward draw per visible particle volume (nothing without a volume).
+    AppendMatterDraws();
 
     if(m_triangleDensity)
     {
@@ -16036,6 +16348,8 @@ bool Renderer::RecordRenderFrame(
     {
         mistRequest->internalWidth = m_sceneWidth;
         mistRequest->internalHeight = m_sceneHeight;
+        // AIR humidity H1: the billows read the sky's cloud detail noise (generated on the first sky recording, whatever the sky).
+        mistRequest->billowNoiseIndex = m_skyAtmosphere.GetCloudDetailNoiseSrv();
 
         // R1.2b: a backstop besides the packaged frame's own restriction (no experimental froxel path). R1.5b: and the AIR mist only once
         // packaged AIR was initialized (its pipelines and noise exist only then).
@@ -16051,6 +16365,9 @@ bool Renderer::RecordRenderFrame(
     bool aerialVolumeBuilt = false;
     // HazeVisibilityPass's volume of this frame: the light that reaches the air, for the haze of everything below (UINT32_MAX: open air).
     std::uint32_t hazeVisibility = UINT32_MAX;
+    // Matter MP1 (MD19): the same volume recorded for the particles alone when a Matter Volume is in view and nothing else ran it
+    // (haze off): only their light reads it, so the glass, the mist and the sky see no change.
+    std::uint32_t matterHazeVisibility = UINT32_MAX;
     const auto recordHazeVisibility = [&](DepthBuffer& depth)
     {
         hazeVisibility = UINT32_MAX;
@@ -16118,6 +16435,13 @@ bool Renderer::RecordRenderFrame(
             (mistRequest->haze || (mistRequest->mistVisible && mistRequest->ambient > 0.0f)))
         {
             recordHazeVisibility(depth);
+        }
+        else if(!aerialThisFrame && m_matter.HasWork() &&
+            std::any_of(m_forwardDraws.begin(), m_forwardDraws.end(), [](const ForwardDraw& draw) { return draw.matterVolume >= 0; }))
+        {
+            recordHazeVisibility(depth);
+            matterHazeVisibility = hazeVisibility;
+            hazeVisibility = UINT32_MAX;
         }
 
         if(aerialThisFrame)
@@ -16264,8 +16588,13 @@ bool Renderer::RecordRenderFrame(
     const bool forwardThisFrame = !m_forwardDraws.empty();
     const bool reconstructsThisFrame = PresentationResolveActive() || m_rayReconstructionEffective;
     const ForwardDrawSet forwardBeforeSet = reconstructsThisFrame ? ForwardDrawSet::BeforeUpscaling : ForwardDrawSet::All;
-    const bool forwardBeforeThisFrame = forwardThisFrame && HasForwardDraws(forwardBeforeSet);
+    // Matter MP3b: the particles drawn after upscaling are still prepared in the recording before it (render-extent collisions).
+    const bool matterAfterThisFrame = reconstructsThisFrame && m_matter.HasWork() &&
+        std::any_of(m_forwardDraws.begin(), m_forwardDraws.end(), [](const ForwardDraw& draw) { return draw.matterVolume >= 0 && draw.afterUpscaling; });
+    const bool forwardBeforeThisFrame = forwardThisFrame && (HasForwardDraws(forwardBeforeSet) || matterAfterThisFrame);
     m_forwardDrawsLastFrame = 0;
+    // Matter MP0: the recording could not split for AIR's readers before the particles' light pass (the frame is discarded).
+    bool matterSplitFailed = false;
     const auto recordForward = [&](RenderTarget& color, DepthBuffer& depth, bool fogTerms, ForwardDrawSet set,
         D3D12_GPU_VIRTUAL_ADDRESS camera, const Matrix4& viewProjection)
     {
@@ -16357,6 +16686,9 @@ bool Renderer::RecordRenderFrame(
         // The front-layer depth is created at the render extent; the After upscaling recording (output extent) traces no rays.
         recording.frontDepth = set != ForwardDrawSet::AfterUpscaling &&
             (forward.flags & (ForwardTransparencyFlags::Mirror | ForwardTransparencyFlags::DiffuseRay)) != 0u;
+        // Matter mp3c: the glass split needs the nearest glass's depth.
+        recording.matterFrontDepth = set == ForwardDrawSet::BeforeUpscaling &&
+            std::any_of(m_forwardDraws.begin(), m_forwardDraws.end(), [](const ForwardDraw& draw) { return draw.matterGlassSplit; });
 
         // F3 (design §7.3): thick and frosted glass refract a copy of the color; not in the After upscaling recording (drawn over
         // the presentation color, where the fog and DLSS have already run).
@@ -16458,6 +16790,39 @@ bool Renderer::RecordRenderFrame(
             }
         }
 
+        // Matter MP2 (the RR check): on a Ray Reconstruction frame that composites the transparents into RR's color (option (b): glass
+        // writes no motion), the particles that hide what is behind them write their motion into RR's motion vectors, as on Super
+        // Resolution frames (copied out and back the same way). Only the particles' motion draws run.
+        if(!superResolutionMotion && !layerColor && rayReconstructionThisFrame && set == ForwardDrawSet::BeforeUpscaling &&
+            m_upscalerInputs.prepared && m_upscalerInputs.dlssMotionVectors && m_matter.HasWork() &&
+            std::any_of(m_forwardDraws.begin(), m_forwardDraws.end(), [](const ForwardDraw& draw) { return draw.matterVolume >= 0; }))
+        {
+            Texture& motion = *m_upscalerInputs.dlssMotionVectors;
+
+            if(!m_forwardFrontMotion.GetResource())
+            {
+                const MemoryCategoryScope memoryScope(MemoryCategory::DenoisersUpscaling);
+                const std::array<float, 4> none = {0.0f, 0.0f, 0.0f, 0.0f};
+
+                if(!m_forwardFrontMotion.Initialize(m_graphicsDevice.GetDevice(), m_sceneWidth, m_sceneHeight,
+                    ForwardTransparencyPass::MotionFormat, m_rtvDescriptorHeap, m_resourceDescriptorHeap, none))
+                {
+                    Log::Error("Failed to create the forward front-layer motion target; particles keep the opaque motion under RR.");
+                    m_forwardFrontMotion.Shutdown();
+                }
+            }
+
+            if(m_forwardFrontMotion.GetResource())
+            {
+                motion.Transition(commandList, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                m_forwardFrontMotion.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+                commandList->CopyResource(m_forwardFrontMotion.GetResource(), motion.GetResource());
+                superResolutionMotion = &motion;
+                recording.frontMotion = &m_forwardFrontMotion;
+                recording.matterMotionOnly = true;
+            }
+        }
+
         // RR's guide: the color before the transparents (the fog already in it, as in the color NGX reads).
         if(&color == &m_rrFogColor && !layerColor)
         {
@@ -16481,8 +16846,60 @@ bool Renderer::RecordRenderFrame(
             }
         }
 
-        const bool drawn = RecordForwardTransparency(commandList, recording, forward, camera);
+        // Matter MP0: before the light draws, the particles' depth snapshot, light pass and sort (once a frame, at the render extent).
+        // When AIR (and the particles) ran on the compute queue, the recording first splits to wait for it.
+        const bool matterDraws = set != ForwardDrawSet::AfterUpscaling && m_matter.HasWork() &&
+            std::any_of(m_forwardDraws.begin(), m_forwardDraws.end(), [](const ForwardDraw& draw) { return draw.matterVolume >= 0; });
+
+        if(matterDraws && !m_matter.IsPreparedThisFrame())
+        {
+            ID3D12GraphicsCommandList* const split = SplitForAirReaders(commandList, frameIndex, color.GetWidth(), color.GetHeight());
+
+            if(split == nullptr)
+            {
+                matterSplitFailed = true;
+            }
+            else
+            {
+                commandList = split;
+                MatterSystem::PrepareView matterView;
+                matterView.camera = frameView.position;
+                const Matrix4 relative = Matrix4::Translation(frameView.position);
+                matterView.viewProjection = cameraConstants.unjitteredViewProjection * relative;
+                matterView.drawViewProjection = viewProjection * relative;
+                matterView.right = Vector3{currentView.m[0][0], currentView.m[0][1], currentView.m[0][2]}.Normalized();
+                matterView.up = Vector3{currentView.m[1][0], currentView.m[1][1], currentView.m[1][2]}.Normalized();
+                matterView.pixelScale = std::abs(currentProjection.m[1][1]) * 0.5f * static_cast<float>(color.GetHeight());
+                matterView.renderSize[0] = color.GetWidth();
+                matterView.renderSize[1] = color.GetHeight();
+                matterView.environmentIrradiance = forward.irradianceIndex;
+                matterView.hazeVisibility = hazeVisibility != UINT32_MAX ? hazeVisibility : matterHazeVisibility;
+                matterView.sunDirectionToLight = {forward.sunDirectionToLight[0], forward.sunDirectionToLight[1],
+                    forward.sunDirectionToLight[2]};
+                matterView.sunRadiance = {forward.sunRadiance[0], forward.sunRadiance[1], forward.sunRadiance[2]};
+                matterView.colorFormat = color.GetFormat();
+                // MP1: the receiver class's roughness and the hero rays' TLAS.
+                matterView.material = &m_gBuffer.GetMaterial();
+                matterView.topLevel = m_scene->rayTracingScene.GetTopLevel().GetGPUAddress();
+                // MP2: the glow's units, the streaks' shutter, the motion vectors' previous view and the Editor's Matter draw modes.
+                matterView.emissionScale = m_emissionRenderScale;
+                matterView.shutterAngle = m_postProcessing.Frame().lens.shutterAngle;
+                matterView.previousViewProjection = cameraConstants.previousViewProjection;
+                matterView.hasPrevious = m_hasPreviousViewProjection && !m_upscalerInputs.reset;
+                // The draw modes' colors survive the exposure (the tone mapper multiplies by the readback's multiplier).
+                matterView.drawModeScale = 1.0f / (std::max)(GetExposureReadback().multiplier, 1.0e-20f);
+                matterView.drawMode = m_packagedRuntime ? 0u : m_decalDrawMode == EditorViewMode::MatterCount ? 1u :
+                    m_decalDrawMode == EditorViewMode::MatterOverdraw ? 2u : m_decalDrawMode == EditorViewMode::MatterTier ? 3u :
+                    m_decalDrawMode == EditorViewMode::MatterActivity ? 4u : m_decalDrawMode == EditorViewMode::MatterCollision ? 5u :
+                    m_decalDrawMode == EditorViewMode::MatterEmbers ? 6u : 0u;
+                m_matter.RecordPrepare(m_graphicsDevice.GetDevice(), commandList, m_resourceDescriptorHeap, m_uploadBuffer, depth,
+                    matterView);
+            }
+        }
+
+        const bool drawn = !matterSplitFailed && RecordForwardTransparency(commandList, recording, forward, camera);
         m_rrTransparencyLayerThisFrame = m_rrTransparencyLayerThisFrame || (drawn && layerColor);
+        m_matter.FinishDraws(commandList);
 
         if(superResolutionMotion)
         {
@@ -16755,6 +17172,17 @@ bool Renderer::RecordRenderFrame(
         const D3D12_GPU_VIRTUAL_ADDRESS outputCameraAddress = m_uploadBuffer.Allocate(&outputCamera, sizeof(CameraConstants),
             D3D12_CONSTANT_BUFFER_DATA_PLACEMENT_ALIGNMENT);
 
+        // Matter MP3b: the sprites at the output extent, unjittered (the light pass and sort ran before upscaling).
+        if(outputCameraAddress != 0 && m_matter.IsPreparedThisFrame())
+        {
+            MatterSystem::OutputView matterOutput;
+            matterOutput.drawViewProjection = cameraConstants.unjitteredViewProjection * Matrix4::Translation(frameView.position);
+            matterOutput.pixelScale = std::abs(currentProjection.m[1][1]) * 0.5f * static_cast<float>(m_presentationColor.GetHeight());
+            matterOutput.renderSize[0] = m_presentationColor.GetWidth();
+            matterOutput.renderSize[1] = m_presentationColor.GetHeight();
+            m_matter.SetOutputView(commandList, m_uploadBuffer, matterOutput);
+        }
+
         if(outputCameraAddress != 0)
         {
             recordForward(m_presentationColor, *presentedDepth, true, ForwardDrawSet::AfterUpscaling, outputCameraAddress,
@@ -16763,7 +17191,7 @@ bool Renderer::RecordRenderFrame(
     }
 
     // AIR async compute: the unlit mist and the AIR views below are AIR's readers too (no change when the split happened above).
-    commandList = SplitForAirReaders(commandList, frameIndex, m_outputWidth, m_outputHeight);
+    commandList = matterSplitFailed ? nullptr : SplitForAirReaders(commandList, frameIndex, m_outputWidth, m_outputHeight);
 
     if(commandList == nullptr)
     {
@@ -16982,7 +17410,7 @@ bool Renderer::RecordRenderFrame(
     if (!m_packagedRuntime && options.airTemperature)
     {
         m_lastAirTemperatureCount = m_editorAirPass.ExecuteTemperature(commandList, m_resourceDescriptorHeap, m_finalSceneColor, *presentedDepth,
-            currentViewProjection, m_scene->airField.GetBinding(), *options.airTemperature);
+            currentViewProjection, m_scene->airField.GetBinding(), *options.airTemperature, &m_scene->airField.GetMistBinding());
     }
 
     // AIR.4E.2: the divergence is computed only on frames that show it; a frame without it retires its buffer.
@@ -17690,6 +18118,7 @@ void Renderer::Shutdown()
     m_vertexColorPipelinesAttempted = false;
     m_forwardTransparencyPass.Shutdown();
     m_forwardTransparencyAttempted = false;
+    m_matter.Shutdown();
     m_finalSceneColor.Shutdown();
     // Frame Generation's generated image and HUD-less copy, which outlived the renderer before (26,607,616 bytes in the
     // memory-soak runs, Documentation/Rendering/GPU_Memory_Notes.md §5). After the final drain, as the other targets here.
@@ -18132,7 +18561,41 @@ void Renderer::RecordAirWork(ID3D12GraphicsCommandList* commandList, const Rende
     timing.spanPending[frameIndex] = false;
     timing.directPoint[frameIndex] = false;
 
-    const AirFrameRequest request = options.air.value_or(AirFrameRequest{});
+    AirFrameRequest request = options.air.value_or(AirFrameRequest{});
+
+    // Matter MP3a (MD21): Matter's aerosols (MP3: folds, unfolds, two-way coupling, air heating) go into AIR through its source buffer,
+    // applied by AIR's first mist step; only while Matter uses it and the mist is on (zero cost otherwise: no buffer, no pass).
+    const bool matterSources = m_matter.UsesAirSources() && request.enabled && request.mist.enabled &&
+        m_matter.AirSourceIndex() != UINT32_MAX;
+    // AIR fix A: heat in those sources keeps AIR's buoyancy on (AirField::Record). Without Matter's buffer a request's own (the
+    // verification's stand-in for Matter, --verify-air-buoyancy section 19; none in production) is kept while the mist is on.
+    if(matterSources)
+    {
+        request.matterSources = m_matter.AirSourceIndex();
+        request.matterHeating = m_matter.HeatsAir();
+    }
+    else if(!request.enabled || !request.mist.enabled)
+    {
+        request.matterSources = UINT32_MAX;
+        request.matterHeating = false;
+    }
+    m_matterSourcesThisFrame = matterSources;
+
+    // AIR humidity H3: the surface skin's Matter Surface boxes (after any the request brings: the verification's stand-ins for Matter),
+    // and its deposits for Matter (only when Matter simulates this frame in a game session and has a water substance to receive them;
+    // AIR keeps the film otherwise).
+    if(request.mist.surfaceSkin)
+    {
+        for(const MatterTemperatureBox& box : m_matter.TemperatureBoxes())
+        {
+            request.skinBoxes.push_back({box.minimum, box.maximum, box.kelvin, box.thermalMass});
+        }
+    }
+
+    request.skinDeposits = request.mist.surfaceSkin && m_matter.HasWork() && m_matter.SurfacesLive() &&
+        m_matter.SkinWaterRow() != MatterGpu::NoRow;
+    // AIR humidity H4: the wetness the skin dries (with its deposits).
+    request.skinWetness = request.skinDeposits ? m_matter.SkinWetness() : AirSkinWetness{};
 
     // Without enabled AIR the field records nothing (AirField::Record), on the frame list as before.
     if(!request.enabled || !m_scene->airField.IsInitialized())
@@ -18140,14 +18603,17 @@ void Renderer::RecordAirWork(ID3D12GraphicsCommandList* commandList, const Rende
         statistics.lastAsync = false;
         m_scene->airField.Record(commandList, m_resourceDescriptorHeap, m_uploadBuffer, request, m_scene->voxelResidency.GetBinding(), frameIndex,
             m_commandContext.GetLastSubmissionFenceValue(), m_commandContext.GetCompletedFenceValue());
+        // Matter MP0: without AIR the particles take the ambient wind, on the frame list.
+        RecordMatterSimulation(commandList, options, frameIndex, false);
         return;
     }
 
     // The frame's readers of AIR, all on the frame list after AIR: the mist (only while it is shown: haze alone never reads the
     // field, EditorMistPass mistActive) and the Editor's AIR views. The VX.5 residency's copies this frame are written on the frame
     // list before AIR, which reads the residency. Stage markers record timestamps their owners resolve on the frame list.
+    // Matter MP0: the particles simulate on AIR's list, and the frame list's light pass and sprites read them.
     const bool readers = (options.airMist && options.airMist->mistVisible) || options.airCells || options.airTemperature ||
-        options.airDivergence || options.airVisualization;
+        options.airDivergence || options.airVisualization || m_matter.HasWork();
     bool async = false;
     m_airSplitPending = false;
 
@@ -18226,6 +18692,9 @@ void Renderer::RecordAirWork(ID3D12GraphicsCommandList* commandList, const Rende
         m_scene->windAirSampler.Record(list, m_resourceDescriptorHeap, m_uploadBuffer, frameIndex, m_scene->airField.GetBinding(),
             m_scene->windSway.GetCrowns(), m_scene->windSway.GetGroupRevision());
     }
+
+    // Matter MP0: the particles after the solver, on AIR's list (they read this frame's field).
+    RecordMatterSimulation(list, options, frameIndex, async);
 
     if(async && activations != TextureMemoryAllocator::GetFrameRecordingActivationCount())
     {

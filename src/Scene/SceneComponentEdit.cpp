@@ -13,7 +13,7 @@ namespace SceneEcs
         template<typename Optional>
         constexpr bool NothrowConstructible = std::is_nothrow_move_constructible_v<typename Optional::value_type>;
 
-        static_assert(std::variant_size_v<ComponentValue> == 20, "ComponentValue must list every optional document component");
+        static_assert(std::variant_size_v<ComponentValue> == 24, "ComponentValue must list every optional document component");
 
         template<std::size_t... Index>
         constexpr bool AllNothrowAssignable(std::index_sequence<Index...>)
@@ -106,6 +106,29 @@ namespace SceneEcs
                 for(const Threads::Tie& tie : data.ties)
                 {
                     bytes += tie.members.capacity() * sizeof(Threads::ThreadRef);
+                }
+
+                return bytes;
+            }
+            else if constexpr(std::is_same_v<Component, MatterEmitterComponent>)
+            {
+                std::size_t bytes = TextBytes(component.substance) + component.modules.capacity() * sizeof(MatterEmitterModule);
+
+                for(const MatterEmitterModule& module : component.modules)
+                {
+                    bytes += TextBytes(module.reference);
+                }
+
+                return bytes;
+            }
+            else if constexpr(std::is_same_v<Component, SurfaceUVComponent>)
+            {
+                std::size_t bytes = 0;
+
+                for(const auto& [slot, transform] : component.slots)
+                {
+                    // A map node: the key text, the value and the tree links.
+                    bytes += TextBytes(slot) + sizeof(transform) + 4 * sizeof(void*);
                 }
 
                 return bytes;

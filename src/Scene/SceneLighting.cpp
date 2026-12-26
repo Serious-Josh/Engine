@@ -341,6 +341,21 @@ bool BuildSceneLightingSnapshot(std::span<const SceneLightSource> lights, const 
             resolved.barnDoorLengths = light.barnDoorLengths;
             resolved.areaSourceTexture = light.areaSourceTexture;
         }
+        else if(light.type == LightType::Directional)
+        {
+            ResolvedCelestialBody& celestial = resolved.celestial;
+            celestial.surfaceTexture = light.surfaceTexture;
+            celestial.limbDarkening = light.limbDarkening;
+            celestial.surfaceRotation = light.surfaceRotation;
+            celestial.surfaceSpin = light.surfaceSpin;
+            celestial.flipbookColumns = light.flipbookColumns;
+            celestial.flipbookRows = light.flipbookRows;
+            celestial.flipbookFramesPerSecond = light.flipbookFramesPerSecond;
+            celestial.glowIntensity = light.glowIntensity;
+            celestial.glowRadius = light.glowRadius;
+            celestial.glowFalloff = light.glowFalloff;
+            celestial.glowTexture = light.glowTexture;
+        }
 
         if(&source == shadowOwner)
         {
@@ -379,7 +394,7 @@ namespace
             SameBits(&left.areaSpread, &right.areaSpread, sizeof(float)) &&
             SameBits(left.barnDoorAngles.data(), right.barnDoorAngles.data(), sizeof(float) * AreaLightFlapCount) &&
             SameBits(left.barnDoorLengths.data(), right.barnDoorLengths.data(), sizeof(float) * AreaLightFlapCount) &&
-            left.areaSourceTexture == right.areaSourceTexture;
+            left.areaSourceTexture == right.areaSourceTexture && left.celestial == right.celestial;
     }
 }
 

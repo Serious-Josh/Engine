@@ -1,5 +1,6 @@
 // Asset editor tabs AE5: the mesh import settings fields, moved verbatim from AssetBrowser's Import Units dialog.
 #include "MeshImportUnitsEditor.h"
+#include "Editor/InspectorLayout.h"
 
 #include "Editor/InspectorNumericDrag.h"
 #include "Editor/SliderInput.h"
@@ -11,7 +12,7 @@ void DrawMeshImportUnitsFields(MeshImportUnits& draft, float& manualScale)
 {
     int mode = static_cast<int>(draft.mode);
 
-    if(ImGui::Combo("Import policy", &mode, "Legacy\0File Units\0Manual Scale\0"))
+    if(InspectorLayout::Combo("Import policy", &mode, "Legacy\0File Units\0Manual Scale\0"))
     {
         draft.mode = static_cast<MeshImportUnitMode>(mode);
     }
@@ -23,7 +24,7 @@ void DrawMeshImportUnitsFields(MeshImportUnits& draft, float& manualScale)
 
     int vertexColors = static_cast<int>(draft.vertexColors);
 
-    if(ImGui::Combo("Vertex colors", &vertexColors, "Auto\0Ignore\0"))
+    if(InspectorLayout::Combo("Vertex colors", &vertexColors, "Auto\0Ignore\0"))
     {
         draft.vertexColors = static_cast<MeshVertexColorImport>(vertexColors);
     }
@@ -32,7 +33,7 @@ void DrawMeshImportUnitsFields(MeshImportUnits& draft, float& manualScale)
     {
         int vertexColorSpace = static_cast<int>(draft.vertexColorSpace);
 
-        if(ImGui::Combo("Source colors are", &vertexColorSpace, "sRGB\0Linear\0"))
+        if(InspectorLayout::Combo("Source colors are", &vertexColorSpace, "sRGB\0Linear\0"))
         {
             draft.vertexColorSpace = static_cast<MeshVertexColorSpace>(vertexColorSpace);
         }
@@ -40,7 +41,7 @@ void DrawMeshImportUnitsFields(MeshImportUnits& draft, float& manualScale)
 
     int levels = static_cast<int>(draft.levels);
 
-    if(ImGui::Combo("Levels of detail", &levels, "Auto\0Standard\0Foliage\0Off\0"))
+    if(InspectorLayout::Combo("Levels of detail", &levels, "Auto\0Standard\0Foliage\0Off\0"))
     {
         draft.levels = static_cast<MeshLevelMode>(levels);
     }
@@ -63,7 +64,7 @@ void DrawMeshImportUnitsFields(MeshImportUnits& draft, float& manualScale)
         wind.profile == MeshWindProfile::ClothRipple ? 6 : wind.profile == MeshWindProfile::Hanging ? 7 :
         wind.kind == MeshWindKind::Custom ? 8 : 1 + static_cast<int>(wind.kind);
 
-    if(ImGui::Combo("Wind", &windChoice, "Auto\0Off\0Tree\0Conifer\0Bush\0Grass\0Cloth ripple\0Hanging\0Custom foliage\0"))
+    if(InspectorLayout::Combo("Wind", &windChoice, "Auto\0Off\0Tree\0Conifer\0Bush\0Grass\0Cloth ripple\0Hanging\0Custom foliage\0"))
     {
         switch(windChoice)
         {
@@ -105,7 +106,7 @@ void DrawMeshImportUnitsFields(MeshImportUnits& draft, float& manualScale)
         {
             int anchor = static_cast<int>(draft.wind.anchor);
 
-            if(ImGui::Combo("Fixed side", &anchor, "Top\0Back (-Z)\0Front (+Z)\0Left (-X)\0Right (+X)\0"))
+            if(InspectorLayout::Combo("Fixed side", &anchor, "Top\0Back (-Z)\0Front (+Z)\0Left (-X)\0Right (+X)\0"))
             {
                 draft.wind.anchor = static_cast<MeshWindAnchor>(anchor);
             }
@@ -143,7 +144,7 @@ void DrawMeshImportUnitsFields(MeshImportUnits& draft, float& manualScale)
             strength("Bend", wind.bend, "How far the whole plant leans and sways (1 = a tree's).");
             strength("Branches", wind.branches, "How much the branches bob (0 = none, as grass).");
             strength("Flutter", wind.flutter, "How much the leaves flutter.");
-            ImGui::Checkbox("Bend data from vertex colors", &draft.wind.fromVertexColors);
+            InspectorLayout::Checkbox("Bend data from vertex colors", &draft.wind.fromVertexColors);
 
             if(ImGui::IsItemHovered())
             {

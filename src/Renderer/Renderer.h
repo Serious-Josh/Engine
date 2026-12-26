@@ -43,6 +43,7 @@
 #include "SceneLightBuffer.h"
 #include "SceneSlotResources.h"
 #include "AreaLightTextures.h"
+#include "CelestialDisk.h"
 #include "MeshLights.h"
 #include "LightSampling/LightSamplingBuffer.h"
 #include "LightSampling/LightSamplingData.h"
@@ -137,12 +138,14 @@
 #include <memory>
 #include <cstddef>
 #include <limits>
+#include <map>
 
 struct IDXGIAdapter3;
 #include <climits>
 #include "Debug/MeshThumbnailDiagnostics.h"
 #include "Renderer/GeometryPipelineCounters.h"
 #include "Renderer/SlotTransformCache.h"
+#include "Renderer/Matter/MatterSystem.h"
 
 struct EnvironmentAsset
 {
@@ -218,8 +221,11 @@ struct RendererOptions
     std::shared_ptr<const SceneLightingSnapshot> sharedLighting;
 
     // Area lights AL6: the folder Area Light source textures are relative to (the project root; empty: relative to the working
-    // folder).
+    // folder). Custom sky SK-1: celestial surface and glow textures too.
     std::filesystem::path areaLightTextureRoot;
+    // Custom sky SK-1: reads a celestial texture's file bytes by its project-relative path when there are no project files (packaged
+    // games: the cooked copy). Unset: read areaLightTextureRoot / path.
+    std::function<bool(const std::string&, std::vector<std::uint8_t>&)> celestialTextureReader;
 
     // The frame's snapshot: sharedLighting, else lighting, else none.
     const SceneLightingSnapshot* GetLighting() const noexcept
@@ -279,6 +285,9 @@ struct RendererOptions
     // their poses a frame, get poses of their own.
     std::uint32_t windPromotedPlants = 256;
     std::uint32_t windPromotionThousands = 2000;
+    // MP6 feedback 2 (Project Settings, Matter): the global particle pool (MatterSystem::SetPoolCapacity; a change drains the GPU and
+    // drops the live particles).
+    std::uint32_t matterPoolCapacity = 262144;
     // Debug panel "Conifer needles" (never saved): the same on top, for the heaviest foliage only.
     float heavyFoliageLevelBias = 0.0f;
     // Debug panel "Triangle size" (never saved): foliage also gets simpler once its triangles average under a pixel.
@@ -1103,6 +1112,12 @@ class Renderer
         return m_scene->airField.GetLastStepCount();
     }
 
+    // AIR fix A (4): whether the latest projected AIR step applied buoyancy.
+    bool WasAirLastStepBuoyant() const noexcept
+    {
+        return m_scene->airField.WasLastStepBuoyant();
+    }
+
     // AIR async compute (AIR optimization report item 3): which queue each frame's AIR work went to, why a frame kept it on the frame
     // queue, and the GPU time of that work on its queue (two timestamps around it, read once the frame slot's fence completes).
     struct AirQueueStatistics
@@ -1699,6 +1714,50 @@ class Renderer
     // resident set at once (cost follows the change); the frame uploads what changed and resolves the decals over the G-buffer.
     // Never resets history: the changed decals' bounds invalidate the radiance cache inside them only.
     void SetSceneDecals(DecalFrameInput& frame);
+
+    // Matter MP0: the scene's particle volumes and emitters for the next frame (FileSceneRuntime::CaptureMatter). Nothing is
+    // created or recorded while no frame has a volume; ENGINE_MATTER=0 ignores every call.
+    void SetSceneMatter(MatterFrameInput&& input);
+    // Matter MP3a: the last published Matter frame puts something into AIR (aerosols; MP3: folds, unfolds, coupling, heating), which
+    // needs AIR's mist on.
+    bool MatterUsesAirSources() const noexcept
+    {
+        return m_matter.UsesAirSources();
+    }
+
+    const MatterStatistics& GetMatterStatistics() const noexcept
+    {
+        return m_matter.GetStatistics();
+    }
+
+    // Matter MP5 (design 12.1, MD12): the impact audio frames read back since the last call, for the sounds (EngineMatterAudio.cpp).
+    void TakeMatterAudioFrames(std::vector<MatterAudioFrame>& frames)
+    {
+        m_matter.TakeAudioFrames(frames);
+    }
+
+    // Matter MP6 (design 12.2, Save State): reads the live particles of these volumes back (MatterSystem::RequestSaveCapture);
+    // TakeMatterSave hands them over a few frames later (false until then). QueueMatterRestore puts saved particles back.
+    void RequestMatterSave(std::vector<std::uint64_t> keys)
+    {
+        m_matter.RequestSaveCapture(std::move(keys));
+    }
+
+    bool TakeMatterSave(std::vector<MatterSavedVolume>& volumes)
+    {
+        return m_matter.TakeSaveCapture(volumes);
+    }
+
+    void QueueMatterRestore(std::vector<MatterSavedVolume> volumes)
+    {
+        m_matter.QueueRestore(std::move(volumes));
+    }
+
+    // Matter MP4: the surface records (splats, canvas dabs) read back since the last call, for the accumulation store.
+    void TakeMatterSurfaceRecords(std::vector<MatterSurfaceRecordGpu>& records)
+    {
+        m_matter.TakeSurfaceRecords(records);
+    }
 
     const DecalScene& GetDecalScene() const
     {
@@ -2818,8 +2877,36 @@ private:
         bool refracts = false;
         // Thick transmissive glass without screen refraction: refracts only with ForwardRecording::thickRefraction.
         bool thickGlass = false;
+        // Matter MP0: a particle volume's sprites (MatterSystem's active index), drawn in the light draws only; -1: a mesh draw.
+        int matterVolume = -1;
+        // Matter mp3c (Josh's card, "Split at glass depth"): an After upscaling particle volume on a frame with glass before upscaling.
+        // It is drawn in both recordings of a reconstructed frame, split at the nearest glass (MatterSystem::GlassSide).
+        bool matterGlassSplit = false;
     };
     std::vector<ForwardDraw> m_forwardDraws;
+    // Matter MP0: the particle system (MatterSystem.h); its simulation follows AIR (RecordAirWork), its sprites are forward draws.
+    MatterSystem m_matter;
+    // Matter MP5 (design 10.7, MD9): the ember lights this frame's table reserves (0: none): the Level's frames whose Matter can glow.
+    // The simulation (which selects them) and the light publication (which copies the selection a frame later) ask the same.
+    std::uint32_t MatterEmberLightCount() const;
+    // Matter MP5: this frame's ember block in the scene light table (first record, count; 0: none), and the record set copied into it
+    // (null: the placeholders stay). RTXDI's light data is patched from the same set (PrepareRtxdiFrame).
+    std::uint32_t m_frameMatterEmberFirst = 0;
+    std::uint32_t m_frameMatterEmberLights = 0;
+    ID3D12Resource* m_frameMatterEmberSource = nullptr;
+    // After the frame's draws are collected: one forward draw per visible volume.
+    void AppendMatterDraws();
+    // Matter MP3b: on reconstructed frames (DLSS, Ray Reconstruction) the sprites are drawn after upscaling, at the output extent
+    // (ENGINE_MATTER_AFTER_UPSCALING=0: before it, as through MP3a).
+    bool m_matterAfterUpscaling = true;
+    // Matter mp3c: the glass split's front-layer depth this frame (set by the Before upscaling recording that drew it; reset by
+    // AppendMatterDraws). Without it a split volume draws whole after upscaling.
+    MatterSystem::GlassSplit m_matterGlassDepth;
+    // Matter MP3a: AIR applies Matter's source buffer this frame (RecordAirWork sets it before RecordMatterSimulation).
+    bool m_matterSourcesThisFrame = false;
+    // RecordAirWork: the simulation, on AIR's list (`computeQueue`) or the frame list.
+    void RecordMatterSimulation(ID3D12GraphicsCommandList* list, const RendererOptions& options, unsigned int frameIndex,
+        bool computeQueue);
     // The camera the forward draws are frustum-culled with (set by RecordGeometryDraws).
     Matrix4 m_forwardCullViewProjection;
     ForwardTransparencyPass m_forwardTransparencyPass;
@@ -2892,6 +2979,10 @@ private:
         bool smoothedDiffuse = false;
         // Glass cost (Josh 2026-12-06): the scene color copies a recording may take (1 by default, 4 with Debug "up to 4 copies").
         std::uint32_t sceneColorCopyLimit = 1;
+        // Matter MP2: the motion draws are the particles' only (a Ray Reconstruction frame's front-layer motion; glass writes none).
+        bool matterMotionOnly = false;
+        // Matter mp3c: draw the front-layer depth for the glass split (a split particle volume in this Before upscaling recording).
+        bool matterFrontDepth = false;
     };
     // Draws the frame's forward list (the recording's set) into its color against its depth; false when nothing was drawn.
     bool RecordForwardTransparency(ID3D12GraphicsCommandList* commandList, const ForwardRecording& recording,
@@ -3511,6 +3602,9 @@ private:
     // last recorded frame's direct pass used them.
     bool m_regirRequestedForTesting = PathTraceReferencePass::ReGIRLibrariesRequested();
     bool m_regirUsedLastFrameForTesting = false;
+    // Default-path diagnostics (ENGINE_PTS_CHECK): the in-run exactness check's counts (words 0-3: direct wave steps, direct
+    // mismatches, K2 wave steps, K2 mismatches; 8-15 the first mismatch's details), read by the S0 driver (PTSCHECK).
+    Buffer m_ptsCheckForTesting;
     // M4.3.5 harness: the next frame whose direct pass records ReGIR (presampling recorded) is discarded through
     // AbortTrackedRecording before submission, as a recording failure would be; Render then reports it Deferred (nothing
     // executed or presented) instead of Error, so the Editor keeps running. Cleared when it fires; m_abortedFrameForTesting
@@ -4300,6 +4394,24 @@ private:
     // Builds m_frameAreaExtension for `table` (resolving and uploading source textures on first use).
     void BuildAreaLightExtension(ID3D12GraphicsCommandList* commandList, const SceneLightTable& table,
         const std::filesystem::path& textureRoot);
+    // Custom sky SK-1/SK-2 (RendererPhysicalSky.cpp): a celestial texture (cached with the area textures, base luminance kept) and
+    // the statistics computed from it, per texture, flipbook grid and limb darkening (recomputed when the texture is read again).
+    const AreaLightTextures::Entry& ResolveCelestialTexture(ID3D12GraphicsCommandList* commandList, const RendererOptions& options,
+        const std::string& relativePath);
+    struct CelestialStatistics
+    {
+        std::shared_ptr<const std::vector<float>> luminance;
+        std::vector<CelestialDisk::FrameStatistics> frames;
+        double glowMean = 0.0;
+    };
+    std::map<std::string, CelestialStatistics> m_celestialStatistics;
+    // A Directional Light's disk look for SkyAtmosphere's frame information (unstyled when it has neither a surface texture nor, for
+    // the sun, limb darkening other than the default).
+    SkyAtmosphere::FrameParameters::DiskStyle ResolveCelestialStyle(ID3D12GraphicsCommandList* commandList,
+        const RendererOptions& options, const ResolvedCelestialBody& body, bool sun);
+    // Custom sky SK-2: the sun owner's glow for the sky (none without a glow, a sun lighting the atmosphere or with ENGINE_SUN_GLOW=0).
+    SkyAtmosphere::BakeInputs::Glow ResolveSunGlow(ID3D12GraphicsCommandList* commandList, const RendererOptions& options,
+        const FrameLighting& frameLighting);
     bool m_meshLightsEnabled = true;
     // Test only (ENGINE_MESH_LIGHTS=reference): the Reference path tracer samples them too.
     bool m_meshLightsInReference = false;

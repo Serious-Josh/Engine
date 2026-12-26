@@ -37,7 +37,11 @@ namespace SceneEcs
         std::optional<SaveStateComponent>,
         std::optional<DecalComponent>,
         std::optional<PostVolumeComponent>,
-        std::optional<RenderOptionsComponent>>;
+        std::optional<RenderOptionsComponent>,
+        std::optional<MatterVolumeComponent>,
+        std::optional<MatterEmitterComponent>,
+        std::optional<SurfaceUVComponent>,
+        std::optional<MatterSurfaceComponent>>;
 
     // The document member that stores the component type `Optional` (one of ComponentValue's alternatives).
     template<typename Optional>
@@ -119,10 +123,26 @@ namespace SceneEcs
         {
             return &SceneObjectDocument::postVolume;
         }
+        else if constexpr(std::is_same_v<Optional, std::optional<RenderOptionsComponent>>)
+        {
+            return &SceneObjectDocument::renderOptions;
+        }
+        else if constexpr(std::is_same_v<Optional, std::optional<MatterVolumeComponent>>)
+        {
+            return &SceneObjectDocument::matterVolume;
+        }
+        else if constexpr(std::is_same_v<Optional, std::optional<MatterEmitterComponent>>)
+        {
+            return &SceneObjectDocument::matterEmitter;
+        }
+        else if constexpr(std::is_same_v<Optional, std::optional<SurfaceUVComponent>>)
+        {
+            return &SceneObjectDocument::surfaceUV;
+        }
         else
         {
-            static_assert(std::is_same_v<Optional, std::optional<RenderOptionsComponent>>, "not a ComponentValue alternative");
-            return &SceneObjectDocument::renderOptions;
+            static_assert(std::is_same_v<Optional, std::optional<MatterSurfaceComponent>>, "not a ComponentValue alternative");
+            return &SceneObjectDocument::matterSurface;
         }
     }
 

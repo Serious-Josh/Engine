@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "DemoContent/FileBackedDemoScene.h"
 #include "assets/ProjectScriptAssets.h"
 #include <imgui.h>
@@ -8,16 +9,6 @@
 
 namespace
 {
-    std::string Lowercase(std::string text)
-    {
-        std::transform(text.begin(), text.end(), text.begin(), [](unsigned char character)
-        {
-            return static_cast<char>(std::tolower(character));
-        });
-
-        return text;
-    }
-
     // Display text for a script reference: its project path, or why it cannot be resolved.
     std::string DescribeScript(const std::string& reference, const ProjectAssetRegistry& registry)
     {
@@ -187,18 +178,17 @@ void Editor::RefreshScriptClasses(const std::string& reference, const ProjectPat
 void Editor::DrawScriptPickerContents(IDemoScene& scene, const SceneObjectMetadata& selection,
     const ScriptComponent& script, const ProjectPaths& paths, const ProjectAssetRegistry& registry)
 {
-    ImGui::TextUnformatted("Select script");
+    InspectorLayout::TextUnformatted("Select script");
     ImGui::SameLine();
 
-    if(ImGui::Button("Close"))
+    if(InspectorLayout::Button("Close"))
     {
         ImGui::CloseCurrentPopup();
         return;
     }
 
     ImGui::SetNextItemWidth(-1.0f);
-    ImGui::InputTextWithHint("##ScriptSearch", "Search scripts...", m_scriptSearch.data(), m_scriptSearch.size());
-    const std::string query = Lowercase(m_scriptSearch.data());
+    InspectorLayout::InputTextWithHint("##ScriptSearch", "Search scripts (name or folder)...", m_scriptSearch.data(), m_scriptSearch.size());
     std::optional<std::string> chosen;
 
     if(ImGui::Selectable("None", script.scriptReference.empty(), ImGuiSelectableFlags_DontClosePopups))
@@ -207,32 +197,17 @@ void Editor::DrawScriptPickerContents(IDemoScene& scene, const SceneObjectMetada
     }
 
     ImGui::Separator();
-    auto scripts = registry.GetAssets(AssetType::Script);
-    std::sort(scripts.begin(), scripts.end(), [](const AssetRecord& left, const AssetRecord& right)
+
+    // Assets in any folder (D5): every script wherever it lives, with its folder.
+    AssetPicker::Options options;
+    options.type = AssetType::Script;
+    options.current = script.scriptReference;
+    options.externalSearch = m_scriptSearch.data();
+    options.emptyText = "No matching scripts. Add a .as file to any folder; it appears here within a second.";
+
+    if(const auto picked = m_scriptList.Draw("Scripts", registry, options))
     {
-        return left.relativePath < right.relativePath;
-    });
-
-    if(scripts.empty())
-    {
-        ImGui::TextDisabled("No scripts in Content/Scripts. Add a .as file and press Refresh in the Asset Browser.");
-    }
-
-    for(const auto& record : scripts)
-    {
-        const std::string path = record.relativePath.generic_string();
-
-        if(!query.empty() && Lowercase(path).find(query) == std::string::npos)
-        {
-            continue;
-        }
-
-        const std::string reference = record.id.ToReference();
-
-        if(ImGui::Selectable(path.c_str(), reference == script.scriptReference, ImGuiSelectableFlags_DontClosePopups))
-        {
-            chosen = reference;
-        }
+        chosen = picked->id.ToReference();
     }
 
     if(!chosen)
@@ -314,7 +289,7 @@ void Editor::DrawObjectScriptControls(IDemoScene& scene, const ProjectPaths& pat
     {
         if(!m_scriptEditStatus.empty())
         {
-            ImGui::TextWrapped("%s", m_scriptEditStatus.c_str());
+            InspectorLayout::TextLine("%s", m_scriptEditStatus.c_str());
         }
 
         return;
@@ -324,11 +299,11 @@ void Editor::DrawObjectScriptControls(IDemoScene& scene, const ProjectPaths& pat
     ImGui::PushID(selection->objectID.c_str());
     ImGui::PushID("Script");
     ImGui::Separator();
-    ImGui::TextUnformatted("Script");
+    InspectorLayout::TextUnformatted("Script");
     ImGui::SameLine();
     ImGui::BeginDisabled(blocked);
 
-    if(ImGui::SmallButton("..."))
+    if(InspectorLayout::SmallButton("..."))
     {
         m_scriptManagementPopup = ComponentPopupTarget{
             *m_historySession, *selection, m_historyEpoch, ImGui::GetID("ScriptManagement")};
@@ -377,7 +352,7 @@ void Editor::DrawObjectScriptControls(IDemoScene& scene, const ProjectPaths& pat
     bool enabled = script.enabled;
 
     // A disabled Script stays authored; gameplay neither compiles nor instantiates it.
-    if(ImGui::Checkbox("Enabled", &enabled) && !blocked)
+    if(InspectorLayout::Checkbox("Enabled", &enabled) && !blocked)
     {
         auto edited = script;
         edited.enabled = enabled;
@@ -389,18 +364,19 @@ void Editor::DrawObjectScriptControls(IDemoScene& scene, const ProjectPaths& pat
     const float buttonWidth = ImGui::GetFrameHeight() * 1.5f;
     ImGui::SetNextItemWidth((std::max)(1.0f, ImGui::CalcItemWidth() - buttonWidth - ImGui::GetStyle().ItemInnerSpacing.x));
     std::string fieldText = scriptName;
-    ImGui::InputText("##ScriptAsset", fieldText.data(), fieldText.size() + 1, ImGuiInputTextFlags_ReadOnly);
+    InspectorLayout::InputText("##ScriptAsset", fieldText.data(), fieldText.size() + 1, ImGuiInputTextFlags_ReadOnly);
     ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
 
-    if(ImGui::Button("...##ScriptPicker", ImVec2(buttonWidth, 0.0f)))
+    if(InspectorLayout::Button("...##ScriptPicker", ImVec2(buttonWidth, 0.0f)))
     {
         m_scriptSearch.fill(0);
+        m_scriptList.Reset();
         ImGui::OpenPopup("ScriptPicker");
     }
 
     ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
-    ImGui::TextUnformatted("Script");
-    ImGui::SetNextWindowSize(ImVec2(360.0f, 320.0f), ImGuiCond_Appearing);
+    InspectorLayout::TextUnformatted("Script");
+    ImGui::SetNextWindowSize(ImVec2(460.0f, 360.0f), ImGuiCond_Appearing);
 
     if(ImGui::BeginPopup("ScriptPicker"))
     {
@@ -425,7 +401,7 @@ void Editor::DrawObjectScriptControls(IDemoScene& scene, const ProjectPaths& pat
         classValid || !classesCurrent ? script.className : script.className + " (not found)";
     ImGui::BeginDisabled(script.scriptReference.empty());
 
-    if(ImGui::BeginCombo("Class", preview.c_str()))
+    if(InspectorLayout::BeginCombo("Class", preview.c_str()))
     {
         for(const auto& name : classes)
         {
@@ -442,7 +418,7 @@ void Editor::DrawObjectScriptControls(IDemoScene& scene, const ProjectPaths& pat
 
     ImGui::EndDisabled();
 
-    if(!script.scriptReference.empty() && ImGui::SmallButton("Refresh"))
+    if(!script.scriptReference.empty() && InspectorLayout::SmallButton("Refresh"))
     {
         RefreshScriptClasses(script.scriptReference, paths, registry);
     }
@@ -451,20 +427,20 @@ void Editor::DrawObjectScriptControls(IDemoScene& scene, const ProjectPaths& pat
 
     if(classesCurrent && !m_scriptClasses->error.empty())
     {
-        ImGui::TextWrapped("Script error: %s", m_scriptClasses->error.c_str());
+        InspectorLayout::TextLine("Script error: %s", m_scriptClasses->error.c_str());
     }
     else if(classesCurrent && classes.empty() && !script.scriptReference.empty())
     {
-        ImGui::TextDisabled("This script defines no class deriving from EAScript.");
+        InspectorLayout::TextDisabled("This script defines no class deriving from EAScript.");
     }
     else if(!script.enabled)
     {
-        ImGui::TextDisabled("Disabled: not compiled or run during gameplay.");
+        InspectorLayout::TextDisabled("Disabled: not compiled or run during gameplay.");
     }
 
     if(!m_scriptEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_scriptEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_scriptEditStatus.c_str());
     }
 
     ImGui::PopID();

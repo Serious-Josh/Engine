@@ -142,6 +142,23 @@ bool FileBackedDemoScene::SetScenePostLook(const std::optional<PostLook>& expect
     return m_runtime->SetScenePostLook(expected, replacement, errorMessage);
 }
 
+void FileBackedDemoScene::CaptureSceneMatter(MatterFrameInput& frame)
+{
+    const bool archive = IsArchiveActivation();
+
+    if((!archive && !m_registry) || !m_runtime->GetFileScene().HasDocument())
+    {
+        frame.volumes.clear();
+        frame.emitters.clear();
+        frame.substances.clear();
+        return;
+    }
+
+    // A packaged game has no registry; its substances are read from the archive (FileSceneRuntime::ResolveSubstance).
+    static const ProjectAssetRegistry noRegistry;
+    m_runtime->CaptureMatter(frame, m_assets, m_projectRoot, archive ? noRegistry : *m_registry);
+}
+
 bool FileBackedDemoScene::CaptureSceneDecals(DecalFrameInput& frame, std::string& error)
 {
     const bool archive = IsArchiveActivation();
@@ -2035,6 +2052,22 @@ bool FileBackedDemoScene::SetObjectDecal(const SceneObjectMetadata& selection, c
     }
 
     return m_runtime->SetObjectDecal(selection, expected, replacement, errorMessage);
+}
+
+bool FileBackedDemoScene::SetObjectMatter(const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& expected,
+    const SceneEcs::ComponentValue& replacement, std::string* errorMessage)
+{
+    if(!m_initialized || m_objectMutationCandidate)
+    {
+        if(errorMessage)
+        {
+            *errorMessage = "Matter editing requires an initialized scene without pending structure changes.";
+        }
+
+        return false;
+    }
+
+    return m_runtime->SetObjectMatter(selection, expected, replacement, errorMessage);
 }
 
 bool FileBackedDemoScene::SetObjectStreaming(const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& expected,

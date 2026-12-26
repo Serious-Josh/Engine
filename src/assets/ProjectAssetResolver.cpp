@@ -102,13 +102,13 @@ namespace
         AssetType type)
     {
         switch(type){
+            // Assets in any folder: user content resolves anywhere below the project root.
             case AssetType::Material:
-                return paths.GetMaterialsDirectory();
-
             case AssetType::Mesh:
-                return paths.GetMeshesDirectory();
+            case AssetType::Script:
             case AssetType::AcousticMaterial:
             case AssetType::DecalMaterial:
+            case AssetType::Substance:
             case AssetType::ProbeBatch:
             case AssetType::BakedReflections:
             case AssetType::BakedPathing:
@@ -116,8 +116,6 @@ namespace
             case AssetType::VoxelManifest:
             case AssetType::Scene:
                 return paths.GetRoot();
-            case AssetType::Script:
-                return paths.GetScriptsDirectory();
             case AssetType::AudioBank:
                 return paths.GetAudioBanksDirectory();
 
@@ -178,13 +176,9 @@ AssetResolution ProjectAssetResolver::Resolve(
         return { AssetAvailability::Unreadable, {} };
     }
 
-    // Texture resolution uses the root itself; other category directories
-    // must still remain strictly inside it, including through junctions.
-    const bool textureRoot = (record->type == AssetType::Texture || record->type == AssetType::AcousticMaterial || record->type == AssetType::ProbeBatch ||
-        record->type == AssetType::BakedReflections || record->type == AssetType::BakedPathing || record->type == AssetType::VoxelRegion ||
-        record->type == AssetType::VoxelManifest || record->type == AssetType::Scene ||
-        record->type == AssetType::DecalMaterial) &&
-        resolvedCategory == resolvedRoot;
+    // Every type but audio banks resolves from the root itself; the banks directory must still remain strictly inside it,
+    // including through junctions.
+    const bool textureRoot = record->type != AssetType::AudioBank && resolvedCategory == resolvedRoot;
 
     if(!textureRoot && !IsContainedWithin(resolvedCategory, resolvedRoot))
     {

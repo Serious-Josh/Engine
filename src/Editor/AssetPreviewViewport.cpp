@@ -136,6 +136,30 @@ void AssetPreviewViewport::MakeInteractive(const std::string& meshReference)
     m_viewDirty = true;
 }
 
+namespace
+{
+    // Matter MP3b: the Substance view's framing: the floor to the emitter (1.2 m) with room for the splash, from 2.8 m: inside the
+    // studio panels' 4 m ring, so each panel in view shows its lit face (from outside it, the camera sees their dark backs).
+    void FrameSubstance(MaterialPreviewView& view)
+    {
+        view.yaw = MaterialPreviewView{}.yaw;
+        view.pitch = 0.12f;
+        view.distance = 2.8f;
+        view.target[0] = 0.0f;
+        view.target[1] = 0.6f;
+        view.target[2] = 0.0f;
+    }
+}
+
+void AssetPreviewViewport::MakeInteractiveSubstance()
+{
+    m_interactive = true;
+    m_substanceTab = true;
+    m_fullView = true;
+    FrameSubstance(m_view);
+    m_viewDirty = true;
+}
+
 void AssetPreviewViewport::ResetView()
 {
     m_yaw = 0.0f;
@@ -146,6 +170,12 @@ void AssetPreviewViewport::ResetView()
     m_view.pitch = defaults.pitch;
     m_view.distance = defaults.distance;
     std::copy(std::begin(defaults.target), std::end(defaults.target), std::begin(m_view.target));
+
+    if(m_substanceTab)
+    {
+        FrameSubstance(m_view);
+    }
+
     m_viewDirty = true;
 }
 
@@ -210,7 +240,7 @@ void AssetPreviewViewport::DrawToolbar(const InteractiveContext& context)
 {
     const MaterialPreviewView before = m_view;
 
-    if(context.fullView)
+    if(context.fullView && !context.substanceTab)
     {
         if(ImGui::RadioButton("Full", m_fullView))
         {
@@ -344,7 +374,7 @@ void AssetPreviewViewport::DrawToolbar(const InteractiveContext& context)
         ImGui::SetItemTooltip("Lighting");
     }
 
-    if(!context.meshTab)
+    if(!context.meshTab && !context.substanceTab)
     {
         ImGui::SameLine();
         ImGui::SetNextItemWidth(ImGui::CalcTextSize("Dropped mesh").x + ImGui::GetFrameHeight() * 1.6f);
@@ -377,10 +407,13 @@ void AssetPreviewViewport::DrawToolbar(const InteractiveContext& context)
         ImGui::SetItemTooltip("Preview shape (or drop a mesh onto the viewport)");
     }
 
-    ImGui::SameLine();
-    ImGui::Checkbox("Ground", &m_view.ground);
-    ImGui::SameLine();
-    ImGui::Checkbox("Stats", &m_showStats);
+    if(!context.substanceTab)
+    {
+        ImGui::SameLine();
+        ImGui::Checkbox("Ground", &m_view.ground);
+        ImGui::SameLine();
+        ImGui::Checkbox("Stats", &m_showStats);
+    }
 
     if(context.meshTab)
     {
@@ -576,6 +609,11 @@ void AssetPreviewViewport::DrawInteractive(const std::optional<MaterialPreviewIm
     draw->PushClipRect(minimum, maximum, true);
     DrawOverlays(minimum, size, context);
 
+    if(context.drawCorner)
+    {
+        context.drawCorner(ImVec2(minimum.x + 8.0f, minimum.y + 8.0f));
+    }
+
     // Status text: what the viewport is waiting for.
     std::string status;
     const auto* meshInfo = context.renderer && m_view.shape == MaterialPreviewShape::Mesh ?
@@ -589,7 +627,7 @@ void AssetPreviewViewport::DrawInteractive(const std::optional<MaterialPreviewIm
     {
         status = "Mesh preview failed: " + meshInfo->error;
     }
-    else if(!matches)
+    else if(!matches && !context.substanceTab)
     {
         status = "Rendering preview...";
     }
@@ -602,8 +640,17 @@ void AssetPreviewViewport::DrawInteractive(const std::optional<MaterialPreviewIm
     if(full && !showFull)
     {
         const bool failed = full->state == AssetPreviewStageStatus::State::Failed;
-        status += (status.empty() ? "" : "\n") + (failed ? "Full view unavailable (showing Fast): " + full->message :
-            std::string("Preparing full view..."));
+
+        if(context.substanceTab)
+        {
+            status += (status.empty() ? "" : "\n") + (failed ? "Studio view unavailable: " + full->message :
+                std::string("Preparing studio view..."));
+        }
+        else
+        {
+            status += (status.empty() ? "" : "\n") + (failed ? "Full view unavailable (showing Fast): " + full->message :
+                std::string("Preparing full view..."));
+        }
     }
 
     if(!m_dropError.empty())

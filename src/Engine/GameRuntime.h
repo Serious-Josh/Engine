@@ -91,6 +91,9 @@ public:
     void SetWeatherService(Scripting::WeatherService* weather) noexcept { m_weatherService = weather; }
     void SetLevelService(Scripting::LevelService* levels) noexcept { m_levelService = levels; }
     void SetSaveService(Scripting::SaveService* saves) noexcept { m_saveService = saves; }
+    // Matter MP6 (design 12.4): namespace Matter, and hard particle impacts for every started script whose level is active.
+    void SetMatterService(Scripting::MatterService* matter) noexcept { m_matterService = matter; }
+    void DeliverMatterImpact(FileSceneRuntime& runtime, const float (&position)[3], float energy, const std::string& kind);
     // Tells every started script whose level is active.
     void DeliverLevelEvent(FileSceneRuntime& runtime, Scripting::LevelEventName event, const std::string& level);
     const GameAudioSession& GetAudioSession() const noexcept { return m_audio; }
@@ -474,6 +477,7 @@ private:
     Scripting::WeatherService* m_weatherService = nullptr;
     Scripting::LevelService* m_levelService = nullptr;
     Scripting::SaveService* m_saveService = nullptr;
+    Scripting::MatterService* m_matterService = nullptr;
     // Audio.2A: the active Audio Listener's object (first enabled in scene order), or empty for the camera fallback.
     std::string m_listenerObjectID;
     struct AcousticJoin

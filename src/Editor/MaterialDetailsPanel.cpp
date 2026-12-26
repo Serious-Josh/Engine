@@ -2,6 +2,7 @@
 // rules (autosave, external-change conflict, leave confirmation, working and saved revisions) moved here unchanged from
 // InspectorPanel; the property layout is the AE3 category layout.
 #include "MaterialDetailsPanel.h"
+#include "Editor/InspectorLayout.h"
 
 #include "Editor/SliderInput.h"
 #include "ColorInputControls.h"
@@ -97,7 +98,7 @@ namespace
         const bool detail = a.surfaceDetailMode == b.surfaceDetailMode && sameFloat(a.heightScale, b.heightScale) &&
             sameFloat(a.heightBias, b.heightBias) && a.parallaxSilhouette == b.parallaxSilhouette &&
             a.wallTexture == b.wallTexture && a.displacementGeometry == b.displacementGeometry &&
-            a.preferARM == b.preferARM && sameVector(a.uvTiling, b.uvTiling) && sameVector(a.uvOffset, b.uvOffset);
+            a.preferARM == b.preferARM && sameVector(a.legacyUvTiling, b.legacyUvTiling) && sameVector(a.legacyUvOffset, b.legacyUvOffset);
 
         const bool textures = a.baseColorTexture == b.baseColorTexture && a.normalTexture == b.normalTexture &&
             a.roughnessTexture == b.roughnessTexture && a.metallicTexture == b.metallicTexture;
@@ -275,7 +276,7 @@ public:
     {
         m_sections.push_back(Lowercase(category));
         const float width = ImGui::GetContentRegionAvail().x;
-        m_labelWidth = std::clamp(width * 0.36f, 70.0f, 170.0f);
+        m_labelWidth = InspectorLayout::LabelColumnWidth(width);
     }
 
     bool Measuring() const noexcept
@@ -306,7 +307,7 @@ public:
         }
 
         ImGui::SetNextItemOpen(open, ImGuiCond_Always);
-        open = ImGui::TreeNodeEx(name, ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_NoTreePushOnOpen |
+        open = InspectorLayout::TreeNodeEx(name, ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_NoTreePushOnOpen |
             ImGuiTreeNodeFlags_Framed);
 
         if(!open)
@@ -341,16 +342,9 @@ public:
         }
 
         ImGui::AlignTextToFramePadding();
-        const ImVec2 position = ImGui::GetCursorScreenPos();
-        const float clipRight = position.x + m_labelWidth - ImGui::GetStyle().ItemSpacing.x;
-        ImGui::RenderTextEllipsis(ImGui::GetWindowDrawList(), ImVec2(position.x, position.y + ImGui::GetStyle().FramePadding.y),
-            ImVec2(clipRight, position.y + ImGui::GetFrameHeight()), clipRight, label, nullptr, nullptr);
+        // The shared Inspector row label (InspectorLayout): every Inspector-style panel draws its labels this way.
+        InspectorLayout::DrawLabel(label, ImGui::GetCursorScreenPos(), m_labelWidth);
         ImGui::Dummy(ImVec2(m_labelWidth, ImGui::GetFrameHeight()));
-
-        if(ImGui::IsItemHovered() && ImGui::CalcTextSize(label).x > m_labelWidth - ImGui::GetStyle().ItemSpacing.x)
-        {
-            ImGui::SetTooltip("%s", label);
-        }
 
         ImGui::SameLine(0.0f, 0.0f);
         m_rowLabel = label;
@@ -393,7 +387,7 @@ public:
     static void Note(const char* text)
     {
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("%s", text);
+        InspectorLayout::TextDisabled("%s", text);
         ImGui::PopTextWrapPos();
     }
 
@@ -450,7 +444,7 @@ bool MaterialDetailsPanel::Load(const AssetRecord& record, const ProjectPaths& p
     m_lastWorkingBaseline.reset();
     ++m_texturePickerGeneration;
     ++m_previewTextureRefresh;
-    m_textureSearch.fill(0);
+    m_textureList.Reset();
     m_texturePickerRegistry.clear();
     m_textureChoices.clear();
     ++m_textureChoicesGeneration;
@@ -545,6 +539,7 @@ bool MaterialDetailsPanel::TextureSelectionValid() const
 
 void MaterialDetailsPanel::Draw(const ProjectPaths& paths, const ProjectAssetRegistry& registry, bool protectedAction)
 {
+    InspectorLayout::Scope inspectorRows;
     m_texturePickerDrawn = false;
     m_drawPaths = &paths;
     m_drawRegistry = &registry;
@@ -605,12 +600,20 @@ void MaterialDetailsPanel::Update(const ProjectPaths& paths, const ProjectAssetR
     if(!HasUnsavedChanges())
     {
         m_saveScheduled = false;
+        m_saveNowRequested = false;
         m_persistenceState = m_externalConflict ? PersistenceState::Failed : PersistenceState::Saved;
         return;
     }
 
     // Do not write during mouse dragging. Text focus alone must not prevent an idle save.
     const bool settled = ImGui::GetTime() - m_lastPropertyChangeTime >= AutosaveIdleSeconds;
+
+    if(m_saveNowRequested && !protectedAction)
+    {
+        m_saveNowRequested = false;
+        Save(paths, registry);
+        return;
+    }
 
     if(m_saveScheduled && settled && !protectedAction && !ImGui::IsMouseDown(ImGuiMouseButton_Left))
     {
@@ -630,15 +633,15 @@ void MaterialDetailsPanel::DrawHeader(const ProjectPaths& paths, const ProjectAs
             ImGui::CalcTextSize("...").x + style.FramePadding.x * 6.0f + style.ItemSpacing.x * 2.0f;
 
         ImGui::AlignTextToFramePadding();
-        ImGui::TextUnformatted(name.c_str());
+        InspectorLayout::TextUnformatted(name.c_str());
         ImGui::SameLine();
-        ImGui::TextDisabled("Material");
+        InspectorLayout::TextDisabled("Material");
         ImGui::SameLine((std::max)(ImGui::GetCursorPosX(), ImGui::GetWindowContentRegionMax().x - buttonsWidth));
 
         const bool revertible = m_material && !EqualMaterials(*m_material, m_featureBaseline);
         ImGui::BeginDisabled(!revertible);
 
-        if(ImGui::SmallButton("Revert"))
+        if(InspectorLayout::SmallButton("Revert"))
         {
             // The values the material had when this panel opened it; the change saves like any other edit.
             *m_material = m_featureBaseline;
@@ -650,7 +653,7 @@ void MaterialDetailsPanel::DrawHeader(const ProjectPaths& paths, const ProjectAs
         ImGui::SetItemTooltip("Restore the values this material had when it was opened (they are saved again).");
         ImGui::SameLine();
 
-        if(ImGui::SmallButton("Locate"))
+        if(InspectorLayout::SmallButton("Locate"))
         {
             m_locateRequested = true;
         }
@@ -658,7 +661,7 @@ void MaterialDetailsPanel::DrawHeader(const ProjectPaths& paths, const ProjectAs
         ImGui::SetItemTooltip("Show this material in the Asset Browser.");
         ImGui::SameLine();
 
-        if(ImGui::SmallButton("..."))
+        if(InspectorLayout::SmallButton("..."))
         {
             ImGui::OpenPopup("MaterialDetailsMenu");
         }
@@ -680,7 +683,7 @@ void MaterialDetailsPanel::DrawHeader(const ProjectPaths& paths, const ProjectAs
             ImGui::EndPopup();
         }
 
-        ImGui::TextDisabled("%s", path.c_str());
+        InspectorLayout::TextDisabled("%s", path.c_str());
     }
 
     if(m_material)
@@ -688,19 +691,19 @@ void MaterialDetailsPanel::DrawHeader(const ProjectPaths& paths, const ProjectAs
         switch(m_persistenceState)
         {
         case PersistenceState::Saved:
-            ImGui::TextColored(ImVec4(0.55f, 0.77f, 0.54f, 1.0f), "Saved");
+            InspectorLayout::TextColored(ImVec4(0.55f, 0.77f, 0.54f, 1.0f), "Saved");
             break;
         case PersistenceState::Waiting:
-            ImGui::TextColored(ImVec4(0.88f, 0.66f, 0.35f, 1.0f), "Unsaved");
+            InspectorLayout::TextColored(ImVec4(0.88f, 0.66f, 0.35f, 1.0f), "Unsaved");
             break;
         case PersistenceState::Saving:
-            ImGui::TextUnformatted("Saving...");
+            InspectorLayout::TextUnformatted("Saving...");
             break;
         case PersistenceState::Failed:
-            ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "Save failed - working values retained");
+            InspectorLayout::TextColored(ImVec4(1.0f, 0.45f, 0.4f, 1.0f), "Save failed - working values retained");
             ImGui::SameLine();
 
-            if(ImGui::SmallButton("Retry"))
+            if(InspectorLayout::SmallButton("Retry"))
             {
                 Save(paths, registry);
             }
@@ -712,14 +715,14 @@ void MaterialDetailsPanel::DrawHeader(const ProjectPaths& paths, const ProjectAs
     if(!m_status.empty())
     {
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("%s", m_status.c_str());
+        InspectorLayout::TextDisabled("%s", m_status.c_str());
         ImGui::PopTextWrapPos();
     }
 
     if(m_material)
     {
         ImGui::SetNextItemWidth(-FLT_MIN);
-        ImGui::InputTextWithHint("##SearchProperties", "Search properties", m_search.data(), m_search.size());
+        InspectorLayout::InputTextWithHint("##SearchProperties", "Search properties", m_search.data(), m_search.size());
         ImGui::Separator();
     }
 }
@@ -774,10 +777,11 @@ std::string MaterialDetailsPanel::CategoryNote(std::string_view category) const
             parts.push_back("AO");
         }
 
-        if(material.uvTiling != Defaults.uvTiling)
+        if(material.HasLegacyUvTransform())
         {
             char tiling[64];
-            std::snprintf(tiling, sizeof(tiling), "UV tiling %g x %g", material.uvTiling[0], material.uvTiling[1]);
+            std::snprintf(tiling, sizeof(tiling), "legacy UV tiling %g x %g", material.legacyUvTiling[0],
+                material.legacyUvTiling[1]);
             parts.push_back(tiling);
         }
 
@@ -923,7 +927,7 @@ void MaterialDetailsPanel::DrawCategories(const ProjectPaths& paths, const Proje
         bool& open = CategoryOpen(category.name, category.defaultOpen);
         ImGui::PushID(category.name);
         ImGui::SetNextItemOpen(open || !search.empty(), ImGuiCond_Always);
-        const bool shown = ImGui::CollapsingHeader(category.name);
+        const bool shown = InspectorLayout::CollapsingHeader(category.name);
 
         if(search.empty())
         {
@@ -976,7 +980,8 @@ void MaterialDetailsPanel::DrawBase(PropertyRows& rows)
     if(rows.Begin("Base color"))
     {
         ImGui::SetNextItemWidth(rows.ValueWidth(slotWidth));
-        ColorInputControls::LinearColorEdit("##Base color", material.baseColor.data());
+        ColorInputControls::LinearColorEdit("##Base color", material.baseColor.data(),
+            material.baseColorTexture.has_value());
         ImGui::SameLine();
         DrawTextureSlot(TextureSlot::BaseColor, material.baseColorTexture, slotWidth - ImGui::GetFrameHeight() -
             ImGui::GetStyle().ItemSpacing.x * 2.0f);
@@ -1030,7 +1035,7 @@ void MaterialDetailsPanel::DrawBase(PropertyRows& rows)
         const float buttonWidth = ImGui::CalcTextSize("From n, k...").x + ImGui::GetStyle().FramePadding.x * 2.0f;
         ImGui::SetNextItemWidth(rows.ValueWidth(buttonWidth + ImGui::GetStyle().ItemSpacing.x));
 
-        if(ImGui::BeginCombo("##Metal preset", "Choose..."))
+        if(InspectorLayout::BeginCombo("##Metal preset", "Choose..."))
         {
             for(const auto& preset : OpenPBRMaterialParameters::MetalPresets)
             {
@@ -1049,7 +1054,7 @@ void MaterialDetailsPanel::DrawBase(PropertyRows& rows)
 
         ImGui::SameLine();
 
-        if(ImGui::Button("From n, k..."))
+        if(InspectorLayout::Button("From n, k..."))
         {
             ImGui::OpenPopup("MetalFromComplexIor");
         }
@@ -1060,7 +1065,7 @@ void MaterialDetailsPanel::DrawBase(PropertyRows& rows)
             InspectorDragFloats("n (R, G, B)", m_metalComplexIorN.data(), 3, complexIorDrag);
             InspectorDragFloats("k (R, G, B)", m_metalComplexIorK.data(), 3, complexIorDrag);
 
-            if(ImGui::Button("Apply"))
+            if(InspectorLayout::Button("Apply"))
             {
                 const OpenPBRMaterialParameters::MetalColors colors =
                     OpenPBRMaterialParameters::MetalColorsFromComplexIor(m_metalComplexIorN, m_metalComplexIorK);
@@ -1200,12 +1205,12 @@ void MaterialDetailsPanel::DrawNormalRelief(PropertyRows& rows, const ProjectPat
 
             if(precision.known && !precision.sixteenBit)
             {
-                ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "8-bit height over 5 cm: the relief shows %.1f mm steps.",
+                InspectorLayout::TextColored(ImVec4(1.0f, 0.75f, 0.3f, 1.0f), "8-bit height over 5 cm: the relief shows %.1f mm steps.",
                     std::abs(material.heightScale) * 1000.0f / 255.0f);
 
                 if(precision.sixteenBitSource)
                 {
-                    if(ImGui::Button("Use 16-bit height"))
+                    if(InspectorLayout::Button("Use 16-bit height"))
                     {
                         m_sixteenBitHeightRequest = precision.path;
                     }
@@ -1226,7 +1231,7 @@ void MaterialDetailsPanel::DrawNormalRelief(PropertyRows& rows, const ProjectPat
         int detail = static_cast<int>(material.surfaceDetailMode);
         ImGui::SetNextItemWidth(rows.ValueWidth());
 
-        if(ImGui::Combo("##Surface detail", &detail, "NormalOnly\0ParallaxOcclusion\0GeometryWithParallaxFallback\0"))
+        if(InspectorLayout::Combo("##Surface detail", &detail, "NormalOnly\0ParallaxOcclusion\0GeometryWithParallaxFallback\0"))
         {
             const bool enteringParallax = material.surfaceDetailMode == SurfaceDetailMode::NormalOnly &&
                 static_cast<SurfaceDetailMode>(detail) != SurfaceDetailMode::NormalOnly;
@@ -1284,7 +1289,7 @@ void MaterialDetailsPanel::DrawNormalRelief(PropertyRows& rows, const ProjectPat
     {
         if(rows.Begin("Clip silhouettes"))
         {
-            ImGui::Checkbox("##Clip silhouettes", &material.parallaxSilhouette);
+            InspectorLayout::Checkbox("##Clip silhouettes", &material.parallaxSilhouette);
             ImGui::SetItemTooltip("The relief cuts the mesh's outline where the surface ends or turns sharply (box edges, "
                 "the border of a plane). Turn off for meshes laid side by side, whose shared borders would show gaps.");
 
@@ -1299,7 +1304,7 @@ void MaterialDetailsPanel::DrawNormalRelief(PropertyRows& rows, const ProjectPat
             int wallTexture = static_cast<int>(material.wallTexture);
             ImGui::SetNextItemWidth(rows.ValueWidth());
 
-            if(ImGui::Combo("##Wall texture", &wallTexture, "Off (stretched)\0Raised side\0Lower side\0Split\0"))
+            if(InspectorLayout::Combo("##Wall texture", &wallTexture, "Off (stretched)\0Raised side\0Lower side\0Split\0"))
             {
                 material.wallTexture = static_cast<MaterialWallTexture>(wallTexture);
             }
@@ -1340,7 +1345,7 @@ void MaterialDetailsPanel::DrawDisplacementGeometry(PropertyRows& rows)
 
     if(rows.Begin("Force POM"))
     {
-        ImGui::Checkbox("##Force POM", &geometry.forceParallax);
+        InspectorLayout::Checkbox("##Force POM", &geometry.forceParallax);
         ImGui::SetItemTooltip("Renders with parallax occlusion mapping only: no displaced geometry, also in ray tracing.");
 
         if(rows.Reset(Differs(geometry.forceParallax, defaults.forceParallax)))
@@ -1398,7 +1403,7 @@ void MaterialDetailsPanel::DrawDisplacementGeometry(PropertyRows& rows)
     if(rows.Begin("Fade at UV seams"))
     {
         ImGui::BeginDisabled(geometry.forceParallax);
-        ImGui::Checkbox("##Fade at UV seams", &geometry.seamFade);
+        InspectorLayout::Checkbox("##Fade at UV seams", &geometry.seamFade);
         ImGui::SetItemTooltip("Flattens the relief to the mesh surface along UV seams, for height maps that do not match "
             "across them. Off: both sides take the higher height, so seams never crack.");
         ImGui::EndDisabled();
@@ -1412,7 +1417,7 @@ void MaterialDetailsPanel::DrawDisplacementGeometry(PropertyRows& rows)
     if(rows.Begin("Fade at open edges"))
     {
         ImGui::BeginDisabled(geometry.forceParallax);
-        ImGui::Checkbox("##Fade at open edges", &geometry.openEdgeFade);
+        InspectorLayout::Checkbox("##Fade at open edges", &geometry.openEdgeFade);
         ImGui::SetItemTooltip("Flattens the relief to the mesh surface along the mesh's open edges, so it meets what lies "
             "beside the mesh. Off for meshes whose borders should keep their relief.");
         ImGui::EndDisabled();
@@ -1438,7 +1443,7 @@ void MaterialDetailsPanel::DrawPackingMapping(PropertyRows& rows)
 
     if(rows.Begin("Prefer ARM"))
     {
-        ImGui::Checkbox("##Prefer ARM", &material.preferARM);
+        InspectorLayout::Checkbox("##Prefer ARM", &material.preferARM);
         ImGui::SetItemTooltip("With both an ARM map and separate maps, read occlusion, roughness and metalness from the "
             "ARM map.");
 
@@ -1479,42 +1484,14 @@ void MaterialDetailsPanel::DrawPackingMapping(PropertyRows& rows)
         }
     }
 
-    // Engine extension (OpenPBR leaves texture mapping to the host): one UV transform for every texture of the material.
-    constexpr InspectorDragSpec tilingDrag{0.01f};
-
-    if(rows.Begin("UV tiling"))
+    // UV tiling per object (decision U1): materials no longer author tiling; meshes and objects do. A material saved before
+    // that shows its legacy transform read-only until the Editor's migration moves it onto the objects using it.
+    if(material.HasLegacyUvTransform() && rows.Begin("Legacy UV tiling"))
     {
-        ImGui::SetNextItemWidth(rows.ValueWidth());
-        InspectorDragFloats("##UV tiling", material.uvTiling.data(), 2, tilingDrag);
-        ImGui::SetItemTooltip("How many times the textures repeat across the mesh's UV range (U, V). Applies to every "
-            "texture of this material, in raster and path tracing; parallax relief keeps its height.");
-
-        for(float& tiling : material.uvTiling)
-        {
-            // The serializer accepts positive tiling only (0 collapses every texel to one point; mirroring is not
-            // supported).
-            if(!(tiling >= 0.001f))
-            {
-                tiling = 0.001f;
-            }
-        }
-
-        if(rows.Reset(Differs(material.uvTiling, Defaults.uvTiling)))
-        {
-            material.uvTiling = Defaults.uvTiling;
-        }
-    }
-
-    if(rows.Begin("UV offset"))
-    {
-        ImGui::SetNextItemWidth(rows.ValueWidth());
-        InspectorDragFloats("##UV offset", material.uvOffset.data(), 2, tilingDrag);
-        ImGui::SetItemTooltip("Shifts the textures across the surface, in texture repeats (U, V).");
-
-        if(rows.Reset(Differs(material.uvOffset, Defaults.uvOffset)))
-        {
-            material.uvOffset = Defaults.uvOffset;
-        }
+        InspectorLayout::TextDisabled("%g x %g, offset %g, %g", material.legacyUvTiling[0], material.legacyUvTiling[1],
+            material.legacyUvOffset[0], material.legacyUvOffset[1]);
+        ImGui::SetItemTooltip("Tiling now belongs to meshes (Mesh tab) and objects (Inspector, material slots). This "
+            "material's old tiling still applies until Tools > Migrate Material UV Tiling moves it onto the objects' slots.");
     }
 }
 
@@ -1595,7 +1572,7 @@ void MaterialDetailsPanel::DrawLayers(PropertyRows& rows)
             int coatNormal = material.coatFollowsBaseNormal ? 1 : 0;
             ImGui::SetNextItemWidth(rows.ValueWidth());
 
-            if(ImGui::Combo("##Coat normal", &coatNormal, "Smooth\0Same as base\0"))
+            if(InspectorLayout::Combo("##Coat normal", &coatNormal, "Smooth\0Same as base\0"))
             {
                 material.coatFollowsBaseNormal = coatNormal == 1;
             }
@@ -1608,7 +1585,7 @@ void MaterialDetailsPanel::DrawLayers(PropertyRows& rows)
 
         if(rows.Begin("Tint by base texture"))
         {
-            ImGui::Checkbox("##Tint coat", &material.coatTintByBaseTexture);
+            InspectorLayout::Checkbox("##Tint coat", &material.coatTintByBaseTexture);
             ImGui::SetItemTooltip("Engine option: multiplies Color by the base color texture. Off is pure OpenPBR.");
 
             if(rows.Reset(Differs(material.coatTintByBaseTexture, Defaults.coatTintByBaseTexture)))
@@ -1635,7 +1612,7 @@ void MaterialDetailsPanel::DrawLayers(PropertyRows& rows)
 
         if(rows.Begin("Tint by base texture"))
         {
-            ImGui::Checkbox("##Tint fuzz", &material.fuzzTintByBaseTexture);
+            InspectorLayout::Checkbox("##Tint fuzz", &material.fuzzTintByBaseTexture);
             ImGui::SetItemTooltip("Engine option: multiplies Color by the base color texture. Off is pure OpenPBR.");
 
             if(rows.Reset(Differs(material.fuzzTintByBaseTexture, Defaults.fuzzTintByBaseTexture)))
@@ -1687,7 +1664,7 @@ void MaterialDetailsPanel::DrawSubsurface(PropertyRows& rows)
     // OpenPBR geometry_thin_walled: shared by glass (no refraction offset) and subsurface (thin translucent sheet).
     if(rows.Begin("Thin-walled"))
     {
-        ImGui::Checkbox("##Thin-walled", &material.thinWalled);
+        InspectorLayout::Checkbox("##Thin-walled", &material.thinWalled);
         ImGui::SetItemTooltip("OpenPBR geometry_thin_walled: a sheet with no inside. Glass: windows, shopfronts, bottles "
             "modelled as one shell, with no refraction offset. Subsurface: leaves, paper, fabric and awnings that light "
             "shines through.");
@@ -1702,7 +1679,7 @@ void MaterialDetailsPanel::DrawSubsurface(PropertyRows& rows)
     {
         ImGui::SetNextItemWidth(rows.ValueWidth());
 
-        if(ImGui::BeginCombo("##Subsurface preset", "Choose..."))
+        if(InspectorLayout::BeginCombo("##Subsurface preset", "Choose..."))
         {
             for(const SubsurfacePreset& preset : SubsurfacePresets)
             {
@@ -1775,17 +1752,17 @@ void MaterialDetailsPanel::DrawSubsurface(PropertyRows& rows)
         float radius = material.subsurfaceRadius;
         std::array<float, 3> radiusScale = material.subsurfaceRadiusScale;
         ImGui::SetNextItemWidth(rows.ValueWidth() * 0.3f);
-        ImGui::DragFloat("##Radius", &radius);
+        InspectorLayout::DragFloat("##Radius", &radius);
         ImGui::SameLine();
         ImGui::SetNextItemWidth(rows.ValueWidth());
-        ImGui::DragFloat3("##Radius scale", radiusScale.data());
+        InspectorLayout::DragFloat3("##Radius scale", radiusScale.data());
         ImGui::EndDisabled();
         PropertyRows::Note("Radius is used when Thin-walled is off; volumetric subsurface is future work.");
     }
 
     if(rows.Begin("Tint by base texture"))
     {
-        ImGui::Checkbox("##Subsurface tint", &material.subsurfaceTintByBaseTexture);
+        InspectorLayout::Checkbox("##Subsurface tint", &material.subsurfaceTintByBaseTexture);
         ImGui::SetItemTooltip("Engine option: multiplies Color by the base color texture (leaf veins, printed paper). Off "
             "is pure OpenPBR.");
 
@@ -1811,7 +1788,7 @@ void MaterialDetailsPanel::DrawOpacity(PropertyRows& rows)
         int opacityMode = static_cast<int>(material.opacityMode);
         ImGui::SetNextItemWidth(rows.ValueWidth(slotWidth));
 
-        if(ImGui::Combo("##Opacity mode", &opacityMode, "Opaque\0Masked\0Blend\0Additive (non-OpenPBR)\0"))
+        if(InspectorLayout::Combo("##Opacity mode", &opacityMode, "Opaque\0Masked\0Blend\0Additive (non-OpenPBR)\0"))
         {
             const bool enteringMasked = material.opacityMode == MaterialOpacityMode::Opaque &&
                 static_cast<MaterialOpacityMode>(opacityMode) == MaterialOpacityMode::Masked;
@@ -1866,7 +1843,7 @@ void MaterialDetailsPanel::DrawOpacity(PropertyRows& rows)
         int distantCutout = static_cast<int>(material.distantCutout);
         ImGui::SetNextItemWidth(rows.ValueWidth());
 
-        if(ImGui::Combo("##Distant cutout", &distantCutout, "Dithered\0Dithered late\0Fixed\0"))
+        if(InspectorLayout::Combo("##Distant cutout", &distantCutout, "Dithered\0Dithered late\0Fixed\0"))
         {
             material.distantCutout = static_cast<MaterialDistantCutout>(distantCutout);
         }
@@ -1900,12 +1877,12 @@ void MaterialDetailsPanel::DrawOpacity(PropertyRows& rows)
             // A sheet light passes through is seen and lit from both sides, so the renderer always draws both faces.
             bool alwaysTwoSided = true;
             ImGui::BeginDisabled();
-            ImGui::Checkbox("Required by thin-walled translucency##Two-sided", &alwaysTwoSided);
+            InspectorLayout::Checkbox("Required by thin-walled translucency##Two-sided", &alwaysTwoSided);
             ImGui::EndDisabled();
         }
         else
         {
-            ImGui::Checkbox("##Two-sided", &material.twoSided);
+            InspectorLayout::Checkbox("##Two-sided", &material.twoSided);
             ImGui::SetItemTooltip("Draws back faces too (single-plane leaves, fences, cloth).");
 
             if(rows.Reset(Differs(material.twoSided, Defaults.twoSided)))
@@ -1923,7 +1900,7 @@ void MaterialDetailsPanel::DrawOpacity(PropertyRows& rows)
             int shadowMode = static_cast<int>(material.shadowMode);
             ImGui::SetNextItemWidth(rows.ValueWidth());
 
-            if(ImGui::Combo("##Forward shadows", &shadowMode, "None\0Cutout\0"))
+            if(InspectorLayout::Combo("##Forward shadows", &shadowMode, "None\0Cutout\0"))
             {
                 material.shadowMode = static_cast<MaterialShadowMode>(shadowMode);
             }
@@ -1939,7 +1916,7 @@ void MaterialDetailsPanel::DrawOpacity(PropertyRows& rows)
         if(rows.Begin("Render order"))
         {
             ImGui::SetNextItemWidth(rows.ValueWidth());
-            ImGui::InputInt("##Render order", &material.renderOrder);
+            InspectorLayout::InputInt("##Render order", &material.renderOrder);
             ImGui::SetItemTooltip("Sorts transparent objects at the same distance (higher draws later, on top).");
 
             if(rows.Reset(Differs(material.renderOrder, Defaults.renderOrder)))
@@ -1953,7 +1930,7 @@ void MaterialDetailsPanel::DrawOpacity(PropertyRows& rows)
             int passOrder = static_cast<int>(material.passOrder);
             ImGui::SetNextItemWidth(rows.ValueWidth());
 
-            if(ImGui::Combo("##Pass order", &passOrder, "Default\0After upscaling\0"))
+            if(InspectorLayout::Combo("##Pass order", &passOrder, "Default\0After upscaling\0"))
             {
                 material.passOrder = static_cast<MaterialPassOrder>(passOrder);
             }
@@ -2023,7 +2000,7 @@ void MaterialDetailsPanel::DrawTransmission(PropertyRows& rows)
             int refractionModel = static_cast<int>(material.refractionModel);
             ImGui::SetNextItemWidth(rows.ValueWidth());
 
-            if(ImGui::Combo("##Thickness model", &refractionModel, "Box\0Sphere\0"))
+            if(InspectorLayout::Combo("##Thickness model", &refractionModel, "Box\0Sphere\0"))
             {
                 material.refractionModel = static_cast<MaterialRefractionModel>(refractionModel);
             }
@@ -2039,7 +2016,7 @@ void MaterialDetailsPanel::DrawTransmission(PropertyRows& rows)
 
         if(rows.Begin("Screen refraction"))
         {
-            ImGui::Checkbox("##Screen refraction", &material.screenRefraction);
+            InspectorLayout::Checkbox("##Screen refraction", &material.screenRefraction);
             ImGui::SetItemTooltip("Refract a copy of the screen behind the object. Off: blend over it (tint and absorption "
                 "kept). In the path-traced modes the copy is taken before denoising, so refraction shows its noise.");
 
@@ -2052,7 +2029,7 @@ void MaterialDetailsPanel::DrawTransmission(PropertyRows& rows)
 
     if(rows.Begin("Path-traced"))
     {
-        ImGui::Checkbox("##Path-traced transmission", &material.pathTracedTransmission);
+        InspectorLayout::Checkbox("##Path-traced transmission", &material.pathTracedTransmission);
         ImGui::SetItemTooltip("With the project's Path-traced transparency on (Path Tracing and Reference), the path "
             "tracer traces this glass: real refraction, absorption and tinted shadows. Otherwise the forward layer draws "
             "it.");
@@ -2131,7 +2108,7 @@ void MaterialDetailsPanel::DrawEngine(PropertyRows& rows)
     {
         if(rows.Begin("Tint base color"))
         {
-            ImGui::Checkbox("##Tint base color", &material.vertexColorTint);
+            InspectorLayout::Checkbox("##Tint base color", &material.vertexColorTint);
             ImGui::SetItemTooltip("Engine option: multiplies the base color by the mesh's vertex color RGB. A mesh without "
                 "vertex colors is white.");
 
@@ -2156,7 +2133,7 @@ void MaterialDetailsPanel::DrawEngine(PropertyRows& rows)
                 ImGui::GetStyle().ItemInnerSpacing.x + ImGui::GetStyle().ItemSpacing.x;
             ImGui::SetNextItemWidth(rows.ValueWidth(invertWidth));
 
-            if(ImGui::Combo("##Route", &route,
+            if(InspectorLayout::Combo("##Route", &route,
                 "None\0AO\0Roughness\0Coat weight\0Fuzz weight\0Specular weight\0Blend mask (reserved)\0Accumulation (R grime, G soot, B dust, A wet)\0"))
             {
                 material.vertexColorRoutes[channel] = static_cast<MaterialVertexColorRoute>(route);
@@ -2168,7 +2145,7 @@ void MaterialDetailsPanel::DrawEngine(PropertyRows& rows)
             ImGui::SameLine();
             bool invert = material.vertexColorInverts[channel];
 
-            if(ImGui::Checkbox("Invert", &invert))
+            if(InspectorLayout::Checkbox("Invert", &invert))
             {
                 material.vertexColorInverts[channel] = invert;
             }
@@ -2201,7 +2178,7 @@ void MaterialDetailsPanel::DrawEngine(PropertyRows& rows)
 
         if(rows.Begin("Automatic decal groups"))
         {
-            if(ImGui::Checkbox("##Automatic decal groups", &automatic))
+            if(InspectorLayout::Checkbox("##Automatic decal groups", &automatic))
             {
                 material.decalGroups = automatic ? std::optional<std::uint8_t>{} : std::optional<std::uint8_t>{automaticGroups};
             }
@@ -2226,7 +2203,7 @@ void MaterialDetailsPanel::DrawEngine(PropertyRows& rows)
                     ImGui::SameLine();
                 }
 
-                if(ImGui::Checkbox(MaterialDecalGroup::Names[group], &member))
+                if(InspectorLayout::Checkbox(MaterialDecalGroup::Names[group], &member))
                 {
                     groups = static_cast<std::uint8_t>(member ? groups | (1u << group) : groups & ~(1u << group));
                     material.decalGroups = groups;
@@ -2241,7 +2218,7 @@ void MaterialDetailsPanel::DrawEngine(PropertyRows& rows)
         {
             bool automaticPorosity = !material.porosity.has_value();
 
-            if(ImGui::Checkbox("Auto##Porosity", &automaticPorosity))
+            if(InspectorLayout::Checkbox("Auto##Porosity", &automaticPorosity))
             {
                 material.porosity = automaticPorosity ? std::optional<float>{} :
                     std::optional<float>{MaterialAutomaticPorosity(material.metallic)};
@@ -2267,7 +2244,7 @@ void MaterialDetailsPanel::DrawEngine(PropertyRows& rows)
             bool accepts = material.acceptsAccumulation ? *material.acceptsAccumulation :
                 (material.decalGroups ? *material.decalGroups : automaticGroups) != MaterialDecalGroup::Foliage;
 
-            if(ImGui::Checkbox("##Accepts accumulation", &accepts))
+            if(InspectorLayout::Checkbox("##Accepts accumulation", &accepts))
             {
                 material.acceptsAccumulation = accepts;
             }
@@ -2288,7 +2265,7 @@ void MaterialDetailsPanel::DrawEngine(PropertyRows& rows)
     if(rows.Begin("Solid for air"))
     {
         ImGui::BeginDisabled(material.opacityMode != MaterialOpacityMode::Masked);
-        ImGui::Checkbox("##Solid for air", &material.airSolid);
+        InspectorLayout::Checkbox("##Solid for air", &material.airSolid);
         ImGui::EndDisabled();
         ImGui::SetItemTooltip("Masked surfaces let AIR wind and mist through. Set this for surfaces that should block them "
             "(dense hedges, solid-looking panels). Applies to Masked materials only.");
@@ -2399,7 +2376,14 @@ void MaterialDetailsPanel::DrawTextureSlot(TextureSlot slot, std::optional<std::
         record = id ? m_drawRegistry->Find(*id) : nullptr;
         missing = true;
 
-        if(record && record->type == AssetType::Texture)
+        if(record && record->type == AssetType::Texture && record->missing)
+        {
+            // Assets in any folder (D4): the file is gone; the reference is kept and reconnects when it comes back.
+            display = "Missing: " + record->relativePath.stem().string();
+            description = "Missing: " + record->relativePath.generic_string() + "\nThe file is gone; the reference is kept and "
+                "reconnects when the file comes back.";
+        }
+        else if(record && record->type == AssetType::Texture)
         {
             display = record->relativePath.stem().string();
             description = record->relativePath.generic_string();
@@ -2470,11 +2454,11 @@ void MaterialDetailsPanel::DrawTextureSlot(TextureSlot slot, std::optional<std::
 
         if(missing)
         {
-            ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.3f, 1.0f), "%s", label.c_str());
+            InspectorLayout::TextColored(ImVec4(1.0f, 0.65f, 0.3f, 1.0f), "%s", label.c_str());
         }
         else
         {
-            ImGui::TextDisabled("%s", label.c_str());
+            InspectorLayout::TextDisabled("%s", label.c_str());
         }
 
         if(ImGui::IsItemHovered())
@@ -2489,7 +2473,7 @@ void MaterialDetailsPanel::DrawTextureSlot(TextureSlot slot, std::optional<std::
     {
         DismissTexturePicker();
         m_texturePicker = TexturePickerIdentity{*m_record, m_projectRoot, slot, m_texturePickerGeneration};
-        m_textureSearch.fill(0);
+        m_textureList.Reset();
         m_refreshTextureChoices = true;
         ImGui::OpenPopup("TexturePicker");
     }
@@ -2527,13 +2511,9 @@ void MaterialDetailsPanel::DrawTexturePicker(TextureSlot slot)
 
 void MaterialDetailsPanel::DismissTexturePicker()
 {
-    m_texturePickerFolder.clear();
     PruneTextureThumbnailRequests(m_texturePickerRequests, true);
     m_texturePicker.reset();
     m_texturePickerError.clear();
-
-    // Opening the picker always starts from a fresh scan.
-    m_texturePickerListing.reset();
 }
 
 void MaterialDetailsPanel::PruneTextureThumbnailRequests(std::map<std::string, TextureThumbnailRequest>& requests, bool all)
@@ -2654,238 +2634,19 @@ AssetAvailability MaterialDetailsPanel::ResolveAvailability(const AssetID& id)
     return ProjectAssetResolver::Resolve(*m_drawPaths, *m_drawRegistry, id).status;
 }
 
-bool MaterialDetailsPanel::DrawTextureTile(const AssetRecord& texture, float extent, bool selected)
-{
-    const auto identity = texture.id.ToReference();
-    const auto filename = texture.relativePath.filename().string();
-    ImGui::PushID(identity.c_str());
-    const auto start = ImGui::GetCursorScreenPos();
-    const bool pressed = ImGui::InvisibleButton("##TextureTile", ImVec2(extent, extent));
-    const bool hovered = ImGui::IsItemHovered();
-    std::string error;
-
-    if(ImGui::IsItemVisible())
-    {
-        const ImVec2 end(start.x + extent, start.y + extent);
-        auto* draw = ImGui::GetWindowDrawList();
-        draw->AddRectFilled(start, end, IM_COL32(55, 55, 55, 255));
-
-        if(!DrawTextureTileImage(texture, ImVec2(start.x + 3.0f, start.y + 3.0f), ImVec2(end.x - 3.0f, end.y - 3.0f), true,
-            &error))
-        {
-            draw->AddText(ImGui::GetFont(), ImGui::GetFontSize(), ImVec2(start.x + 6.0f, start.y + 6.0f),
-                IM_COL32(190, 190, 190, 255), "Pending / unavailable", nullptr, extent - 12.0f);
-        }
-
-        if(selected || hovered)
-        {
-            draw->AddRect(start, end, selected ? IM_COL32(110, 175, 255, 255) : IM_COL32(150, 150, 150, 255),
-                0.0f, 0, selected ? 2.0f : 1.0f);
-        }
-    }
-
-    const auto label = FilenameLabel(filename, extent);
-    ImGui::TextUnformatted(label.c_str());
-
-    if(hovered || ImGui::IsItemHovered())
-    {
-        const auto path = texture.relativePath.generic_string();
-        ImGui::SetTooltip("%s%s%s", path.c_str(), error.empty() ? "" : "\n", error.c_str());
-    }
-
-    ImGui::PopID();
-    return pressed;
-}
-
-const MaterialDetailsPanel::TexturePickerListing& MaterialDetailsPanel::GetTexturePickerListing()
-{
-    const ProjectPaths& paths = *m_drawPaths;
-    const auto now = std::chrono::steady_clock::now();
-    const bool current = m_texturePickerListing &&
-        m_texturePickerListing->texturesDirectory.native() == paths.GetTexturesDirectory().native() &&
-        m_texturePickerListing->folder.native() == m_texturePickerFolder.native() &&
-        m_texturePickerListing->choicesGeneration == m_textureChoicesGeneration &&
-        now - m_texturePickerListing->scannedAt < TexturePickerRescanInterval;
-
-    if(current)
-    {
-        return *m_texturePickerListing;
-    }
-
-    TexturePickerListing listing;
-    listing.texturesDirectory = paths.GetTexturesDirectory();
-    listing.choicesGeneration = m_textureChoicesGeneration;
-    listing.scannedAt = now;
-
-    // Only enumerate the current directory; canonical checks also exclude escaping junctions.
-    std::error_code error;
-    const auto root = std::filesystem::canonical(paths.GetTexturesDirectory(), error);
-
-    if(error)
-    {
-        listing.folder = m_texturePickerFolder;
-        m_texturePickerListing = std::move(listing);
-        return *m_texturePickerListing;
-    }
-
-    listing.texturesAvailable = true;
-    auto folder = root / m_texturePickerFolder;
-    const auto resolvedFolder = std::filesystem::canonical(folder, error);
-
-    if(error || !IsPathWithin(resolvedFolder, root))
-    {
-        m_texturePickerFolder.clear();
-        folder = root;
-    }
-
-    listing.folder = m_texturePickerFolder;
-    std::filesystem::directory_iterator entry(folder, error), end;
-
-    for(; !error && entry != end; entry.increment(error))
-    {
-        std::error_code childError;
-        const auto resolved = std::filesystem::canonical(entry->path(), childError);
-
-        if(childError || !IsPathWithin(resolved, root))
-        {
-            continue;
-        }
-
-        if(entry->is_directory(childError) && !childError)
-        {
-            listing.folders.push_back(entry->path().filename());
-        }
-    }
-
-    listing.readError = static_cast<bool>(error);
-    std::sort(listing.folders.begin(), listing.folders.end());
-    const auto shownFolder = (paths.GetTexturesDirectory() / m_texturePickerFolder).lexically_normal();
-
-    for(std::size_t index = 0; index < m_textureChoices.size(); ++index)
-    {
-        const auto& texture = m_textureChoices[index];
-
-        if(!ProjectAssetRegistry::PathsEqual((paths.GetRoot() / texture.relativePath).lexically_normal().parent_path(),
-            shownFolder))
-        {
-            continue;
-        }
-
-        std::error_code textureError;
-        const auto resolved = std::filesystem::canonical(paths.GetRoot() / texture.relativePath, textureError);
-
-        if(!textureError && IsPathWithin(resolved, root))
-        {
-            listing.textures.push_back(index);
-        }
-    }
-
-    m_texturePickerListing = std::move(listing);
-    return *m_texturePickerListing;
-}
-
-void MaterialDetailsPanel::DrawTextureGrid(TextureSlot slot)
-{
-    // The scan is drawn as it was taken; the Textures root and the folder's checks run again on every rescan.
-    const TexturePickerListing& listing = GetTexturePickerListing();
-
-    if(!listing.texturesAvailable)
-    {
-        ImGui::TextDisabled("Textures folder is unavailable.");
-        return;
-    }
-
-    ImGui::TextUnformatted((std::filesystem::path("Textures") / m_texturePickerFolder).generic_string().c_str());
-
-    if(!m_texturePickerFolder.empty() && ImGui::SmallButton("Up to parent folder"))
-    {
-        m_texturePickerFolder = m_texturePickerFolder.parent_path();
-        return;
-    }
-
-    for(const auto& child : listing.folders)
-    {
-        const auto position = ImGui::GetCursorScreenPos();
-        const float iconSize = ImGui::GetFontSize();
-        const float spacing = iconSize + ImGui::GetStyle().ItemInnerSpacing.x;
-        const auto label = m_services.icons ? "##Folder" + child.string() : "[Folder] " + child.string();
-
-        if(ImGui::Selectable(label.c_str(), false, ImGuiSelectableFlags_DontClosePopups))
-        {
-            m_texturePickerFolder /= child;
-            return;
-        }
-
-        if(m_services.icons)
-        {
-            auto* draw = ImGui::GetWindowDrawList();
-            m_services.icons->Draw(*draw, EditorIcon::Folder, position, ImVec2(iconSize, iconSize),
-                ImGui::GetColorU32(ImGuiCol_Text));
-            draw->AddText(ImVec2(position.x + spacing, position.y),
-                ImGui::GetColorU32(ImGuiCol_Text), child.string().c_str());
-        }
-    }
-
-    if(listing.readError)
-    {
-        ImGui::TextDisabled("Unable to read this folder.");
-    }
-
-    const auto* reference = GetTextureSlot(slot);
-
-    if(!reference || !ImGui::BeginTable("TextureGrid", 2, ImGuiTableFlags_SizingStretchSame))
-    {
-        return;
-    }
-
-    const std::string search = Lowercase(m_textureSearch.data());
-    size_t matches = 0;
-
-    // A chosen texture dismisses the picker, which discards the listing; the loop ends right after it.
-    for(const std::size_t index : listing.textures)
-    {
-        const auto& texture = m_textureChoices[index];
-
-        if(Lowercase(texture.relativePath.filename().string()).find(search) == std::string::npos)
-        {
-            continue;
-        }
-
-        ++matches;
-        ImGui::TableNextColumn();
-        const float extent = (std::max)(32.0f, (std::min)(120.0f, ImGui::GetContentRegionAvail().x));
-        const bool selected = *reference && **reference == texture.id.ToReference();
-
-        if(DrawTextureTile(texture, extent, selected) && ApplyTextureSelection(&texture))
-        {
-            break;
-        }
-    }
-
-    ImGui::EndTable();
-
-    if(matches == 0)
-    {
-        ImGui::TextDisabled("No matching registered textures.");
-    }
-}
-
 void MaterialDetailsPanel::DrawTexturePickerContents(TextureSlot slot)
 {
-    ImGui::TextUnformatted("Select texture");
+    InspectorLayout::TextUnformatted("Select texture");
     ImGui::SameLine();
 
-    if(ImGui::Button("Close"))
+    if(InspectorLayout::Button("Close"))
     {
         ImGui::CloseCurrentPopup();
         DismissTexturePicker();
         return;
     }
 
-    ImGui::SetNextItemWidth(-1.0f);
-    ImGui::InputTextWithHint("##Search", "Search filenames...", m_textureSearch.data(), m_textureSearch.size());
-
-    if(ImGui::SmallButton("Refresh textures"))
+    if(InspectorLayout::SmallButton("Refresh textures"))
     {
         if(m_services.thumbnails)
         {
@@ -2913,7 +2674,7 @@ void MaterialDetailsPanel::DrawTexturePickerContents(TextureSlot slot)
 
     if(!m_texturePickerError.empty())
     {
-        ImGui::TextWrapped("%s", m_texturePickerError.c_str());
+        InspectorLayout::TextLine("%s", m_texturePickerError.c_str());
     }
 
     RefreshTextureChoices();
@@ -2925,12 +2686,26 @@ void MaterialDetailsPanel::DrawTexturePickerContents(TextureSlot slot)
 
     ImGui::Separator();
 
-    if(ImGui::BeginChild("TextureList", ImVec2(0.0f, 0.0f)))
+    // Assets in any folder (D5): every registered texture wherever it lives, with its thumbnail and folder.
+    AssetPicker::Options options;
+    options.type = AssetType::Texture;
+    options.current = reference && *reference ? **reference : std::string();
+    options.thumbnailSize = 40.0f;
+    options.searchHint = "Search name or folder...";
+    options.emptyText = "No matching registered textures.";
+    options.drawThumbnail = [this](const AssetRecord& texture, ImVec2 minimum, ImVec2 maximum)
     {
-        DrawTextureGrid(slot);
+        ImGui::GetWindowDrawList()->AddRectFilled(minimum, maximum, IM_COL32(55, 55, 55, 255));
+        DrawTextureTileImage(texture, ImVec2(minimum.x + 2.0f, minimum.y + 2.0f), ImVec2(maximum.x - 2.0f, maximum.y - 2.0f), true);
+    };
+
+    if(const auto picked = m_textureList.Draw("TextureList", *m_drawRegistry, options))
+    {
+        // A chosen texture dismisses the picker (its requests are released there).
+        ApplyTextureSelection(&*picked);
+        return;
     }
 
-    ImGui::EndChild();
     PruneTextureThumbnailRequests(m_texturePickerRequests, false);
 }
 
@@ -3110,19 +2885,19 @@ void MaterialDetailsPanel::DrawConflictPopup(const ProjectPaths& paths, const Pr
     {
         if(m_record)
         {
-            ImGui::TextUnformatted(m_record->relativePath.generic_string().c_str());
+            InspectorLayout::TextUnformatted(m_record->relativePath.generic_string().c_str());
         }
 
-        ImGui::TextWrapped("%s", m_status.c_str());
+        InspectorLayout::TextLine("%s", m_status.c_str());
 
-        if(ImGui::Button("Overwrite external changes") && Save(paths, registry, true))
+        if(InspectorLayout::Button("Overwrite external changes") && Save(paths, registry, true))
         {
             ImGui::CloseCurrentPopup();
         }
 
         ImGui::SameLine();
 
-        if(ImGui::Button("Cancel"))
+        if(InspectorLayout::Button("Cancel"))
         {
             m_showConflictConfirmation = false;
             ImGui::CloseCurrentPopup();
@@ -3173,20 +2948,20 @@ MaterialDetailsPanel::LeaveDecision MaterialDetailsPanel::DrawUnsavedConfirmatio
     {
         if(m_record)
         {
-            ImGui::TextUnformatted(m_record->relativePath.generic_string().c_str());
+            InspectorLayout::TextUnformatted(m_record->relativePath.generic_string().c_str());
         }
 
-        ImGui::TextUnformatted("Material changes could not be saved. Retry, discard, or cancel?");
-        ImGui::TextWrapped("%s", m_status.c_str());
+        InspectorLayout::TextUnformatted("Material changes could not be saved. Retry, discard, or cancel?");
+        InspectorLayout::TextLine("%s", m_status.c_str());
 
-        if(ImGui::Button("Retry") && Save(paths, registry))
+        if(InspectorLayout::Button("Retry") && Save(paths, registry))
         {
             decision = LeaveDecision::Proceed;
         }
 
         ImGui::SameLine();
 
-        if(ImGui::Button("Discard"))
+        if(InspectorLayout::Button("Discard"))
         {
             Revert();
             decision = LeaveDecision::Proceed;
@@ -3194,7 +2969,7 @@ MaterialDetailsPanel::LeaveDecision MaterialDetailsPanel::DrawUnsavedConfirmatio
 
         ImGui::SameLine();
 
-        if(ImGui::Button("Cancel"))
+        if(InspectorLayout::Button("Cancel"))
         {
             m_showConflictConfirmation = false;
             decision = LeaveDecision::Cancel;
@@ -3204,7 +2979,7 @@ MaterialDetailsPanel::LeaveDecision MaterialDetailsPanel::DrawUnsavedConfirmatio
         {
             ImGui::TextWrapped("The file changed outside Engine. Overwrite replaces those external changes.");
 
-            if(ImGui::Button("Overwrite external changes") && Save(paths, registry, true))
+            if(InspectorLayout::Button("Overwrite external changes") && Save(paths, registry, true))
             {
                 decision = LeaveDecision::Proceed;
             }

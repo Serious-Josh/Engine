@@ -11,6 +11,8 @@
 
 // Project-relative content directories declared by a manifest. Format version 1 supports only
 // the standard layout that ProjectPaths implements; other values are rejected, not remapped.
+// Assets in any folder: these are only the default folders a new project gets (and where new content is suggested); assets of
+// every user type may live in any project folder, and a project opens without them.
 struct ProjectContentPaths
 {
     std::filesystem::path scenes = "Scenes";

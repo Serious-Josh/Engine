@@ -1,4 +1,5 @@
 #include "Editor/PostProcessControls.h"
+#include "Editor/InspectorLayout.h"
 
 #include "Editor/ColorInputControls.h"
 #include "Editor/SliderInput.h"
@@ -20,7 +21,7 @@ namespace
 
     bool Check(const char* label, bool& value, const char* tooltip = nullptr)
     {
-        const bool changed = ImGui::Checkbox(label, &value);
+        const bool changed = InspectorLayout::Checkbox(label, &value);
         Tooltip(tooltip);
         return changed;
     }
@@ -37,7 +38,7 @@ namespace
     bool Slider3(const char* label, std::array<float, 3>& value, float minimum, float maximum, const char* format,
         const char* tooltip = nullptr)
     {
-        ImGui::SliderFloat3(label, value.data(), minimum, maximum, format);
+        InspectorLayout::SliderFloat3(label, value.data(), minimum, maximum, format);
         const bool finished = ImGui::IsItemDeactivatedAfterEdit();
         Tooltip(tooltip);
         return finished;
@@ -47,7 +48,7 @@ namespace
     {
         char buffer[1024] = {};
         std::strncpy(buffer, value.c_str(), sizeof(buffer) - 1);
-        ImGui::InputText(label, buffer, sizeof(buffer));
+        InspectorLayout::InputText(label, buffer, sizeof(buffer));
         const bool finished = ImGui::IsItemDeactivatedAfterEdit();
         Tooltip(tooltip);
 
@@ -131,7 +132,7 @@ bool PostProcessControls::DrawGrade(PostGrade& grade, bool lutAllowed)
     finished = Slider("Vibrance", grade.vibrance, -1.0f, 1.0f, "%.2f", "Raises dull colors more than already saturated ones.") ||
         finished;
 
-    if(ImGui::TreeNode("Lift / Gamma / Gain"))
+    if(InspectorLayout::TreeNode("Lift / Gamma / Gain"))
     {
         finished = Slider3("Lift", grade.lift, -1.0f, 1.0f, "%.3f", "ASC CDL offset per channel (shadows).") || finished;
         finished = Slider3("Gamma", grade.gamma, 0.1f, 10.0f, "%.3f", "ASC CDL power per channel (midtones).") || finished;
@@ -139,7 +140,7 @@ bool PostProcessControls::DrawGrade(PostGrade& grade, bool lutAllowed)
         ImGui::TreePop();
     }
 
-    if(ImGui::TreeNode("Channel Mixer"))
+    if(InspectorLayout::TreeNode("Channel Mixer"))
     {
         finished = Slider3("Red Out", grade.mixRed, -4.0f, 4.0f, "%.2f", "Output red from input red, green and blue.") || finished;
         finished = Slider3("Green Out", grade.mixGreen, -4.0f, 4.0f, "%.2f") || finished;
@@ -157,7 +158,7 @@ bool PostProcessControls::DrawGrade(PostGrade& grade, bool lutAllowed)
         ImGui::EndDisabled();
     }
 
-    if(ImGui::SmallButton("Reset Grade"))
+    if(InspectorLayout::SmallButton("Reset Grade"))
     {
         const std::string lut = grade.lut;
         grade = PostGrade{};
@@ -186,7 +187,7 @@ bool PostProcessControls::DrawLens(CameraLens& lens)
     ImGui::PushID("Lens");
     bool finished = false;
 
-    if(ImGui::TreeNode("Sensor and Aperture"))
+    if(InspectorLayout::TreeNode("Sensor and Aperture"))
     {
         finished = Slider("Sensor Width (mm)", lens.sensorWidth, CameraLens::MinimumSensorMillimeters, CameraLens::MaximumSensorMillimeters,
             "%.1f", "Full frame is 36 x 24 mm. With the field of view it gives the focal length.") || finished;
@@ -212,7 +213,7 @@ bool PostProcessControls::DrawLens(CameraLens& lens)
         int mode = static_cast<int>(lens.focusMode);
         const char* modes[] = {"Physical Lens", "Artist Ranges"};
 
-        if(ImGui::Combo("Focus Mode", &mode, modes, 2))
+        if(InspectorLayout::Combo("Focus Mode", &mode, modes, 2))
         {
             lens.focusMode = static_cast<LensFocusMode>(mode);
             finished = true;
@@ -256,7 +257,7 @@ bool PostProcessControls::DrawLens(CameraLens& lens)
         int style = static_cast<int>(lens.motionBlurStyle);
         const char* styles[] = {"True Shutter", "Trail"};
 
-        if(ImGui::Combo("Style", &style, styles, 2))
+        if(InspectorLayout::Combo("Style", &style, styles, 2))
         {
             lens.motionBlurStyle = static_cast<MotionBlurStyle>(style);
             finished = true;
@@ -336,7 +337,7 @@ bool PostProcessControls::DrawVolume(PostVolumeComponent& volume)
     int shape = static_cast<int>(volume.shape);
     const char* shapes[] = {"Box", "Sphere"};
 
-    if(ImGui::Combo("Shape", &shape, shapes, 2))
+    if(InspectorLayout::Combo("Shape", &shape, shapes, 2))
     {
         volume.shape = static_cast<PostVolumeShape>(shape);
         finished = true;
@@ -346,14 +347,14 @@ bool PostProcessControls::DrawVolume(PostVolumeComponent& volume)
     finished = Slider("Blend Distance (m)", volume.blendDistance, 0.0f, PostVolumeComponent::MaximumBlendDistance, "%.2f",
         "Outside the shape, its influence fades out over this distance.", ImGuiSliderFlags_Logarithmic) || finished;
     int priority = volume.priority;
-    ImGui::InputInt("Priority", &priority, 0, 0);
+    InspectorLayout::InputInt("Priority", &priority, 0, 0);
     volume.priority = priority;
     finished = ImGui::IsItemDeactivatedAfterEdit() || finished;
     Tooltip("Higher priority volumes apply over lower ones.");
     finished = Slider("Weight", volume.weight, 0.0f, 1.0f, "%.2f") || finished;
 
     ImGui::SeparatorText("Overrides");
-    ImGui::TextDisabled("Each checked group replaces the look outside the volume.");
+    InspectorLayout::TextDisabled("Each checked group replaces the look outside the volume.");
     PostLook& look = volume.look;
 
     finished = Check("Override Bloom", volume.overrideBloom) || finished;

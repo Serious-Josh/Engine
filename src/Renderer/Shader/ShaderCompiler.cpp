@@ -116,15 +116,17 @@ namespace
             {"ENGINE_PTS_DIAG", L"PTS_DIAG=10", "10"}, {"ENGINE_PTS_DIAG", L"PTS_DIAG=11", "11"},
             {"ENGINE_PTS_DIAG", L"PTS_DIAG=12", "12"}, {"ENGINE_PTS_DIAG", L"PTS_DIAG=13", "13"},
             {"ENGINE_PTS_DIAG", L"PTS_DIAG=15", "15"},
-            // Default-path check (exact, off by default): ENGINE_PTS_LPREFETCH=1 software-pipelines the light walks' cheap scans.
-            {"ENGINE_PTS_LPREFETCH", L"PTS_LIGHT_PREFETCH=1", "1"},
+            // Default-path in-run exactness checks (S0 driver PTSCHECK line): ENGINE_PTS_CHECK=<n> compiles check n.
+            {"ENGINE_PTS_CHECK", L"PTS_CHECK=1", "1"}, {"ENGINE_PTS_CHECK", L"PTS_CHECK=2", "2"},
+            {"ENGINE_PTS_CHECK", L"PTS_CHECK=3", "3"}, {"ENGINE_PTS_CHECK", L"PTS_CHECK=4", "4"},
+            // Default path (exact, on): the ReSTIR DI list walk loads its records by scene-table index, alongside the
+            // table -> local index map; ENGINE_PTS_DITABLE=0 loads them after it (RTXDI's local records), as before.
+            {"ENGINE_PTS_DITABLE", L"PTS_DI_TABLE_RECORD=0", "0"},
             // Phase B (near-identical, off by default): ENGINE_PTS_DIOMM2=1 forces two-state micromaps on the ReSTIR DI
             // library's rays (direct shadows, hybrid GI), as the ReSTIR PT rays already do.
             {"ENGINE_PTS_DIOMM2", L"PTS_DI_OMM2=1", "1"},
             // Phase B: ENGINE_PTS_X2NEE2=1 halves the light candidates at x2 and later vertices.
             {"ENGINE_PTS_X2NEE2", L"PTS_X2NEE2=1", "1"},
-            // Phase B: ENGINE_PTS_X2SHARC=1 ends cosine-lobe paths at x2 in the cache (SHARC) where it holds an entry.
-            {"ENGINE_PTS_X2SHARC", L"PTS_X2SHARC=1", "1"},
             // Phase B: ENGINE_PTS_LEAFX2=1 shades translucent sheets past x1 as opaque (albedo kept).
             {"ENGINE_PTS_LEAFX2", L"PTS_LEAFX2=1", "1"},
         };
@@ -138,6 +140,14 @@ namespace
                 arguments.push_back(L"-D");
                 arguments.push_back(entry.define);
             }
+        }
+
+        // Phase B, on by default (Josh, 2026-12-24): cosine-lobe paths end at x2 in the cache (SHARC) where it holds an
+        // entry; ENGINE_PTS_X2SHARC=0 traces past x2 as before.
+        if(const char* value = DevelopmentSwitch("ENGINE_PTS_X2SHARC"); value == nullptr || std::string(value) != "0")
+        {
+            arguments.push_back(L"-D");
+            arguments.push_back(L"PTS_X2SHARC=1");
         }
 
         // DIOMM2 uses bit 10 (NVAPI_RAY_FLAG_FORCE_OMM_2_STATE_EX), which DXC would read as DXR 1.2's flag (see M6 below).

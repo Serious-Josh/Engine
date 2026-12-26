@@ -104,6 +104,19 @@ inline const char* LightTypeName(LightType type)
 //   (radians from the panel normal, pi/2 = no effect) and barnDoorLengths (m, 0 = no effect) are four opaque flaps on a
 //   Rectangle's edges (AreaLightFlap order); they block light, so they lower the emitted flux. areaSourceTexture is a
 //   project-relative HDR or LDR image over the panel (AL6), normalized by its average luminance so the flux is unchanged.
+// - Celestial body (custom sky SK-1/SK-2, 2026-12-26), Directional (the scene sun and the moon): how the disk looks and the sun's
+//   glow. surfaceTexture is a project-relative HDR or LDR image mapped onto the visible disk (its square is the disk; outside the
+//   inscribed circle is ignored), divided by its mean luminance over the disk, so the disk's irradiance never changes (lighting
+//   keeps the uniform disk). limbDarkening is Eddington's u (0 flat, 0.6 the Sun and the default, 1 dark edge), normalized the
+//   same way. surfaceRotation (radians) turns the texture about the disk's centre and surfaceSpin (radians per second, the sky
+//   clock) keeps turning it. flipbookColumns x flipbookRows cells at flipbookFramesPerSecond animate it (1 x 1: no flipbook).
+//   The moon shows limb darkening only with a surface texture (its untextured disk stays flat, as before).
+//   Glow (the sun only, with a physically based sky): glowIntensity is the share of the light's illuminance the glow adds
+//   around the disk (0 off; extra light, the light's own illuminance is unchanged), glowRadius (radians) how far beyond the
+//   disk's edge it reaches, glowFalloff the profile's exponent ((1 - t / radius)^falloff), glowTexture an optional image over
+//   the glow (its square spans the glow's outer circle), divided by its weighted mean. The glow lights the scene through the
+//   sky's environment and shows around the disk. angularRadius is at most MaximumAngularRadius (20 degrees).
+//   Every field is written only when not the default, so older scenes are unchanged.
 struct LightComponent
 {
     static constexpr float MaximumColorChannel = 1.0f;
@@ -121,6 +134,17 @@ struct LightComponent
     static constexpr float MaximumAreaSpread = 3.14159265359f; // 180 degrees: no effect.
     static constexpr float MaximumBarnDoorAngle = 1.57079632679f; // 90 degrees: no effect.
     static constexpr float MaximumBarnDoorLength = 10.0f;
+    // Custom sky CK6: the sky's disk-averaged bake covers suns up to 20 degrees in radius.
+    static constexpr float MaximumAngularRadius = 0.34906585040f;
+    static constexpr float DefaultLimbDarkening = 0.6f;
+    static constexpr float MaximumSurfaceSpin = 6.28318530718f;
+    static constexpr std::uint32_t MaximumFlipbookCells = 16;
+    static constexpr float MaximumFlipbookFramesPerSecond = 120.0f;
+    static constexpr float MaximumGlowRadius = 0.78539816340f; // 45 degrees.
+    static constexpr float MinimumGlowFalloff = 0.25f;
+    static constexpr float MaximumGlowFalloff = 16.0f;
+    static constexpr float DefaultGlowRadius = 0.08726646259f; // 5 degrees.
+    static constexpr float DefaultGlowFalloff = 3.0f;
 
     bool enabled = true;
     LightType type = LightType::Point;
@@ -148,6 +172,27 @@ struct LightComponent
         MaximumBarnDoorAngle, MaximumBarnDoorAngle, MaximumBarnDoorAngle, MaximumBarnDoorAngle};
     std::array<float, AreaLightFlapCount> barnDoorLengths{0.2f, 0.2f, 0.2f, 0.2f};
     std::string areaSourceTexture;
+    // Celestial body (custom sky SK-1/SK-2; Directional only; every field is kept for every type).
+    std::string surfaceTexture;
+    float limbDarkening = DefaultLimbDarkening;
+    float surfaceRotation = 0.0f;
+    float surfaceSpin = 0.0f;
+    std::uint32_t flipbookColumns = 1;
+    std::uint32_t flipbookRows = 1;
+    float flipbookFramesPerSecond = 0.0f;
+    float glowIntensity = 0.0f;
+    float glowRadius = DefaultGlowRadius;
+    float glowFalloff = DefaultGlowFalloff;
+    std::string glowTexture;
+
+    bool SameCelestialBody(const LightComponent& other) const
+    {
+        return surfaceTexture == other.surfaceTexture && limbDarkening == other.limbDarkening &&
+            surfaceRotation == other.surfaceRotation && surfaceSpin == other.surfaceSpin &&
+            flipbookColumns == other.flipbookColumns && flipbookRows == other.flipbookRows &&
+            flipbookFramesPerSecond == other.flipbookFramesPerSecond && glowIntensity == other.glowIntensity &&
+            glowRadius == other.glowRadius && glowFalloff == other.glowFalloff && glowTexture == other.glowTexture;
+    }
 
     bool operator==(const LightComponent& other) const
     {
@@ -160,7 +205,8 @@ struct LightComponent
             outerConeAngle == other.outerConeAngle && areaShape == other.areaShape && areaWidth == other.areaWidth &&
             areaHeight == other.areaHeight && areaDiameter == other.areaDiameter && areaTwoSided == other.areaTwoSided &&
             areaSpread == other.areaSpread && barnDoorAngles == other.barnDoorAngles &&
-            barnDoorLengths == other.barnDoorLengths && areaSourceTexture == other.areaSourceTexture;
+            barnDoorLengths == other.barnDoorLengths && areaSourceTexture == other.areaSourceTexture &&
+            SameCelestialBody(other);
     }
 
     // Area lights: the emitting area of one face (m^2).
@@ -208,7 +254,10 @@ inline bool ValidateLightComponent(const LightComponent& light, std::string* err
         std::isfinite(light.color.z) && std::isfinite(light.intensity) && std::isfinite(light.range) &&
         std::isfinite(light.innerConeAngle) && std::isfinite(light.outerConeAngle) && std::isfinite(light.angularRadius) &&
         std::isfinite(light.sourceRadius) && std::isfinite(light.areaWidth) && std::isfinite(light.areaHeight) &&
-        std::isfinite(light.areaDiameter) && std::isfinite(light.areaSpread);
+        std::isfinite(light.areaDiameter) && std::isfinite(light.areaSpread) && std::isfinite(light.limbDarkening) &&
+        std::isfinite(light.surfaceRotation) && std::isfinite(light.surfaceSpin) &&
+        std::isfinite(light.flipbookFramesPerSecond) && std::isfinite(light.glowIntensity) &&
+        std::isfinite(light.glowRadius) && std::isfinite(light.glowFalloff);
     bool barnDoorsValid = true;
 
     for(std::uint32_t flap = 0; flap < AreaLightFlapCount; ++flap)
@@ -251,9 +300,39 @@ inline bool ValidateLightComponent(const LightComponent& light, std::string* err
     {
         reason = "Light intensity (lumens, or lux for Directional) must be between 0 and 10^10.";
     }
-    else if(light.angularRadius < 0.0f)
+    else if(light.angularRadius < 0.0f || light.angularRadius > LightComponent::MaximumAngularRadius)
     {
-        reason = "Angular radius must be nonnegative.";
+        reason = "Angular radius must be between 0 and 20 degrees.";
+    }
+    else if(light.limbDarkening < 0.0f || light.limbDarkening > 1.0f)
+    {
+        reason = "Limb darkening must be between 0 and 1.";
+    }
+    else if(std::abs(light.surfaceSpin) > LightComponent::MaximumSurfaceSpin)
+    {
+        reason = "Surface spin must be between -360 and 360 degrees per second.";
+    }
+    else if(light.flipbookColumns < 1 || light.flipbookColumns > LightComponent::MaximumFlipbookCells ||
+        light.flipbookRows < 1 || light.flipbookRows > LightComponent::MaximumFlipbookCells)
+    {
+        reason = "Flipbook rows and columns must be between 1 and 16.";
+    }
+    else if(light.flipbookFramesPerSecond < 0.0f ||
+        light.flipbookFramesPerSecond > LightComponent::MaximumFlipbookFramesPerSecond)
+    {
+        reason = "Flipbook frames per second must be between 0 and 120.";
+    }
+    else if(light.glowIntensity < 0.0f || light.glowIntensity > 1.0f)
+    {
+        reason = "Glow intensity must be between 0 and 1.";
+    }
+    else if(light.glowRadius <= 0.0f || light.glowRadius > LightComponent::MaximumGlowRadius)
+    {
+        reason = "Glow radius must be above 0 and at most 45 degrees.";
+    }
+    else if(light.glowFalloff < LightComponent::MinimumGlowFalloff || light.glowFalloff > LightComponent::MaximumGlowFalloff)
+    {
+        reason = "Glow falloff must be between 0.25 and 16.";
     }
     else if(light.sourceRadius < 0.0f || light.sourceRadius > LightComponent::MaximumSourceRadius)
     {

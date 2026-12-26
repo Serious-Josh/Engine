@@ -28,6 +28,36 @@ namespace
         MoveFileExW(sourceSidecar.c_str(), destinationSidecar.c_str(), 0);
     }
 
+    // Assets in any folder: a moved mesh's coarser level files ("<stem>_LOD1<ext>", ... named as ModelImporter::LevelFile
+    // names them) go with it, so the mesh keeps its levels in its new folder. Best effort, like the sidecar.
+    void CarryMeshLevelFiles(const std::filesystem::path& source, const std::filesystem::path& destination)
+    {
+        const auto levelFile = [](const std::filesystem::path& path, unsigned int level)
+        {
+            auto stem = path.stem().wstring();
+            constexpr std::wstring_view LevelZero = L"_LOD0";
+
+            if(stem.size() > LevelZero.size() && _wcsicmp(stem.c_str() + stem.size() - LevelZero.size(), LevelZero.data()) == 0)
+            {
+                stem.resize(stem.size() - LevelZero.size());
+            }
+
+            return path.parent_path() / (stem + L"_LOD" + std::to_wstring(level) + path.extension().wstring());
+        };
+
+        for(unsigned int level = 1; level <= 16; ++level)
+        {
+            const auto from = levelFile(source, level);
+
+            if(GetFileAttributesW(from.c_str()) == INVALID_FILE_ATTRIBUTES)
+            {
+                break;
+            }
+
+            MoveFileExW(from.c_str(), levelFile(destination, level).c_str(), 0);
+        }
+    }
+
     std::filesystem::path Filename(std::string_view stem, const std::filesystem::path& extension)
     {
         if(stem.empty() || stem.size() > 1024 || stem.find("..") != std::string_view::npos)
@@ -121,6 +151,9 @@ static bool ChangeFileLocation(
     std::filesystem::path stagedPath;
     bool renamed = false;
     std::filesystem::path currentPath;
+    std::filesystem::path sourceMeta;
+    std::filesystem::path destinationMeta;
+    bool metaMoved = false;
     const auto requested = target;
     error.clear();
     renamedPath.clear();
@@ -129,13 +162,9 @@ static bool ChangeFileLocation(
     {
         const auto root = std::filesystem::canonical(paths.GetRoot());
         original = std::filesystem::absolute(requested).lexically_normal();
-        const auto* script = registry.FindByPath(original.lexically_relative(root));
-
-        if(_wcsicmp(original.extension().c_str(), L".as") == 0 || (script && script->type == AssetType::Script))
-        {
-            throw std::runtime_error("Script rename/move is deferred until dependency-aware file management.");
-        }
-
+        // Assets in any folder follow-up: scripts rename and move like other assets. Objects reference a script by GUID and
+        // its section name is its project-relative path, so the registry path update is all a rename needs; hot reload
+        // sees the file rename on the project watcher, exactly as for a rename in Explorer.
         const auto* bank = registry.FindByPath(original.lexically_relative(root));
 
         if(_wcsicmp(original.extension().c_str(), L".bank") == 0 || (bank && bank->type == AssetType::AudioBank))
@@ -184,9 +213,16 @@ static bool ChangeFileLocation(
         }
         const auto* sourceRecord = registry.FindByPath(relative);
         if(moving && (!sourceRecord || sourceRecord->id != *expectedID ||
-            !ValidateAssetRecord(AssetRecord{*expectedID, sourceRecord->type, destinationRelative})))
+            !ValidateAssetRecord(AssetRecord{*expectedID, sourceRecord->type, destinationRelative,
+                sourceRecord->meshImportUnits})))
         {
-            throw std::runtime_error("Asset changed or destination is unsupported: materials must remain in Materials and meshes in Meshes.");
+            throw std::runtime_error("Asset changed or the destination is not a valid path for it.");
+        }
+
+        if(moving && IsReservedAssetFolder(destinationRelative))
+        {
+            throw std::runtime_error("Assets cannot be moved into a folder the Engine generates (Cache, .engine, "
+                "Content/Audio/Probes, Content/Voxels).");
         }
 
         // Pin every ancestor: no junction traversal or rename races during the transaction.
@@ -301,6 +337,20 @@ static bool ChangeFileLocation(
 
             currentPath = destination;
 
+            // The asset's .meta moves before the registry is saved: saving writes the .meta of every record whose path
+            // changed, and with the old sidecar still in place it wrote a fresh one at the destination (identity only, so a
+            // texture lost its import settings) and left the old one behind. A .meta already at the destination is kept.
+            sourceMeta = original;
+            sourceMeta += L".meta";
+            destinationMeta = destination;
+            destinationMeta += L".meta";
+
+            if(GetFileAttributesW(sourceMeta.c_str()) != INVALID_FILE_ATTRIBUTES &&
+                (caseOnly || GetFileAttributesW(destinationMeta.c_str()) == INVALID_FILE_ATTRIBUTES))
+            {
+                metaMoved = MoveFileExW(sourceMeta.c_str(), destinationMeta.c_str(), 0) != FALSE;
+            }
+
             if(registered && !AssetRegistrySerializer::SaveToFile(candidate, paths.GetAssetRegistryPath(), &error))
             {
                 throw std::runtime_error("Cannot persist renamed asset: " + error);
@@ -316,6 +366,11 @@ static bool ChangeFileLocation(
     {
         error = exception.what();
         renamedPath.clear();
+
+        if(metaMoved)
+        {
+            MoveFileExW(destinationMeta.c_str(), sourceMeta.c_str(), 0);
+        }
 
         if(file != INVALID_HANDLE_VALUE)
         {
@@ -360,6 +415,11 @@ bool ProjectAssetRename::MoveAssetFile(const ProjectPaths& paths, ProjectAssetRe
     if(moved)
     {
         CarryTextureImportSidecar(source, movedPath);
+
+        if(const auto* record = registry.Find(id); record && record->type == AssetType::Mesh)
+        {
+            CarryMeshLevelFiles(source, movedPath);
+        }
     }
 
     return moved;

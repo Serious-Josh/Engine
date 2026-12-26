@@ -2,6 +2,7 @@
 // per history entry, validated as a whole (never clamped), numeric fields committed when their edit transaction completes.
 
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/InspectorNumericDrag.h"
 #include "DemoContent/FileBackedDemoScene.h"
 
@@ -314,7 +315,7 @@ bool Editor::CommitObjectMistEmitter(IDemoScene& scene, const SceneObjectMetadat
     }
 }
 
-void Editor::DrawObjectMistEmitterControls(IDemoScene& scene)
+void Editor::DrawObjectMistEmitterControls(IDemoScene& scene, const ProjectAssetRegistry& registry)
 {
     ValidateMistEmitterManagementPopup(scene);
     auto* owner = dynamic_cast<FileBackedDemoScene*>(&scene);
@@ -369,11 +370,11 @@ void Editor::DrawObjectMistEmitterControls(IDemoScene& scene)
     ImGui::PushID(selection->objectID.c_str());
     ImGui::PushID("MistEmitter");
     ImGui::Separator();
-    ImGui::TextUnformatted("Mist Emitter");
+    InspectorLayout::TextUnformatted("Mist Emitter");
     ImGui::SameLine();
     ImGui::BeginDisabled(blocked);
 
-    if(ImGui::SmallButton("..."))
+    if(InspectorLayout::SmallButton("..."))
     {
         m_mistEmitterManagementPopup = ComponentPopupTarget{*m_historySession, *selection, m_historyEpoch, ImGui::GetID("MistEmitterManagement")};
         ImGui::OpenPopup("MistEmitterManagement");
@@ -421,7 +422,7 @@ void Editor::DrawObjectMistEmitterControls(IDemoScene& scene)
     const MistEmitterComponent emitter = *object.mistEmitter;
     bool enabled = emitter.enabled;
 
-    if(ImGui::Checkbox("Enabled", &enabled) && !blocked)
+    if(InspectorLayout::Checkbox("Enabled", &enabled) && !blocked)
     {
         auto edited = emitter;
         edited.enabled = enabled;
@@ -433,11 +434,42 @@ void Editor::DrawObjectMistEmitterControls(IDemoScene& scene)
     const char* modeNames[] = {"Legacy", "Point", "Volume"};
     int modeIndex = static_cast<int>(emitter.mode);
 
-    if(ImGui::Combo("Mode", &modeIndex, modeNames, IM_ARRAYSIZE(modeNames)) && !blocked && modeIndex != static_cast<int>(emitter.mode))
+    if(InspectorLayout::Combo("Mode", &modeIndex, modeNames, IM_ARRAYSIZE(modeNames)) && !blocked && modeIndex != static_cast<int>(emitter.mode))
     {
         auto edited = emitter;
         edited.mode = static_cast<MistEmitterMode>(modeIndex);
         CommitObjectMistEmitter(scene, *selection, object.mistEmitter, edited);
+    }
+
+    // AIR humidity H2 (decision HD5 a): what it emits. None: the color's mist, as before. A water substance: water in the chosen phase,
+    // into the air's humidity; any other substance: mist in the substance's color.
+    {
+        std::string substance = emitter.substance;
+
+        if(DrawSubstanceCombo("Substance", registry, substance) && !blocked && substance != emitter.substance)
+        {
+            auto edited = emitter;
+            edited.substance = substance;
+            CommitObjectMistEmitter(scene, *selection, object.mistEmitter, edited);
+        }
+
+        if(!emitter.substance.empty())
+        {
+            const char* waterNames[] = {"Vapor", "Liquid"};
+            int waterIndex = static_cast<int>(emitter.water);
+
+            if(InspectorLayout::Combo("Water phase", &waterIndex, waterNames, IM_ARRAYSIZE(waterNames)) && !blocked &&
+                waterIndex != static_cast<int>(emitter.water))
+            {
+                auto edited = emitter;
+                edited.water = static_cast<MistEmitterWater>(waterIndex);
+                CommitObjectMistEmitter(scene, *selection, object.mistEmitter, edited);
+            }
+
+            ImGui::TextWrapped("A water substance emits water: Vapor stays invisible until it cools to saturation, Liquid is "
+                "fog at once and evaporates in drier air. Its rates are grams of water (Legacy rate and Point emission rate in g/s, "
+                "Volume target in g/m3). Other substances emit mist in their color.");
+        }
     }
 
     const bool point = emitter.mode == MistEmitterMode::Point;
@@ -445,7 +477,7 @@ void Editor::DrawObjectMistEmitterControls(IDemoScene& scene)
     const char* shapeNames[] = {"Sphere", "Box"};
     int shapeIndex = static_cast<int>(emitter.shape);
 
-    if(!point && !volume && ImGui::Combo("Shape", &shapeIndex, shapeNames, IM_ARRAYSIZE(shapeNames)) && !blocked &&
+    if(!point && !volume && InspectorLayout::Combo("Shape", &shapeIndex, shapeNames, IM_ARRAYSIZE(shapeNames)) && !blocked &&
         shapeIndex != static_cast<int>(emitter.shape))
     {
         auto edited = emitter;
@@ -507,7 +539,7 @@ void Editor::DrawObjectMistEmitterControls(IDemoScene& scene)
 
         if(emitter.radius < MistEmitterComponent::MinimumPointFootprint)
         {
-            ImGui::TextDisabled("Radii below 0.25 m deposit over a 0.25 m footprint (half an air cell).");
+            InspectorLayout::TextDisabled("Radii below 0.25 m deposit over a 0.25 m footprint (half an air cell).");
         }
 
         // AIR.4F.2d.4 Stage 1: a jet needs the projection to carry its air (and mist) beyond the nozzle. Read from the displayed setting
@@ -532,7 +564,7 @@ void Editor::DrawObjectMistEmitterControls(IDemoScene& scene)
 
         if(status == m_mistEmitterStatus.end())
         {
-            ImGui::TextDisabled("Emission check: needs Simulate air, the emitter in the air window, and at most 32 emitters.");
+            InspectorLayout::TextDisabled("Emission check: needs Simulate air, the emitter in the air window, and at most 32 emitters.");
         }
         else if(volume)
         {
@@ -545,7 +577,7 @@ void Editor::DrawObjectMistEmitterControls(IDemoScene& scene)
             }
             else
             {
-                ImGui::TextDisabled("Maintaining mist in %u fluid pieces.", status->second.pieces);
+                InspectorLayout::TextDisabled("Maintaining mist in %u fluid pieces.", status->second.pieces);
             }
         }
         else
@@ -556,12 +588,12 @@ void Editor::DrawObjectMistEmitterControls(IDemoScene& scene)
             if(warning)
             {
                 ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.7f, 0.25f, 1.0f));
-                ImGui::TextWrapped("%s", text.c_str());
+                InspectorLayout::TextLine("%s", text.c_str());
                 ImGui::PopStyleColor();
             }
             else
             {
-                ImGui::TextDisabled("%s", text.c_str());
+                InspectorLayout::TextDisabled("%s", text.c_str());
             }
 
             // AIR.4F.2b: a jet without a motor slot is reported, never dropped silently.
@@ -577,7 +609,7 @@ void Editor::DrawObjectMistEmitterControls(IDemoScene& scene)
 
     if(!m_mistEmitterEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_mistEmitterEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_mistEmitterEditStatus.c_str());
     }
 
     ImGui::PopID();

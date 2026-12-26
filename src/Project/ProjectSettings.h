@@ -367,6 +367,21 @@ struct DisplayRenderingSettings
     bool operator==(const DisplayRenderingSettings&) const = default;
 };
 
+// MP6 feedback 2 (Josh, Project Settings, Matter): the global particle pool every Matter Volume reserves its cap from. Serialized as
+// rendering.matter; an older file keeps 262,144. MatterGpu::MinimumPoolCapacity, MaximumPoolCapacity, PoolCapacity and
+// BytesPerParticle mirror these.
+struct MatterRenderingSettings
+{
+    static constexpr std::uint32_t MinimumPoolCapacity = 65536;
+    static constexpr std::uint32_t MaximumPoolCapacity = 1048576;
+    static constexpr std::uint32_t DefaultPoolCapacity = 262144;
+    static constexpr std::uint32_t BytesPerParticle = 84;
+
+    std::uint32_t poolCapacity = DefaultPoolCapacity;
+
+    bool operator==(const MatterRenderingSettings&) const = default;
+};
+
 struct RenderingSettings
 {
     ProjectLightingMode lightingMode = ProjectLightingMode::Legacy;
@@ -390,6 +405,8 @@ struct RenderingSettings
     // Post processing (rendering.postProcessing): the project's base look and the quality of the post passes. Every effect off
     // by default (Josh, 2026-12-22); an older file has no group and keeps them off.
     PostProcessingRenderingSettings postProcessing;
+    // MP6 feedback 2: Matter's particle pool (Project Settings, Matter).
+    MatterRenderingSettings matter;
 
     bool operator==(const RenderingSettings&) const = default;
 };

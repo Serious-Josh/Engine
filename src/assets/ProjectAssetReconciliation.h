@@ -20,7 +20,8 @@ namespace ProjectAssetReconciliation
         std::vector<std::string> skipped;
     };
 
-    // Project-load only: recover first, then load/validate the registry, then reconcile.
+    // Project-load only: recover first, then load/validate the registry, then reconcile. Assets in any folder (D4): missing
+    // assets are only counted (missingDetected); registrationsRemoved and the reference counts stay 0 (kept for callers).
     bool Run(
         const ProjectPaths& paths,
         ProjectAssetRegistry& registry,

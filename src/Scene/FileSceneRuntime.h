@@ -20,6 +20,7 @@
 #include "Ecs/EntityRef.h"
 #include "Scene/SceneTransformSystem.h"
 #include "Renderer/Decals/DecalScene.h"
+#include "Renderer/Matter/MatterFrame.h"
 #include "Scene/DecalComponent.h"
 #include "Scene/Accumulation/AccumulationBricks.h"
 #include "Scene/Accumulation/PaintCanvas.h"
@@ -356,6 +357,24 @@ public:
         ++m_decalMaterialRevision;
     }
 
+    // Matter MP0 (SceneMatterCapture.cpp): the frame's particle volumes and emitters for Renderer::SetSceneMatter, of the levels
+    // shown, at their presented worlds, with the substance rows the emitters name (loaded on first use; a substance that fails is
+    // logged once and its emitters emit nothing). An emitter belongs to the volume on its own object or its nearest ancestor's,
+    // else to the smallest enabled volume containing it; one outside every volume emits nothing and is listed in
+    // GetMatterOrphanEmitters. Cost follows the Matter components in the shown levels. Owner thread only.
+    void CaptureMatter(MatterFrameInput& frame, FileSceneAssetCatalog& catalog, const std::filesystem::path& projectRoot,
+        const ProjectAssetRegistry& registry) const;
+    // The runtime ids of the enabled emitters the last CaptureMatter found outside every volume (sorted).
+    const std::vector<std::string>& GetMatterOrphanEmitters() const noexcept
+    {
+        return m_matterOrphanEmitters;
+    }
+    // A .substance changed on disk, or the working color space: every substance reloads at the next capture.
+    void InvalidateSubstances() noexcept
+    {
+        ++m_substanceRevision;
+    }
+
     // Decal phase P3 (DC9, SceneRuntimeDecals.cpp): decals a running game spawns (impacts, splats, footprints). A fixed ring of
     // RuntimeDecalCapacity slots, oldest first: when it is full the oldest fade out to make room. Each decal belongs to the Local
     // Level it landed in: it shows while that level is drawn and leaves when the level unloads. The renderer gets only the
@@ -459,6 +478,11 @@ public:
     // Play: the bricks as they were at the start come back at the end.
     void BeginAccumulationSession();
     void EndAccumulationSession();
+    // Matter MP4: a session is running (Play, or a packaged game): particles may change the accumulation and the paint.
+    bool HasAccumulationSession() const noexcept
+    {
+        return m_accumulation.session.has_value();
+    }
 
     // LIGHT.1: appends one wireframe set per Light (selected Lights last) to an overlay that is
     // empty or already captured for this scene and renderer, like CaptureEditorCameraFrusta.
@@ -682,6 +706,19 @@ public:
     // Decal phase P3: the level's decals are in the decal set (the last decal capture saw the level's objects) and none waits
     // for its decal material's textures. Part of the reveal gate.
     bool AreLevelDecalsReady(std::size_t levelRow) const;
+    // Matter MP6 (design 12.2): the level's Matter is ready to reveal: the substances its volumes and emitters name are loaded and
+    // their sprite atlases resident (an unrevealed level's Matter does not run; CaptureMatter prepares it). True when Matter has not
+    // captured (it is off).
+    bool IsLevelMatterReady(std::size_t levelRow) const;
+    // Matter MP6 (design 12.2, Save State): a substance row's reference (empty: none, such as a glint row) and a loaded reference's
+    // row (nullopt: not loaded by a capture yet), of the last capture's library.
+    std::string MatterSubstanceReference(std::uint32_t row) const;
+    std::optional<std::uint32_t> MatterSubstanceRowOf(std::string_view reference) const;
+    // A script's burst names a substance no capture loaded yet: the next capture loads it.
+    void RequestMatterSubstance(const std::string& reference) const
+    {
+        m_matterRequestedSubstances.insert(reference);
+    }
     // The level's references as its registry entities hold them now (the manifest audit's recount).
     LevelManifest CountLevelReferences(std::size_t levelRow) const;
     bool CancelLevelCommit(Renderer& renderer, std::string& error,
@@ -838,6 +875,9 @@ public:
         const SceneEcs::ComponentValue& replacement, std::string* errorMessage = nullptr);
     bool SetObjectDecal(const SceneObjectMetadata& selection, const std::optional<DecalComponent>& expected,
         const std::optional<DecalComponent>& replacement, std::string* errorMessage = nullptr);
+    // Matter MP0: `expected` and `replacement` hold the same component, a Matter Volume or a Matter Emitter.
+    bool SetObjectMatter(const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& expected,
+        const SceneEcs::ComponentValue& replacement, std::string* errorMessage = nullptr);
     bool SetObjectPostVolume(const SceneObjectMetadata& selection, const std::optional<PostVolumeComponent>& expected,
         const std::optional<PostVolumeComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectThreadSet(const SceneObjectMetadata& selection,
@@ -1871,6 +1911,41 @@ private:
     };
     mutable std::optional<MotionBlurExclusionCache> m_motionBlurExclusionCache;
     mutable DecalMaterialLibrary m_decalMaterialLibrary;
+    // Matter MP0: the substances the emitters name (row = the particles' substance index, at most 256), by reference.
+    struct SubstanceLibrary
+    {
+        std::uint64_t revision = 0;
+        std::map<std::string, std::uint32_t, std::less<>> rowByReference;
+        std::vector<MatterSubstanceGpu> rows;
+        std::set<std::string, std::less<>> failed;
+        // MP2: rows whose sprite atlas is not resident yet (row, texture reference), the resident atlases and their leases.
+        std::vector<std::pair<std::uint32_t, std::string>> pendingSprites;
+        std::vector<Texture*> spriteTextures;
+        std::unordered_map<const Texture*, Texture::Dependency> leaseByTexture;
+        // MP4: each row's impact mark (decal material, size, lifetime; Engine registers its template).
+        std::vector<MatterSubstanceMark> marks;
+    };
+    mutable SubstanceLibrary m_substanceLibrary;
+    // AIR humidity H2: what each Mist Emitter substance is, resolved by CaptureMatter (where substances load) and read by
+    // CaptureMistEmitters: water (Matter's droplets) and the fold color (working space) other substances' mist takes.
+    struct MistSubstanceKind
+    {
+        bool water = false;
+        float color[3] = {1.0f, 1.0f, 1.0f};
+    };
+    mutable std::map<std::string, MistSubstanceKind, std::less<>> m_mistSubstanceKinds;
+    std::uint64_t m_substanceRevision = 0;
+    mutable std::vector<std::string> m_matterOrphanEmitters;
+    // MP6 (design 12.2): the rows each unrevealed level's Matter names (its reveal waits on their sprites), from the last capture.
+    mutable std::unordered_map<std::size_t, std::vector<std::uint32_t>> m_matterUnrevealedRows;
+    mutable bool m_matterCaptured = false;
+    mutable std::set<std::string, std::less<>> m_matterRequestedSubstances;
+    // The level row an object belongs to (0: none or the scene's own), and whether that level is revealed.
+    std::size_t MatterLevelRow(std::string_view id) const;
+    bool MatterLevelRevealed(std::size_t row) const;
+    // The substance row for `reference`, loading it on first use; false: it cannot be used (logged once).
+    bool ResolveSubstance(std::string_view reference, FileSceneAssetCatalog& catalog, const std::filesystem::path& projectRoot,
+        const ProjectAssetRegistry& registry, std::uint32_t& row) const;
     // Rows the next capture hands over (added or reloaded since the last one).
     mutable std::vector<std::uint32_t> m_decalNewMaterialRows;
     std::uint64_t m_decalMaterialRevision = 0;
@@ -2144,6 +2219,9 @@ private:
         SceneObjectMetadata selection;
         MeshResidencyCandidate candidate;
         Material* fallback = nullptr;
+        // UV tiling per object: the mesh a resident object held when a swap to or from a derived copy was staged (null: the
+        // object was pending, the ordinary arrival).
+        Mesh* originalMesh = nullptr;
 
         std::map<std::string, Material*> originalSlots;
         std::map<std::string, Material*> runtimeSlots;

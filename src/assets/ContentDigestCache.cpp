@@ -112,6 +112,7 @@ namespace
             m_rootKey = rootKey;
             m_file = file;
             m_entries.clear();
+            m_forgotten.clear();
             m_dirty = false;
             m_loaded = file.empty();
             m_stop = false;
@@ -208,14 +209,59 @@ namespace
             return found->second.digest;
         }
 
+        void Forget(const std::wstring& key, const std::string& digest)
+        {
+            if(m_forgotten.size() >= 16384)
+            {
+                m_forgotten.clear();
+            }
+
+            m_forgotten.insert_or_assign(key, digest);
+        }
+
         void Invalidate(const std::filesystem::path& path)
         {
             std::lock_guard lock(m_mutex);
+            const auto found = m_entries.find(Key(path));
 
-            if(m_entries.erase(Key(path)) != 0)
+            if(found != m_entries.end())
             {
+                Forget(found->first, found->second.digest);
+                m_entries.erase(found);
                 MarkDirty();
             }
+        }
+
+        std::string FindLatest(const std::filesystem::path& path)
+        {
+            std::lock_guard lock(m_mutex);
+            const auto key = Key(path);
+            const auto found = m_entries.find(key);
+
+            if(found != m_entries.end())
+            {
+                return found->second.digest;
+            }
+
+            const auto forgotten = m_forgotten.find(key);
+            return forgotten == m_forgotten.end() ? std::string() : forgotten->second;
+        }
+
+        void Move(const std::filesystem::path& from, const std::filesystem::path& to)
+        {
+            std::lock_guard lock(m_mutex);
+            const auto found = m_entries.find(Key(from));
+
+            if(found == m_entries.end())
+            {
+                return;
+            }
+
+            Entry entry = found->second;
+            Forget(found->first, entry.digest);
+            m_entries.erase(found);
+            m_entries.insert_or_assign(Key(to), std::move(entry));
+            MarkDirty();
         }
 
         bool WaitUntilLoaded(std::chrono::milliseconds timeout)
@@ -521,6 +567,9 @@ namespace
         std::condition_variable m_loadedSignal;
         std::thread m_thread;
         std::unordered_map<std::wstring, Entry> m_entries;
+        // Assets in any folder (D7): digests of paths invalidated or moved away this session, so a file that went missing can
+        // still be matched by its last content. Memory only, bounded.
+        std::unordered_map<std::wstring, std::string> m_forgotten;
         std::wstring m_rootKey;
         std::filesystem::path m_file;
         std::chrono::steady_clock::time_point m_lastChange{};
@@ -612,6 +661,16 @@ namespace ContentDigestCache
     void Invalidate(const std::filesystem::path& path)
     {
         Shared().Invalidate(path);
+    }
+
+    std::string FindLatest(const std::filesystem::path& path)
+    {
+        return Shared().FindLatest(path);
+    }
+
+    void Move(const std::filesystem::path& from, const std::filesystem::path& to)
+    {
+        Shared().Move(from, to);
     }
 
     Statistics GetStatistics()

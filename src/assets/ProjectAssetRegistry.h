@@ -33,7 +33,12 @@ class ProjectAssetRegistry
         // Asset editor tabs AE6: replaces a mesh's default materials (empty removes them).
         bool UpdateMeshDefaultMaterials(const AssetID& id, const std::vector<MeshDefaultMaterial>& defaults,
             const std::string& source);
+        // UV tiling per mesh (U2): replaces a mesh's per-slot default UV transforms (empty removes them). Refuses an invalid
+        // transform, an empty slot id or a slot named twice.
+        bool UpdateMeshDefaultUVTransforms(const AssetID& id, const std::vector<MeshSlotUVTransform>& defaults);
         bool Unregister(const AssetID& id);
+        // Assets in any folder (D4/D7): the record's Missing flag and last-known content digest (registry cache state).
+        bool UpdateState(const AssetID& id, bool missing, const std::string& digest);
 
         void Clear() noexcept;
 

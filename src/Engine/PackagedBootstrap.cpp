@@ -4,6 +4,7 @@
 #include "Renderer/MaterialTables/MaterialTableFile.h"
 #include "assets/EngineAssetPak.h"
 #include "Core/Log.h"
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 #include <fstream>
@@ -44,6 +45,31 @@ std::vector<std::byte> ReadBundledMaterialTables(const std::filesystem::path& sh
     }
 
     return bytes;
+}
+
+AssetID CelestialTextureID(const std::string& relativePath)
+{
+    // Two FNV-1a 64-bit hashes of the normalized path (different offsets), written as a UUID with a fixed first group.
+    std::string normalized = relativePath;
+
+    for(char& character : normalized)
+    {
+        character = character == '\\' ? '/' : character;
+    }
+
+    std::uint64_t first = 14695981039346656037ull;
+    std::uint64_t second = 0x84222325cbf29ce4ull;
+
+    for(const char character : normalized)
+    {
+        first = (first ^ static_cast<unsigned char>(character)) * 1099511628211ull;
+        second = (second ^ static_cast<unsigned char>(character)) * 1099511628211ull;
+    }
+
+    char text[40];
+    std::snprintf(text, sizeof(text), "c3e1e571-%04x-%04x-%04x-%012llx", unsigned(first >> 48), unsigned((first >> 32) & 0xFFFFu),
+        unsigned((first >> 16) & 0xFFFFu), static_cast<unsigned long long>(second & 0xFFFFFFFFFFFFull));
+    return *AssetID::Parse(text);
 }
 
 AssetID MistNoiseID(MistNoise noise)

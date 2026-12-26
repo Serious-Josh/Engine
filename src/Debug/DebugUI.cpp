@@ -1,4 +1,5 @@
 #include "DebugUI.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/SliderInput.h"
 #include "Debug/MemoryProfilerWindow.h"
 #include "LightingModeTransitionPresentation.h"
@@ -30,7 +31,7 @@ void DebugUI::RecordCpuFrameTiming(const CpuTiming::FrameSample& sample)
 
 void DebugUI::DrawFramePacingSpikes()
 {
-    if (!ImGui::CollapsingHeader("Frame Pacing Spikes"))
+    if (!InspectorLayout::CollapsingHeader("Frame Pacing Spikes"))
     {
         return;
     }
@@ -39,7 +40,7 @@ void DebugUI::DrawFramePacingSpikes()
 
         "GPU boundary gaps above 10 ms; newest 16. These are not proven GPU idle times or evidence of causation.");
 
-    if (ImGui::Button(m_framePacingViewPaused ? "Resume##FramePacing" : "Pause##FramePacing"))
+    if (InspectorLayout::Button(m_framePacingViewPaused ? "Resume##FramePacing" : "Pause##FramePacing"))
     {
         m_framePacingViewPaused = !m_framePacingViewPaused;
 
@@ -60,7 +61,7 @@ void DebugUI::DrawFramePacingSpikes()
 
         ImGui::SameLine();
 
-        ImGui::TextUnformatted("View paused; collection continues.");
+        InspectorLayout::TextUnformatted("View paused; collection continues.");
     }
 
     const unsigned int eventCount =
@@ -68,7 +69,7 @@ void DebugUI::DrawFramePacingSpikes()
 
     if (eventCount == 0)
     {
-        ImGui::TextUnformatted("No qualifying gaps collected.");
+        InspectorLayout::TextUnformatted("No qualifying gaps collected.");
     }
 
     for (unsigned int i = 0; i < eventCount; ++i)
@@ -81,7 +82,7 @@ void DebugUI::DrawFramePacingSpikes()
         const auto& previous = event.previous.sample;
         const auto& current = event.current.sample;
         ImGui::PushID(&event);
-        const bool expanded = ImGui::TreeNode(
+        const bool expanded = InspectorLayout::TreeNode(
             "Event", "GPU gap %.3f ms | frames %llu -> %llu%s", event.gap.milliseconds,
             static_cast<unsigned long long>(event.gap.previousSerial),
             static_cast<unsigned long long>(event.gap.currentSerial), hasPrevious && hasCurrent ? "" : " | incomplete");
@@ -90,11 +91,11 @@ void DebugUI::DrawFramePacingSpikes()
         {
             if (available)
             {
-                ImGui::Text("%s: %.3f ms", label, milliseconds);
+                InspectorLayout::Text("%s: %.3f ms", label, milliseconds);
             }
             else
             {
-                ImGui::Text("%s: unavailable", label);
+                InspectorLayout::Text("%s: unavailable", label);
             }
         };
         timing("Previous Present", hasPrevious && previous.presentationReturned, previous.present);
@@ -111,7 +112,7 @@ void DebugUI::DrawFramePacingSpikes()
             {
                 if (state != FramePacingMonitor::RecordState::Available)
                 {
-                    ImGui::Text("%s CPU record: %s", label,
+                    InspectorLayout::Text("%s CPU record: %s", label,
                                 state == FramePacingMonitor::RecordState::Pending ? "awaiting publication"
                                                                                   : "missing or expired");
                 }
@@ -141,7 +142,7 @@ void DebugUI::DrawFramePacingSpikes()
 
             if (hasCurrent)
             {
-                ImGui::Text("Current Begin waited: %s", current.fenceWaited ? "yes" : "no");
+                InspectorLayout::Text("Current Begin waited: %s", current.fenceWaited ? "yes" : "no");
             }
 
             ImGui::TreePop();
@@ -154,14 +155,14 @@ void DebugUI::DrawFramePacingSpikes()
 
 void DebugUI::DrawCpuTiming()
 {
-    if (!ImGui::CollapsingHeader("CPU Timing"))
+    if (!InspectorLayout::CollapsingHeader("CPU Timing"))
     {
         return;
     }
 
     if (m_cpuFrameSampleCount == 0)
     {
-        ImGui::TextUnformatted("Waiting for a completed CPU frame.");
+        InspectorLayout::TextUnformatted("Waiting for a completed CPU frame.");
         return;
     }
 
@@ -169,12 +170,12 @@ void DebugUI::DrawCpuTiming()
 
     const CpuTiming::FrameSample& latest = m_cpuFrameSamples[latestIndex];
 
-    ImGui::Text("Completed CPU frame %llu | Begin fence wait: %s", static_cast<unsigned long long>(latest.frameSerial),
+    InspectorLayout::Text("Completed CPU frame %llu | Begin fence wait: %s", static_cast<unsigned long long>(latest.frameSerial),
                 latest.fenceWaited ? "entered" : "not needed");
-    ImGui::TextUnformatted("Wall-clock durations, including blocking. Latest / last 120 average / maximum.");
-    ImGui::TextUnformatted("Begin contains wait + reset; Render contains all renderer stages.");
-    ImGui::TextUnformatted("Start interval ends at this frame's entry; execution measures this frame's work.");
-    ImGui::TextUnformatted("Execute start-to-start is CPU submission cadence, not GPU start or idle time.");
+    InspectorLayout::TextUnformatted("Wall-clock durations, including blocking. Latest / last 120 average / maximum.");
+    InspectorLayout::TextUnformatted("Begin contains wait + reset; Render contains all renderer stages.");
+    InspectorLayout::TextUnformatted("Start interval ends at this frame's entry; execution measures this frame's work.");
+    InspectorLayout::TextUnformatted("Execute start-to-start is CPU submission cadence, not GPU start or idle time.");
 
     struct TimingRow
     {
@@ -230,36 +231,36 @@ void DebugUI::DrawCpuTiming()
             ImGui::TableNextRow();
 
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(row.label);
+            InspectorLayout::TextUnformatted(row.label);
             ImGui::TableNextColumn();
 
             if (row.valid == nullptr || latest.*(row.valid))
             {
-                ImGui::Text("%.3f", latest.*(row.value));
+                InspectorLayout::Text("%.3f", latest.*(row.value));
             }
             else
             {
-                ImGui::TextUnformatted("--");
+                InspectorLayout::TextUnformatted("--");
             }
             ImGui::TableNextColumn();
 
             if (count > 0)
             {
-                ImGui::Text("%.3f", sum / count);
+                InspectorLayout::Text("%.3f", sum / count);
             }
             else
             {
-                ImGui::TextUnformatted("--");
+                InspectorLayout::TextUnformatted("--");
             }
             ImGui::TableNextColumn();
 
             if (count > 0)
             {
-                ImGui::Text("%.3f", maximum);
+                InspectorLayout::Text("%.3f", maximum);
             }
             else
             {
-                ImGui::TextUnformatted("--");
+                InspectorLayout::TextUnformatted("--");
             }
         }
 
@@ -271,11 +272,11 @@ void DebugUI::DrawGpuTimingMonitor(const GpuTimestampProfiler::Results& results)
 {
     GpuTimingMonitor& monitor = m_gpuTimingMonitor;
 
-    const bool open = ImGui::CollapsingHeader("GPU Timing Monitor");
+    const bool open = InspectorLayout::CollapsingHeader("GPU Timing Monitor");
 
     if (open)
     {
-        if (ImGui::Checkbox("Monitoring enabled", &monitor.enabled))
+        if (InspectorLayout::Checkbox("Monitoring enabled", &monitor.enabled))
         {
             // A disabled interval should not leave an old excursion latched.
             monitor.ResetExcursions();
@@ -286,14 +287,14 @@ void DebugUI::DrawGpuTimingMonitor(const GpuTimestampProfiler::Results& results)
             monitor.ResetExcursions();
         }
 
-        if (ImGui::Button(monitor.frozen ? "Unfreeze" : "Freeze"))
+        if (InspectorLayout::Button(monitor.frozen ? "Unfreeze" : "Freeze"))
         {
             monitor.frozen = !monitor.frozen;
         }
 
         ImGui::SameLine();
 
-        if (ImGui::Button("Clear history"))
+        if (InspectorLayout::Button("Clear history"))
         {
             monitor.Clear();
         }
@@ -304,21 +305,21 @@ void DebugUI::DrawGpuTimingMonitor(const GpuTimestampProfiler::Results& results)
         return;
     }
 
-    ImGui::TextUnformatted("Resolved GPU frames; freeze pauses monitor sampling. Times in ms.");
+    InspectorLayout::TextUnformatted("Resolved GPU frames; freeze pauses monitor sampling. Times in ms.");
 
     if (monitor.hasFrame)
     {
-        ImGui::Text("Monitor GPU frame: %llu", static_cast<unsigned long long>(monitor.sampledFrame));
+        InspectorLayout::Text("Monitor GPU frame: %llu", static_cast<unsigned long long>(monitor.sampledFrame));
     }
 
-    ImGui::TextUnformatted("Recent events (newest first)");
+    InspectorLayout::TextUnformatted("Recent events (newest first)");
 
     ImGui::BeginChild("GPU timing events", ImVec2(0.0f, ImGui::GetTextLineHeightWithSpacing() * 6.0f), false,
                       ImGuiWindowFlags_HorizontalScrollbar);
 
     if (monitor.eventCount == 0)
     {
-        ImGui::TextUnformatted("No events (requires 10 previous valid samples).");
+        InspectorLayout::TextUnformatted("No events (requires 10 previous valid samples).");
     }
 
     for (unsigned int i = 0; i < monitor.eventCount; ++i)
@@ -332,7 +333,7 @@ void DebugUI::DrawGpuTimingMonitor(const GpuTimestampProfiler::Results& results)
 
         const ImVec4 eventColor = spike ? ImVec4(1.0f, 0.55f, 0.35f, 1.0f) : ImVec4(0.35f, 0.85f, 1.0f, 1.0f);
 
-        ImGui::TextColored(eventColor, "%s | %s | %.3f -> %.3f | %+.3f ms | frame %llu",
+        InspectorLayout::TextColored(eventColor, "%s | %s | %.3f -> %.3f | %+.3f ms | frame %llu",
                            GpuTimingRegionNames[event.region], spike ? "Spike" : "Drop", event.baseline, event.current,
                            event.delta, static_cast<unsigned long long>(event.frame));
     }
@@ -389,7 +390,7 @@ void DebugUI::DrawGpuTimingMonitor(const GpuTimestampProfiler::Results& results)
 
                   return leftRange > rightRange;
               });
-    ImGui::TextUnformatted("Last 120 valid samples per region, sorted by range");
+    InspectorLayout::TextUnformatted("Last 120 valid samples per region, sorted by range");
 
     if (ImGui::BeginTable("GPU timing statistics", 6,
                           ImGuiTableFlags_BordersInnerV | ImGuiTableFlags_RowBg | ImGuiTableFlags_ScrollY,
@@ -410,17 +411,17 @@ void DebugUI::DrawGpuTimingMonitor(const GpuTimestampProfiler::Results& results)
             ImGui::TableNextRow();
 
             ImGui::TableNextColumn();
-            ImGui::TextUnformatted(GpuTimingRegionNames[row.region]);
+            InspectorLayout::TextUnformatted(GpuTimingRegionNames[row.region]);
 
             ImGui::TableNextColumn();
 
             if (history.currentValid)
             {
-                ImGui::Text("%.3f", history.current);
+                InspectorLayout::Text("%.3f", history.current);
             }
             else
             {
-                ImGui::TextUnformatted("--");
+                InspectorLayout::TextUnformatted("--");
             }
 
             const double values[] = {row.average, row.minimum, row.maximum, row.maximum - row.minimum};
@@ -431,11 +432,11 @@ void DebugUI::DrawGpuTimingMonitor(const GpuTimestampProfiler::Results& results)
 
                 if (history.count != 0)
                 {
-                    ImGui::Text("%.3f", value);
+                    InspectorLayout::Text("%.3f", value);
                 }
                 else
                 {
-                    ImGui::TextUnformatted("--");
+                    InspectorLayout::TextUnformatted("--");
                 }
             }
         }
@@ -697,12 +698,12 @@ void DebugUI::DrawFrameRates() const
 
     if(!rates.valid)
     {
-        ImGui::TextUnformatted("Real FPS: -- (measuring)");
-        ImGui::TextUnformatted("Presented FPS: -- (measuring)");
+        InspectorLayout::TextUnformatted("Real FPS: -- (measuring)");
+        InspectorLayout::TextUnformatted("Presented FPS: -- (measuring)");
         return;
     }
 
-    ImGui::Text("Real FPS: %.1f (%.2f ms per rendered frame)", rates.realFps, 1000.0 / rates.realFps);
+    InspectorLayout::Text("Real FPS: %.1f (%.2f ms per rendered frame)", rates.realFps, 1000.0 / rates.realFps);
 
     if(ImGui::IsItemHovered())
     {
@@ -711,15 +712,15 @@ void DebugUI::DrawFrameRates() const
 
     if(!rates.frameGenerationPresentation)
     {
-        ImGui::Text("Presented FPS: %.1f (Frame Generation off)", rates.presentedFps);
+        InspectorLayout::Text("Presented FPS: %.1f (Frame Generation off)", rates.presentedFps);
     }
     else if(rates.generatedFps > 0.0)
     {
-        ImGui::Text("Presented FPS: %.1f (%.1f of them generated)", rates.presentedFps, rates.generatedFps);
+        InspectorLayout::Text("Presented FPS: %.1f (%.1f of them generated)", rates.presentedFps, rates.generatedFps);
     }
     else
     {
-        ImGui::Text("Presented FPS: %.1f (Frame Generation on, none generated)", rates.presentedFps);
+        InspectorLayout::Text("Presented FPS: %.1f (Frame Generation on, none generated)", rates.presentedFps);
     }
 
     if(ImGui::IsItemHovered())
@@ -797,32 +798,32 @@ void DebugUI::DrawPerformanceWindow(
 
             ImGui::Separator();
 
-            ImGui::Text("Geometry draws: %llu", static_cast<unsigned long long>(statistics.geometryDrawCalls));
+            InspectorLayout::Text("Geometry draws: %llu", static_cast<unsigned long long>(statistics.geometryDrawCalls));
 
-            ImGui::Text("Triangles: %llu", static_cast<unsigned long long>(statistics.submittedTriangles));
+            InspectorLayout::Text("Triangles: %llu", static_cast<unsigned long long>(statistics.submittedTriangles));
 
             if(statistics.geometryTrianglesDrawn != 0 && statistics.renderPixels != 0)
             {
-                ImGui::Text("Drawn after culling: %llu (%.1f per pixel)",
+                InspectorLayout::Text("Drawn after culling: %llu (%.1f per pixel)",
                     static_cast<unsigned long long>(statistics.geometryTrianglesDrawn),
                     static_cast<double>(statistics.geometryTrianglesDrawn) / static_cast<double>(statistics.renderPixels));
-                ImGui::Text("Geometry overdraw: %.2f",
+                InspectorLayout::Text("Geometry overdraw: %.2f",
                     static_cast<double>(statistics.geometryPixelShaderRuns) / static_cast<double>(statistics.renderPixels));
             }
 
             if(statistics.displacementStatisticsSerial != 0 && statistics.displacementDraws != 0)
             {
-                ImGui::Text("Displaced: %u draws, %u patches + %u flat, %llu triangles, %.3f ms",
+                InspectorLayout::Text("Displaced: %u draws, %u patches + %u flat, %llu triangles, %.3f ms",
                     statistics.displacementDraws, statistics.displacementPatches, statistics.displacementFlats,
                     static_cast<unsigned long long>(statistics.displacementTriangles), statistics.displacementMilliseconds);
-                ImGui::Text("  of it selection %.3f ms", statistics.displacementSelectionMilliseconds);
-                ImGui::Text("Displacement edge %.1f px, geometry range %.1f px%s", statistics.displacementEdgePixels,
+                InspectorLayout::Text("  of it selection %.3f ms", statistics.displacementSelectionMilliseconds);
+                InspectorLayout::Text("Displacement edge %.1f px, geometry range %.1f px%s", statistics.displacementEdgePixels,
                     statistics.displacementRangePixels, statistics.displacementDropped != 0 ? " (buffers growing)" : "");
             }
 
-            ImGui::Text("Render objects: %llu", static_cast<unsigned long long>(statistics.renderObjectCount));
+            InspectorLayout::Text("Render objects: %llu", static_cast<unsigned long long>(statistics.renderObjectCount));
 
-            ImGui::Text("TLAS instances: %llu", static_cast<unsigned long long>(statistics.tlasInstanceCount));
+            InspectorLayout::Text("TLAS instances: %llu", static_cast<unsigned long long>(statistics.tlasInstanceCount));
 
             ImGui::Separator();
 
@@ -835,71 +836,71 @@ void DebugUI::DrawPerformanceWindow(
 
                 if ((gpu.validRegions & mask) != 0)
                 {
-                    ImGui::Text("%s: %.3f ms", name, gpu.milliseconds[index]);
+                    InspectorLayout::Text("%s: %.3f ms", name, gpu.milliseconds[index]);
                 }
                 else
                 {
-                    ImGui::Text("%s: -- (inactive / unavailable)", name);
+                    InspectorLayout::Text("%s: -- (inactive / unavailable)", name);
                 }
             };
 
             drawGpuTiming("GPU frame", GpuTimestampProfiler::Region::TotalFrame);
 
             ImGui::SeparatorText("Ray Counts (Reference)");
-            if(ImGui::Checkbox("Enable ray counts", &m_referenceRayCountsEnabled)) m_referenceRayCounts = {};
-            if(!m_referenceRayCountsEnabled) ImGui::TextUnformatted("Disabled");
+            if(InspectorLayout::Checkbox("Enable ray counts", &m_referenceRayCountsEnabled)) m_referenceRayCounts = {};
+            if(!m_referenceRayCountsEnabled) InspectorLayout::TextUnformatted("Disabled");
             else if(!m_referenceRayCounts.valid)
-                ImGui::TextUnformatted(m_referenceRayCounts.pending ? "Pending GPU completion" : "Unavailable (no counted Reference dispatch)");
+                InspectorLayout::TextUnformatted(m_referenceRayCounts.pending ? "Pending GPU completion" : "Unavailable (no counted Reference dispatch)");
             else
             {
                 const auto& counts = m_referenceRayCounts;
-                ImGui::Text("Camera: %llu | Continuation: %llu", (unsigned long long)counts.camera,
+                InspectorLayout::Text("Camera: %llu | Continuation: %llu", (unsigned long long)counts.camera,
                     (unsigned long long)counts.continuation);
-                ImGui::Text("Shadow: %llu | Total: %llu", (unsigned long long)counts.shadow,
+                InspectorLayout::Text("Shadow: %llu | Total: %llu", (unsigned long long)counts.shadow,
                     (unsigned long long)(counts.camera + counts.continuation + counts.shadow));
-                ImGui::Text("Dispatch: %u x %u | spp: %u | max depth: %u", counts.width, counts.height, counts.spp, counts.depth);
-                ImGui::Text("Completed frame: %llu", (unsigned long long)counts.frame);
+                InspectorLayout::Text("Dispatch: %u x %u | spp: %u | max depth: %u", counts.width, counts.height, counts.spp, counts.depth);
+                InspectorLayout::Text("Completed frame: %llu", (unsigned long long)counts.frame);
             }
 
 
             if (gpu.interFrameGapValid)
             {
-                ImGui::Text("GPU inter-frame gap: %.3f ms", gpu.interFrameGapMilliseconds);
+                InspectorLayout::Text("GPU inter-frame gap: %.3f ms", gpu.interFrameGapMilliseconds);
             }
             else
             {
-                ImGui::Text("GPU inter-frame gap: -- (%s)",
+                InspectorLayout::Text("GPU inter-frame gap: -- (%s)",
                             gpu.interFrameGapOutOfOrder ? "timestamp order error" : "unavailable");
             }
             if (gpu.interFrameGapSampleCount > 0)
             {
-                ImGui::Text("  Last 120 valid: average %.3f ms | max %.3f ms", gpu.interFrameGapAverage,
+                InspectorLayout::Text("  Last 120 valid: average %.3f ms | max %.3f ms", gpu.interFrameGapAverage,
                             gpu.interFrameGapMaximum);
             }
             else
             {
-                ImGui::TextUnformatted("  Last 120 valid: average -- | max --");
+                InspectorLayout::TextUnformatted("  Last 120 valid: average -- | max --");
             }
-            ImGui::TextUnformatted("  Timestamp boundary interval; not proven GPU idle time.");
+            InspectorLayout::TextUnformatted("  Timestamp boundary interval; not proven GPU idle time.");
 
-            ImGui::TextUnformatted("Geometry / scene");
+            InspectorLayout::TextUnformatted("Geometry / scene");
 
             drawGpuTiming("  TLAS update", GpuTimestampProfiler::Region::TlasUpdate);
 
             drawGpuTiming("  Geometry", GpuTimestampProfiler::Region::Geometry);
             drawGpuTiming("  Selection mask", GpuTimestampProfiler::Region::SelectionMask);
 
-            ImGui::TextUnformatted("Shadows");
+            InspectorLayout::TextUnformatted("Shadows");
             drawGpuTiming("  RT shadows", GpuTimestampProfiler::Region::RayTracedShadows);
 
             drawGpuTiming("  Shadow denoise", GpuTimestampProfiler::Region::ShadowDenoise);
 
-            ImGui::TextUnformatted("Ambient occlusion");
+            InspectorLayout::TextUnformatted("Ambient occlusion");
             drawGpuTiming("  Ray-Traced AO", GpuTimestampProfiler::Region::RayTracedAO);
             drawGpuTiming("  AO Temporal", GpuTimestampProfiler::Region::AOTemporal);
             drawGpuTiming("  AO Denoise", GpuTimestampProfiler::Region::AODenoise);
 
-            ImGui::TextUnformatted("Reflections");
+            InspectorLayout::TextUnformatted("Reflections");
             drawGpuTiming("  RT reflections", GpuTimestampProfiler::Region::RayTracedReflections);
 
             drawGpuTiming("  Reflection limiter", GpuTimestampProfiler::Region::ReflectionContributionLimiter);
@@ -913,10 +914,10 @@ void DebugUI::DrawPerformanceWindow(
 
             drawGpuTiming("  NRD reflection resolve", GpuTimestampProfiler::Region::NrdResolve);
 
-            ImGui::Text("Primary DI shadows: %s", PrimaryDiShadowBackendName());
-            ImGui::Text("Secondary shadows: %s | rolling GPU median (last 30 samples)",
+            InspectorLayout::Text("Primary DI shadows: %s", PrimaryDiShadowBackendName());
+            InspectorLayout::Text("Secondary shadows: %s | rolling GPU median (last 30 samples)",
                 m_secondaryShadowActive ? "RayQuery (GI.6)" : "TraceRay (Original)");
-            if(ImGui::Button("Restart GPU comparison warm-up"))
+            if(InspectorLayout::Button("Restart GPU comparison warm-up"))
             {
                 m_visibilityTimings.Clear();
                 m_visibilityWarmupUntil = gpu.frameSerial + 62;
@@ -928,11 +929,11 @@ void DebugUI::DrawPerformanceWindow(
 
                 if(history.count >= GpuTimingMonitor::MinimumBaselineSamples && history.currentValid)
                 {
-                    ImGui::Text("  %s: %.3f ms", label, GpuTimingMonitor::CalculateBaseline(history));
+                    InspectorLayout::Text("  %s: %.3f ms", label, GpuTimingMonitor::CalculateBaseline(history));
                 }
                 else
                 {
-                    ImGui::Text("  %s: -- (warming up / inactive)", label);
+                    InspectorLayout::Text("  %s: -- (warming up / inactive)", label);
                 }
             };
             // Path Tracing (hybrid, 2026-12-02): RTXDI direct + bounce kernel + ReSTIR GI + SHARC + DLSS RR. The
@@ -946,19 +947,19 @@ void DebugUI::DrawPerformanceWindow(
             drawVisibilityMedian("SHARC training", GpuTimestampProfiler::Region::RadianceCacheTraining);
             drawVisibilityMedian("DLSS RR", GpuTimestampProfiler::Region::RrEvaluate);
 
-            ImGui::TextUnformatted("Path tracing (this frame)");
+            InspectorLayout::TextUnformatted("Path tracing (this frame)");
             drawGpuTiming("  All path-tracing passes", GpuTimestampProfiler::Region::PathTraceReference);
             drawGpuTiming("    RTXDI direct", GpuTimestampProfiler::Region::PathTraceSplitDirect);
             drawGpuTiming("    Bounce kernel", GpuTimestampProfiler::Region::RestirPtInitial);
             drawGpuTiming("    ReSTIR GI", GpuTimestampProfiler::Region::HybridGi);
 
-            ImGui::TextUnformatted("Global illumination");
+            InspectorLayout::TextUnformatted("Global illumination");
             drawGpuTiming("  Ray-Traced GI", GpuTimestampProfiler::Region::RayTracedGI);
             drawGpuTiming("  NRD diffuse resolve", GpuTimestampProfiler::Region::NrdDiffuseResolve);
 
             drawGpuTiming("  GI spatial denoise", GpuTimestampProfiler::Region::GISpatialDenoise);
 
-            ImGui::TextUnformatted("Deferred lighting / presentation");
+            InspectorLayout::TextUnformatted("Deferred lighting / presentation");
             drawGpuTiming("  Deferred lighting", GpuTimestampProfiler::Region::DeferredLighting);
 
             drawGpuTiming("  Tone map", GpuTimestampProfiler::Region::ToneMap);
@@ -966,8 +967,8 @@ void DebugUI::DrawPerformanceWindow(
 
             ImGui::Separator();
 
-            ImGui::Text("TLAS update %s", m_tlasUpdated ? "yes" : "no");
-            ImGui::Text("TLAS updates: %llu", static_cast<unsigned long long>(m_totalTLASUpdates));
+            InspectorLayout::Text("TLAS update %s", m_tlasUpdated ? "yes" : "no");
+            InspectorLayout::Text("TLAS updates: %llu", static_cast<unsigned long long>(m_totalTLASUpdates));
 
         }
 
@@ -978,6 +979,7 @@ void DebugUI::DrawPerformanceWindow(
     {
         if (ImGui::Begin("Rendering Settings", &m_showRenderingSettings))
         {
+            InspectorLayout::Scope propertyRows;
 
             DrawCpuTiming();
             DrawFramePacingSpikes();
@@ -988,7 +990,7 @@ void DebugUI::DrawPerformanceWindow(
 
             DrawPathTraceReferenceSettings();
 
-            ImGui::TextUnformatted("Environment");
+            InspectorLayout::TextUnformatted("Environment");
 
             const char* currentEnvironmentName = currentEnvironmentIndex < environmentNames.size()
                                                      ? environmentNames[currentEnvironmentIndex].c_str()
@@ -997,15 +999,15 @@ void DebugUI::DrawPerformanceWindow(
             if (m_skyEditedInLevelSky)
             {
                 // Physical sky S4: the project scene's sky (its HDRI, intensity and rotation) is edited in Level > Sky.
-                ImGui::TextUnformatted("HDRI and sky:");
+                InspectorLayout::TextUnformatted("HDRI and sky:");
                 ImGui::SameLine();
 
-                if (ImGui::SmallButton("Level > Sky##DebugSky"))
+                if (InspectorLayout::SmallButton("Level > Sky##DebugSky"))
                 {
                     m_openSkyWindowRequested = true;
                 }
             }
-            else if (ImGui::BeginCombo("HDRI", currentEnvironmentName))
+            else if (InspectorLayout::BeginCombo("HDRI", currentEnvironmentName))
             {
                 for (size_t i = 0; i < environmentNames.size(); ++i)
                 {
@@ -1070,7 +1072,7 @@ void DebugUI::DrawPerformanceWindow(
             constexpr int shadingNormalView = static_cast<int>(ToneMapDebugView::ShadingNormalViewHorizon);
             int viewEntry = m_toneMapDebugView == shadingNormalView ? 19 : m_toneMapDebugView;
 
-            if(ImGui::Combo("Diagnostic view", &viewEntry, views, IM_ARRAYSIZE(views)))
+            if(InspectorLayout::Combo("Diagnostic view", &viewEntry, views, IM_ARRAYSIZE(views)))
             {
                 m_toneMapDebugView = viewEntry == 19 ? shadingNormalView : viewEntry;
             }
@@ -1117,7 +1119,7 @@ void DebugUI::DrawPerformanceWindow(
             }
 
 #ifndef NDEBUG
-            ImGui::Checkbox("Shading normal horizon correction", &m_shadingNormalCorrectionEnabled);
+            InspectorLayout::Checkbox("Shading normal horizon correction", &m_shadingNormalCorrectionEnabled);
 
             if (GetToneMapDebugView() == ToneMapDebugView::ShadingNormalViewHorizon)
             {
@@ -1128,64 +1130,64 @@ void DebugUI::DrawPerformanceWindow(
 
             if (GetToneMapDebugView() == ToneMapDebugView::GBufferWorldNormal)
             {
-                ImGui::TextUnformatted("Raw raster world normal: XYZ mapped to RGB; black background, magenta invalid.");
+                InspectorLayout::TextUnformatted("Raw raster world normal: XYZ mapped to RGB; black background, magenta invalid.");
             }
             else if (GetToneMapDebugView() == ToneMapDebugView::GBufferAlbedo)
             {
-                ImGui::TextUnformatted("Raster linear albedo encoded to sRGB for display; no lighting or tone mapping.");
+                InspectorLayout::TextUnformatted("Raster linear albedo encoded to sRGB for display; no lighting or tone mapping.");
             }
             ImGui::Separator();
 
             if (GetToneMapDebugView() == ToneMapDebugView::SpecularTrackingDistance)
             {
-                ImGui::TextUnformatted("Magenta: invalid | Blue: environment miss | Gray: geometry");
+                InspectorLayout::TextUnformatted("Magenta: invalid | Blue: environment miss | Gray: geometry");
             }
             else if (GetToneMapDebugView() == ToneMapDebugView::GBufferMotion)
             {
-                ImGui::TextUnformatted("Gray: zero UV motion | R: signed X | G: signed Y (20x)");
+                InspectorLayout::TextUnformatted("Gray: zero UV motion | R: signed X | G: signed Y (20x)");
             }
 
             else if (GetToneMapDebugView() == ToneMapDebugView::NrdViewZ)
             {
-                ImGui::TextUnformatted("Gray: Z / (Z + 10) | Magenta: beyond NRD range | Red: invalid Z");
+                InspectorLayout::TextUnformatted("Gray: Z / (Z + 10) | Magenta: beyond NRD range | Red: invalid Z");
             }
 
             else if (GetToneMapDebugView() == ToneMapDebugView::NrdMotion)
             {
-                ImGui::TextUnformatted("Black: exact zero XYZ | RGB: amplified absolute XYZ (100x)");
+                InspectorLayout::TextUnformatted("Black: exact zero XYZ | RGB: amplified absolute XYZ (100x)");
 
-                ImGui::TextUnformatted("Any nonzero component has at least 25% intensity; camera motion should stay black.");
+                InspectorLayout::TextUnformatted("Any nonzero component has at least 25% intensity; camera motion should stay black.");
             }
             else if (GetToneMapDebugView() == ToneMapDebugView::NrdSpecularRadiance)
             {
-                ImGui::TextUnformatted("Decoded demodulated radiance with AgX display mapping");
+                InspectorLayout::TextUnformatted("Decoded demodulated radiance with AgX display mapping");
             }
             else if (GetToneMapDebugView() == ToneMapDebugView::NrdRoughness ||
                      GetToneMapDebugView() == ToneMapDebugView::NrdHitDistance)
             {
 
-                ImGui::TextUnformatted("Decoded value: 0 = black | 1 = white");
+                InspectorLayout::TextUnformatted("Decoded value: 0 = black | 1 = white");
             }
             else if (GetToneMapDebugView() == ToneMapDebugView::GIRaw)
             {
-                ImGui::TextUnformatted("Raw diffuse GI irradiance (noisy) | Black: invalid surface");
+                InspectorLayout::TextUnformatted("Raw diffuse GI irradiance (noisy) | Black: invalid surface");
             }
             else if (GetToneMapDebugView() == ToneMapDebugView::GIHitDistance)
             {
-                ImGui::TextUnformatted("Gray: hit distance | Blue: miss | Magenta: invalid");
+                InspectorLayout::TextUnformatted("Gray: hit distance | Blue: miss | Magenta: invalid");
             }
             else if (GetToneMapDebugView() == ToneMapDebugView::AORaw)
             {
-                ImGui::TextUnformatted("White: unoccluded | Black: occluded | Background: white");
+                InspectorLayout::TextUnformatted("White: unoccluded | Black: occluded | Background: white");
             }
             else if (GetToneMapDebugView() == ToneMapDebugView::AOTemporal)
             {
 
-                ImGui::TextUnformatted("Temporally accumulated ray-traced ambient occlusion.");
+                InspectorLayout::TextUnformatted("Temporally accumulated ray-traced ambient occlusion.");
             }
             else if (GetToneMapDebugView() == ToneMapDebugView::AOFiltered)
             {
-                ImGui::TextUnformatted("Temporally accumulated AO after edge-aware spatial filtering.");
+                InspectorLayout::TextUnformatted("Temporally accumulated AO after edge-aware spatial filtering.");
             }
         }
 
@@ -1346,7 +1348,7 @@ void DebugUI::DrawOverrideMarker(RenderingOverrideField field)
     ImGui::SameLine();
     ImGui::PushID(static_cast<int>(field));
 
-    if(ImGui::SmallButton("Overridden  x"))
+    if(InspectorLayout::SmallButton("Overridden  x"))
     {
         ClearOverride(m_renderingOverrides, field);
     }
@@ -1361,7 +1363,7 @@ void DebugUI::DrawOverrideMarker(RenderingOverrideField field)
 
 bool DebugUI::OverrideCheckbox(const char* label, bool value, std::optional<bool>& slot, RenderingOverrideField field)
 {
-    if(ImGui::Checkbox(label, &value))
+    if(InspectorLayout::Checkbox(label, &value))
     {
         slot = value;
     }
@@ -1404,7 +1406,7 @@ Enum DebugUI::OverrideCombo(const char* label, Enum value, const char* const* it
 {
     int selection = static_cast<int>(value);
 
-    if(ImGui::Combo(label, &selection, items, count))
+    if(InspectorLayout::Combo(label, &selection, items, count))
     {
         value = static_cast<Enum>(selection);
         slot = value;
@@ -1416,7 +1418,7 @@ Enum DebugUI::OverrideCombo(const char* label, Enum value, const char* const* it
 
 void DebugUI::DrawSharcSettings()
 {
-    ImGui::TextUnformatted("SHARC radiance cache (experimental; tuning is not saved)");
+    InspectorLayout::TextUnformatted("SHARC radiance cache (experimental; tuning is not saved)");
     const bool sharcEnabled = OverrideCheckbox("Enable SHARC", GetEffectiveRenderingSettings().pathTracing.sharc,
         m_renderingOverrides.sharc, RenderingOverrideField::sharc);
 
@@ -1426,21 +1428,21 @@ void DebugUI::DrawSharcSettings()
     }
 
     const char* densities[] = {"5x5 (1/25)", "8x8 (1/64)"};
-    ImGui::Combo("Training density", &m_sharcDensity, densities, IM_ARRAYSIZE(densities));
+    InspectorLayout::Combo("Training density", &m_sharcDensity, densities, IM_ARRAYSIZE(densities));
     // Switching reallocates and clears the cache.
     const char* capacities[] = {"2^20 entries (40 MiB)", "2^21 entries (80 MiB)", "2^22 entries (160 MiB)"};
-    ImGui::Combo("Cache size", &m_sharcNvidiaCapacity, capacities, IM_ARRAYSIZE(capacities));
-    ImGui::Checkbox("Multi-bounce feedback (off: depth-matched diagnostic)", &m_sharcNvidiaFeedback);
+    InspectorLayout::Combo("Cache size", &m_sharcNvidiaCapacity, capacities, IM_ARRAYSIZE(capacities));
+    InspectorLayout::Checkbox("Multi-bounce feedback (off: depth-matched diagnostic)", &m_sharcNvidiaFeedback);
 
-    ImGui::Checkbox("Freeze training", &m_sharcFreezeTraining);
+    InspectorLayout::Checkbox("Freeze training", &m_sharcFreezeTraining);
     ImGui::SameLine();
 
-    if (ImGui::Button("Reset cache"))
+    if (InspectorLayout::Button("Reset cache"))
     {
         ++m_sharcResetRequest;
     }
 
-    ImGui::Checkbox("SHARC statistics", &m_sharcStatistics);
+    InspectorLayout::Checkbox("SHARC statistics", &m_sharcStatistics);
 
     if (!m_sharcStatus.preparation.empty())
     {
@@ -1450,29 +1452,29 @@ void DebugUI::DrawSharcSettings()
 
     if (!m_sharcStatus.active)
     {
-        ImGui::TextDisabled("Inactive: waiting for a scene with ray-traced geometry.");
+        InspectorLayout::TextDisabled("Inactive: waiting for a scene with ray-traced geometry.");
         return;
     }
 
-    ImGui::Text("Trained frames: %llu%s", static_cast<unsigned long long>(m_sharcStatus.trainedFrames),
+    InspectorLayout::Text("Trained frames: %llu%s", static_cast<unsigned long long>(m_sharcStatus.trainedFrames),
                 m_sharcFreezeTraining ? " (frozen)" : "");
-    ImGui::Text("Cache memory: %.1f MiB", static_cast<double>(m_sharcStatus.cacheBytes) / (1024.0 * 1024.0));
+    InspectorLayout::Text("Cache memory: %.1f MiB", static_cast<double>(m_sharcStatus.cacheBytes) / (1024.0 * 1024.0));
 
     if (m_sharcStatistics && m_sharcStatus.statisticsValid)
     {
         const double eligible = m_sharcStatus.eligibleQueries > 0 ? m_sharcStatus.eligibleQueries : 1.0;
-        ImGui::Text("Lookup hits: %.1f%%, cached paths: %.1f%% of %u eligible",
+        InspectorLayout::Text("Lookup hits: %.1f%%, cached paths: %.1f%% of %u eligible",
                     100.0 * m_sharcStatus.lookupHits / eligible, 100.0 * m_sharcStatus.substitutions / eligible,
                     m_sharcStatus.eligibleQueries);
-        ImGui::Text("Occupied entries: %u", m_sharcStatus.occupiedEntries);
+        InspectorLayout::Text("Occupied entries: %u", m_sharcStatus.occupiedEntries);
 
         const std::uint32_t* words = m_sharcStatus.nvidiaStatistics;
-        ImGui::Text("x2 reached %u, admitted %u, cached %u", words[SharcCache::StatisticQueryReached],
+        InspectorLayout::Text("x2 reached %u, admitted %u, cached %u", words[SharcCache::StatisticQueryReached],
                     words[SharcCache::StatisticQueryAdmitted], words[SharcCache::StatisticQueryHit]);
-        ImGui::Text("Training paths %u, deposits %u (stopped %u), misses %u", words[SharcCache::StatisticTrainingPaths],
+        InspectorLayout::Text("Training paths %u, deposits %u (stopped %u), misses %u", words[SharcCache::StatisticTrainingPaths],
                     words[SharcCache::StatisticDeposits], words[SharcCache::StatisticDepositStops],
                     words[SharcCache::StatisticMisses]);
-        ImGui::Text("Max per-entry accumulation %u of 2^32, entries above 2^31: %u, saturated resolves: %u",
+        InspectorLayout::Text("Max per-entry accumulation %u of 2^32, entries above 2^31: %u, saturated resolves: %u",
                     words[SharcCache::StatisticMaximumAccumulation], words[SharcCache::StatisticHighAccumulation],
                     words[SharcCache::StatisticSaturated]);
     }
@@ -1551,8 +1553,8 @@ void DebugUI::DrawLightingModeTransitionIndicator(
         // Display only: clicks pass through to the viewport underneath.
         if(ImGui::Begin("##LightingModePreparation", nullptr, flags | ImGuiWindowFlags_NoInputs))
         {
-            ImGui::Text("Preparing %s", GetLightingModeDisplayName(m_lightingTransition.requested));
-            ImGui::TextDisabled("%s, %d s. Rendering %s.", GetLightingModeStageLabel(m_lightingTransition.stage),
+            InspectorLayout::Text("Preparing %s", GetLightingModeDisplayName(m_lightingTransition.requested));
+            InspectorLayout::TextDisabled("%s, %d s. Rendering %s.", GetLightingModeStageLabel(m_lightingTransition.stage),
                 elapsedSeconds, GetLightingModeDisplayName(m_lightingTransition.active));
             // A negative fraction is ImGui's indeterminate animation: DXC reports no progress.
             ImGui::ProgressBar(-1.0f * static_cast<float>(ImGui::GetTime()), ImVec2(260.0f, 0.0f), "");
@@ -1565,13 +1567,13 @@ void DebugUI::DrawLightingModeTransitionIndicator(
     if(ImGui::Begin("##LightingModeFailure", nullptr, flags))
     {
         ImGui::PushTextWrapPos(ImGui::GetFontSize() * 26.0f);
-        ImGui::Text("%s could not be activated.", GetLightingModeDisplayName(m_lightingTransition.requested));
-        ImGui::TextDisabled("Rendering %s. Saving a fix to the shader retries automatically.",
+        InspectorLayout::Text("%s could not be activated.", GetLightingModeDisplayName(m_lightingTransition.requested));
+        InspectorLayout::TextDisabled("Rendering %s. Saving a fix to the shader retries automatically.",
             GetLightingModeDisplayName(m_lightingTransition.active));
-        ImGui::TextUnformatted(SummarizeLightingModeDiagnostic(m_lightingTransition.diagnostic, 3).c_str());
+        InspectorLayout::TextUnformatted(SummarizeLightingModeDiagnostic(m_lightingTransition.diagnostic, 3).c_str());
         ImGui::PopTextWrapPos();
 
-        if(ImGui::SmallButton("Dismiss"))
+        if(InspectorLayout::SmallButton("Dismiss"))
         {
             m_dismissedLightingFailure = GetLightingModeFailureKey(m_lightingTransition);
         }
@@ -1588,19 +1590,19 @@ void DebugUI::DrawPathTraceReferenceSettings()
     const PathTracingRenderingSettings& pathTracing = effective.pathTracing;
 
     // PS.2C: the project's saved rendering settings; edits here are session overrides and are never saved.
-    ImGui::TextUnformatted("Rendering (project settings; edits are session overrides)");
+    InspectorLayout::TextUnformatted("Rendering (project settings; edits are session overrides)");
     const std::size_t overrideCount = CountOverrides(overrides);
 
     if(overrideCount == 0)
     {
-        ImGui::TextDisabled("Showing the project settings; no session overrides.");
+        InspectorLayout::TextDisabled("Showing the project settings; no session overrides.");
     }
     else
     {
-        ImGui::Text("%zu session override%s active.", overrideCount, overrideCount == 1 ? "" : "s");
+        InspectorLayout::Text("%zu session override%s active.", overrideCount, overrideCount == 1 ? "" : "s");
         ImGui::SameLine();
 
-        if(ImGui::SmallButton("Restore project settings"))
+        if(InspectorLayout::SmallButton("Restore project settings"))
         {
             ClearRenderingOverrides();
         }
@@ -1625,7 +1627,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
 
     if(!m_workingColorSpaceStatus.empty())
     {
-        ImGui::TextDisabled("%s", m_workingColorSpaceStatus.c_str());
+        InspectorLayout::TextDisabled("%s", m_workingColorSpaceStatus.c_str());
     }
 
     const bool transitionFailed = m_lightingTransition.stage == LightingModeTransitionStage::Failed &&
@@ -1633,7 +1635,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
 
     if(preparing)
     {
-        ImGui::TextDisabled("Preparing %s (%s); %s keeps rendering.",
+        InspectorLayout::TextDisabled("Preparing %s (%s); %s keeps rendering.",
             GetLightingModeDisplayName(m_lightingTransition.requested),
             GetLightingModeStageLabel(m_lightingTransition.stage),
             GetLightingModeDisplayName(m_lightingTransition.active));
@@ -1659,50 +1661,50 @@ void DebugUI::DrawPathTraceReferenceSettings()
     {
         ImGui::Indent();
         // P-03: path-traced glass samples its reflection at least a quarter of the time (sharper reflections in motion).
-        ImGui::Checkbox("Path-traced glass: reflection floor", &m_restirPtGlassReflectionFloor);
+        InspectorLayout::Checkbox("Path-traced glass: reflection floor", &m_restirPtGlassReflectionFloor);
         if(ImGui::IsItemHovered())
         {
             ImGui::SetTooltip("On: the reflection on path-traced glass is traced at least 1 frame in 4 (less smear).\n"
                 "Off: chosen by Fresnel only (about 1 frame in 25 on clear glass).");
         }
         // M5.6 O0: range-aware light candidates from the shared ReGIR cells (more than 64 local lights).
-        ImGui::Checkbox("ReGIR light candidates", &m_restirPtRegir);
+        InspectorLayout::Checkbox("ReGIR light candidates", &m_restirPtRegir);
         // M5.6 O0.1: ReSTIR PT's ReGIR grid (16 cells: 64 m across at 4 m cells; 32: 128 m).
-        ImGui::Checkbox("ReGIR 32-cell grid", &m_restirPtRegirWindow32);
+        InspectorLayout::Checkbox("ReGIR 32-cell grid", &m_restirPtRegirWindow32);
         // M5.6 flashing fix: slots per ReGIR cell (more slots: less cell-wide frame-to-frame fluctuation; build cost grows
         // linearly). 64 is the pre-fix value.
         SliderInput::SliderInt("ReGIR slots per cell", &m_restirPtRegirSlots, 16, 1024);
-        ImGui::Checkbox("ReGIR spot-cone bound", &m_restirPtRegirCone);
-        ImGui::Checkbox("ReGIR direct fetch", &m_restirPtRegirDirect);
+        InspectorLayout::Checkbox("ReGIR spot-cone bound", &m_restirPtRegirCone);
+        InspectorLayout::Checkbox("ReGIR direct fetch", &m_restirPtRegirDirect);
         // Point-light noise fix #1: slots drawn exactly in proportion to the cell target (off: 4-candidate RIS).
-        ImGui::Checkbox("ReGIR exact slot proposal", &m_restirPtRegirExact);
+        InspectorLayout::Checkbox("ReGIR exact slot proposal", &m_restirPtRegirExact);
         // Point-light noise fix #2: spot lights' cell target from their mean cone factor over the cell, not the bound.
-        ImGui::Checkbox("ReGIR representative spot target", &m_restirPtRegirSpotTarget);
+        InspectorLayout::Checkbox("ReGIR representative spot target", &m_restirPtRegirSpotTarget);
 
         // ReGIR architecture investigation: per-receiver light-grid list proposals.
         if(m_restirPtRegirListAvailable)
         {
             // Off: the three-fix ReGIR baseline; on: adaptive x1 + uniform-list hybrid.
-            ImGui::Checkbox("Adaptive light-list sampling (off = ReGIR baseline)", &m_restirPtRegirList);
+            InspectorLayout::Checkbox("Adaptive light-list sampling (off = ReGIR baseline)", &m_restirPtRegirList);
         }
         else
         {
-            ImGui::TextDisabled("Adaptive light-list sampling: compiled out (ENGINE_RESTIR_PT_LIST_PROTOTYPE=0)");
+            InspectorLayout::TextDisabled("Adaptive light-list sampling: compiled out (ENGINE_RESTIR_PT_LIST_PROTOTYPE=0)");
         }
 
         // The SHARC radiance cache at x3 (off: conventional depth-limited paths). Switching on starts from an empty cache
         // (about 100 frames to converge).
         if(m_restirPtSharcAvailable)
         {
-            ImGui::Checkbox("SHARC radiance cache at x3", &m_restirPtSharc);
+            InspectorLayout::Checkbox("SHARC radiance cache at x3", &m_restirPtSharc);
         }
         else
         {
-            ImGui::TextDisabled("SHARC radiance cache: unavailable (NVIDIA SHARC is not usable here)");
+            InspectorLayout::TextDisabled("SHARC radiance cache: unavailable (NVIDIA SHARC is not usable here)");
         }
 
         // Window noise (2026-12-08): what the bounce kernel does about rare bright paths.
-        ImGui::Checkbox("Sample glowing signs behind glass", &m_pathStability.chainMeshLights);
+        InspectorLayout::Checkbox("Sample glowing signs behind glass", &m_pathStability.chainMeshLights);
         if(ImGui::IsItemHovered())
         {
             ImGui::SetTooltip("On: surfaces seen through glass or in a mirror are lit by emissive meshes with light sampling.\n"
@@ -1714,7 +1716,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
         // ReSTIR GI outlier (boiling) filter by camera distance (2026-12-06): lower strength nearby keeps bright bounce light
         // from nearby lit surfaces; the far strength keeps the distant-tower noise fix. Off: the fixed 0.5 everywhere.
         GiBoilingDistanceSettings& boiling = m_giBoilingDistance;
-        ImGui::Checkbox("GI outlier filter by distance", &boiling.enabled);
+        InspectorLayout::Checkbox("GI outlier filter by distance", &boiling.enabled);
         if(ImGui::IsItemHovered())
         {
             ImGui::SetTooltip("On: the GI boiling filter's strength rises from Near to Far between the Start and End\n"
@@ -1730,7 +1732,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
         ImGui::EndDisabled();
 
         // SHARC training's per-deposit luminance cap (on: today's behaviour; off: the cache trains unclamped).
-        ImGui::Checkbox("SHARC training clamp", &m_sharcTrainingClamp);
+        InspectorLayout::Checkbox("SHARC training clamp", &m_sharcTrainingClamp);
         if(ImGui::IsItemHovered())
         {
             ImGui::SetTooltip("On: each SHARC training deposit is capped (0.1 luminance at Reference Exposure EV 10, scaled to the"
@@ -1741,12 +1743,12 @@ void DebugUI::DrawPathTraceReferenceSettings()
     }
 
     const char* visibilityModes[] = {"TraceRay (Original)", "RayQuery (GI.6)"};
-    ImGui::Text("Active primary DI shadows: %s", PrimaryDiShadowBackendName());
-    ImGui::Text("Active secondary shadows: %s", visibilityModes[m_secondaryShadowActive ? 1 : 0]);
+    InspectorLayout::Text("Active primary DI shadows: %s", PrimaryDiShadowBackendName());
+    InspectorLayout::Text("Active secondary shadows: %s", visibilityModes[m_secondaryShadowActive ? 1 : 0]);
 
     if(!m_secondaryShadowReady)
     {
-        ImGui::TextDisabled("GI.6 unavailable or pipelines still preparing; original retained.");
+        InspectorLayout::TextDisabled("GI.6 unavailable or pipelines still preparing; original retained.");
     }
 
     // The mode's own quality: Path Tracing's settings, or Reference's fixed quality with Debug-only Reference
@@ -1756,7 +1758,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
 
     if(reference)
     {
-        ImGui::TextDisabled("Reference uses fixed quality; changes are Debug-only overrides.");
+        InspectorLayout::TextDisabled("Reference uses fixed quality; changes are Debug-only overrides.");
         OverrideSliderUInt("PT samples per frame", quality.samplesPerFrame, 1, static_cast<int>(Limits::MaximumSamplesPerFrame),
             0, overrides.referenceSamplesPerFrame, RenderingOverrideField::referenceSamplesPerFrame);
         OverrideSliderUInt("PT max path depth", quality.maxPathDepth, 1, static_cast<int>(Limits::MaximumPathDepth), 0,
@@ -1786,7 +1788,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
     const ProjectPsrMode psrMode = OverrideCombo("PT PSR mode", pathTracing.psrMode, psrModes, IM_ARRAYSIZE(psrModes),
         overrides.psrMode, RenderingOverrideField::psrMode);
 
-    ImGui::Text("Active PSR: %s", psrModes[m_psrActiveMode >= 2u ? 2 : m_psrActiveMode]);
+    InspectorLayout::Text("Active PSR: %s", psrModes[m_psrActiveMode >= 2u ? 2 : m_psrActiveMode]);
     if(psrMode != ProjectPsrMode::Off)
     {
         if(psrMode == ProjectPsrMode::TwoBounce && pathTracing.maxPathDepth < 3)
@@ -1806,7 +1808,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
         }
         else
         {
-            ImGui::TextDisabled("Active: reflected surfaces are lit.");
+            InspectorLayout::TextDisabled("Active: reflected surfaces are lit.");
         }
     }
 
@@ -1826,14 +1828,14 @@ void DebugUI::DrawPathTraceReferenceSettings()
         ImGui::TextWrapped("Requires an active Ray Tracing or Path Tracing mode (Path Tracing: a ready denoiser).");
     }
 
-    if(dlssEnabled && m_dlssCanRetry && ImGui::Button("Retry DLSS"))
+    if(dlssEnabled && m_dlssCanRetry && InspectorLayout::Button("Retry DLSS"))
     {
         m_dlssRetry = true;
     }
 
     // Foliage far-cutoff fix (2026-12-06): compare the masked alpha test far away (Triangle.hlsl MaskedFarCutoff).
     const char* distantCutouts[] = {"Per material", "All dithered", "All dithered late", "All fixed"};
-    ImGui::Combo("Masked distant cutout", &m_maskedDistantCutoutOverride, distantCutouts, IM_ARRAYSIZE(distantCutouts));
+    InspectorLayout::Combo("Masked distant cutout", &m_maskedDistantCutoutOverride, distantCutouts, IM_ARRAYSIZE(distantCutouts));
 
     if (ImGui::IsItemHovered())
     {
@@ -1842,14 +1844,14 @@ void DebugUI::DrawPathTraceReferenceSettings()
             "pixel; Dithered late: from 16; Fixed: the plain cutoff at every distance. Session only.");
     }
 
-    ImGui::Checkbox("Levels of detail", &m_meshLevels);
+    InspectorLayout::Checkbox("Levels of detail", &m_meshLevels);
 
     if (ImGui::IsItemHovered())
     {
         ImGui::SetTooltip("Off draws every object at full detail, at every distance. Session only.");
     }
 
-    ImGui::Checkbox("Color levels of detail", &m_meshLevelColors);
+    InspectorLayout::Checkbox("Color levels of detail", &m_meshLevelColors);
 
     if (ImGui::IsItemHovered())
     {
@@ -1858,7 +1860,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
     }
 
     const char* needleSettings[] = {"A: most detail", "B: simpler 2x sooner", "C: simpler 4x sooner (default)", "D: triangle size"};
-    ImGui::Combo("Conifer needles", &m_coniferNeedles, needleSettings, IM_ARRAYSIZE(needleSettings));
+    InspectorLayout::Combo("Conifer needles", &m_coniferNeedles, needleSettings, IM_ARRAYSIZE(needleSettings));
 
     if (ImGui::IsItemHovered())
     {
@@ -1866,7 +1868,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
             "of 200,000 triangles or more. Triangle size: simpler once their triangles average under a pixel. Session only.");
     }
 
-    ImGui::Checkbox("Triangle size, all foliage", &m_foliageTriangleSize);
+    InspectorLayout::Checkbox("Triangle size, all foliage", &m_foliageTriangleSize);
 
     if (ImGui::IsItemHovered())
     {
@@ -1874,7 +1876,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
             "Session only.");
     }
 
-    ImGui::Checkbox("Triangle density", &m_triangleDensity);
+    InspectorLayout::Checkbox("Triangle density", &m_triangleDensity);
 
     if (ImGui::IsItemHovered())
     {
@@ -1890,12 +1892,12 @@ void DebugUI::DrawPathTraceReferenceSettings()
 
     ImGui::TextWrapped("%s", m_rayReconstructionState.c_str());
 
-    if(m_rayReconstructionCanRetry && ImGui::Button("Retry Ray Reconstruction"))
+    if(m_rayReconstructionCanRetry && InspectorLayout::Button("Retry Ray Reconstruction"))
     {
         m_dlssRetry = true;
     }
 
-    if(ImGui::TreeNode("Ray Reconstruction details"))
+    if(InspectorLayout::TreeNode("Ray Reconstruction details"))
     {
         ImGui::TextWrapped("%s", m_rayReconstructionDetail.c_str());
         ImGui::TreePop();
@@ -1904,21 +1906,21 @@ void DebugUI::DrawPathTraceReferenceSettings()
     // FG.1: capability only; the Frame Generation toggle arrives with FG.3.
     ImGui::TextWrapped("Frame Generation (2x): %s", m_frameGenerationState.c_str());
 
-    if(ImGui::TreeNode("Frame Generation details"))
+    if(InspectorLayout::TreeNode("Frame Generation details"))
     {
         ImGui::TextWrapped("%s", m_frameGenerationDetail.c_str());
         ImGui::TreePop();
     }
 
-    if(ImGui::TreeNode("Advanced upscaling diagnostics"))
+    if(InspectorLayout::TreeNode("Advanced upscaling diagnostics"))
     {
         const char* diagnosticScales[] = {"Native", "75% bilinear", "75% DLSS"};
         ImGui::BeginDisabled(dlssEnabled);
-        ImGui::Combo("Diagnostic render scale", &m_pathTraceRenderScale, diagnosticScales, IM_ARRAYSIZE(diagnosticScales));
+        InspectorLayout::Combo("Diagnostic render scale", &m_pathTraceRenderScale, diagnosticScales, IM_ARRAYSIZE(diagnosticScales));
         ImGui::EndDisabled();
-        ImGui::Checkbox("DLSS input preparation only", &m_dlssInputPreparation);
+        InspectorLayout::Checkbox("DLSS input preparation only", &m_dlssInputPreparation);
 
-        if(!dlssEnabled && m_dlssCanRetry && ImGui::Button("Retry diagnostic upscaling"))
+        if(!dlssEnabled && m_dlssCanRetry && InspectorLayout::Button("Retry diagnostic upscaling"))
         {
             m_dlssRetry = true;
         }
@@ -1935,7 +1937,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
 
         if (m_pathTraceCameraJitterActive)
         {
-            ImGui::Text("Jitter phase %u/%u: (%+.3f, %+.3f) px", m_pathTraceCameraJitterPhase,
+            InspectorLayout::Text("Jitter phase %u/%u: (%+.3f, %+.3f) px", m_pathTraceCameraJitterPhase,
                         m_pathTraceCameraJitterPhaseCount, m_pathTraceCameraJitterX, m_pathTraceCameraJitterY);
         }
 
@@ -1951,12 +1953,12 @@ void DebugUI::DrawPathTraceReferenceSettings()
         ImGui::SeparatorText("Transparency");
         OverrideCheckbox("Path-traced transparency (P-03)", GetEffectiveRenderingSettings().pathTracing.pathTracedTransparency,
             m_renderingOverrides.pathTracedTransparency, RenderingOverrideField::pathTracedTransparency);
-        ImGui::Checkbox("Glass mirror ray", &m_forwardMirror);
+        InspectorLayout::Checkbox("Glass mirror ray", &m_forwardMirror);
         ImGui::SameLine();
-        ImGui::Checkbox("Glass diffuse ray", &m_forwardDiffuseRay);
+        InspectorLayout::Checkbox("Glass diffuse ray", &m_forwardDiffuseRay);
         ImGui::SameLine();
-        ImGui::Checkbox("Glass refraction", &m_forwardRefraction);
-        ImGui::Checkbox("Glass: stable cache read", &m_forwardStableCache);
+        InspectorLayout::Checkbox("Glass refraction", &m_forwardRefraction);
+        InspectorLayout::Checkbox("Glass: stable cache read", &m_forwardStableCache);
 
         if (ImGui::IsItemHovered())
         {
@@ -1964,7 +1966,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
                 "instead of its fast resolved value, which flickers as blobs because nothing denoises the glass layer.");
         }
 
-        ImGui::Checkbox("Glass refraction: all thick glass", &m_forwardThickRefraction);
+        InspectorLayout::Checkbox("Glass refraction: all thick glass", &m_forwardThickRefraction);
 
         if (ImGui::IsItemHovered())
         {
@@ -1973,7 +1975,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
                 "copy is taken before denoising, so it speckles.");
         }
 
-        ImGui::Checkbox("Glass diffuse ray: frosted glass", &m_forwardFrostedDiffuseRay);
+        InspectorLayout::Checkbox("Glass diffuse ray: frosted glass", &m_forwardFrostedDiffuseRay);
 
         if (ImGui::IsItemHovered())
         {
@@ -1981,7 +1983,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
                 "they take the environment's light instead (the ray sparkled on them).");
         }
 
-        ImGui::Checkbox("Glass refraction: up to 4 copies", &m_forwardMultipleCopies);
+        InspectorLayout::Checkbox("Glass refraction: up to 4 copies", &m_forwardMultipleCopies);
 
         if (ImGui::IsItemHovered())
         {
@@ -1990,7 +1992,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
                 "after it is missing behind refracting glass (about 0.3 ms less on NeonCity).");
         }
 
-        ImGui::Checkbox("Glass mirror: all tile Lights", &m_forwardMirrorAllTileLights);
+        InspectorLayout::Checkbox("Glass mirror: all tile Lights", &m_forwardMirrorAllTileLights);
 
         if (ImGui::IsItemHovered())
         {
@@ -1999,7 +2001,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
                 "reflections.");
         }
 
-        ImGui::Checkbox("Glass refraction: smoothed background", &m_forwardSmoothedRefraction);
+        InspectorLayout::Checkbox("Glass refraction: smoothed background", &m_forwardSmoothedRefraction);
 
         if (ImGui::IsItemHovered())
         {
@@ -2009,7 +2011,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
                 "about 0.19 ms). Off: the raw image.");
         }
 
-        ImGui::Checkbox("Glass diffuse: smoothed", &m_forwardSmoothedDiffuse);
+        InspectorLayout::Checkbox("Glass diffuse: smoothed", &m_forwardSmoothedDiffuse);
 
         if (ImGui::IsItemHovered())
         {
@@ -2017,7 +2019,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
                 "object motion and restarts where the glass at a pixel changes). Off: one ray's light per frame.");
         }
 
-        ImGui::Checkbox("Glass mirror: cache lighting", &m_forwardMirrorCacheLighting);
+        InspectorLayout::Checkbox("Glass mirror: cache lighting", &m_forwardMirrorCacheLighting);
 
         if (ImGui::IsItemHovered())
         {
@@ -2026,7 +2028,7 @@ void DebugUI::DrawPathTraceReferenceSettings()
                 "pixel where the hit is hidden on screen. Noisier than the default (Josh 20:21Z).");
         }
 
-        ImGui::Checkbox("Glass mirror: cache bounce (old)", &m_forwardMirrorCacheBounce);
+        InspectorLayout::Checkbox("Glass mirror: cache bounce (old)", &m_forwardMirrorCacheBounce);
 
         if (ImGui::IsItemHovered())
         {
@@ -2050,14 +2052,14 @@ void DebugUI::DrawPathTraceReferenceSettings()
     }
     else if (m_pathTraceActiveLastFrame)
     {
-        ImGui::Text("Accumulated %u / %u samples per pixel", m_pathTraceAccumulatedSamples,
+        InspectorLayout::Text("Accumulated %u / %u samples per pixel", m_pathTraceAccumulatedSamples,
                     quality.maxAccumulatedSamples);
-        ImGui::Text("Accumulation memory: %.2f MiB",
+        InspectorLayout::Text("Accumulation memory: %.2f MiB",
                     static_cast<double>(m_pathTraceResourceBytes) / (1024.0 * 1024.0));
     }
     else
     {
-        ImGui::TextUnformatted("Waiting for a scene with ray-traced geometry.");
+        InspectorLayout::TextUnformatted("Waiting for a scene with ray-traced geometry.");
     }
 
     ImGui::Separator();

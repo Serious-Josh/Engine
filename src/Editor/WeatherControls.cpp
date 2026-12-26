@@ -5,6 +5,7 @@
 // Global tier; a click on a Local or Regional map picks the column the sounding view (a Skew-T diagram) shows. Volumes and steering
 // areas are drawn in the viewport.
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/SliderInput.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
@@ -42,7 +43,7 @@ namespace
         std::array<char, WeatherProfile::MaximumNameLength + 1> buffer{};
         std::strncpy(buffer.data(), value.c_str(), buffer.size() - 1);
 
-        if(!ImGui::InputText(label, buffer.data(), buffer.size()))
+        if(!InspectorLayout::InputText(label, buffer.data(), buffer.size()))
         {
             return false;
         }
@@ -66,7 +67,7 @@ namespace
 
     bool DragDouble(const char* label, double& value, float speed, double minimum, double maximum, const char* format)
     {
-        return ImGui::DragScalar(label, ImGuiDataType_Double, &value, speed, &minimum, &maximum, format);
+        return InspectorLayout::DragScalar(label, ImGuiDataType_Double, &value, speed, &minimum, &maximum, format);
     }
 
     // The profiles a pinned choice, volume or steering entry can name: the scene's, then the built-in ones not shadowed by them.
@@ -99,7 +100,7 @@ namespace
         bool changed = false;
         const std::string preview = value.empty() ? std::string(emptyLabel) : value;
 
-        if(ImGui::BeginCombo(label, preview.c_str()))
+        if(InspectorLayout::BeginCombo(label, preview.c_str()))
         {
             if(ImGui::Selectable(emptyLabel, value.empty()))
             {
@@ -577,7 +578,7 @@ bool Editor::ReplayWeather(IDemoScene& scene, const WeatherEdit& edit, bool redo
 
 void Editor::DrawSkyWeatherSection(IDemoScene& scene, FileBackedDemoScene& owner, const SceneDocument& document)
 {
-    if(!ImGui::CollapsingHeader("Weather"))
+    if(!InspectorLayout::CollapsingHeader("Weather"))
     {
         return;
     }
@@ -605,7 +606,7 @@ void Editor::DrawSkyWeatherSection(IDemoScene& scene, FileBackedDemoScene& owner
 
     if(owner.GetEffectiveSkyType() != SkyType::Physical)
     {
-        ImGui::TextDisabled("Weather drives the clouds of a physically based sky (Sky Type above).");
+        InspectorLayout::TextDisabled("Weather drives the clouds of a physically based sky (Sky Type above).");
     }
 
     ImGui::BeginDisabled(!editable);
@@ -614,7 +615,7 @@ void Editor::DrawSkyWeatherSection(IDemoScene& scene, FileBackedDemoScene& owner
     bool commit = false;
     bool editing = false;
 
-    if(ImGui::Checkbox("Weather block", &enabled))
+    if(InspectorLayout::Checkbox("Weather block", &enabled))
     {
         requested = enabled ? std::optional<WeatherSettings>(WeatherSettings{}) : std::nullopt;
         commit = true;
@@ -660,7 +661,7 @@ void Editor::DrawSkyWeatherSection(IDemoScene& scene, FileBackedDemoScene& owner
 
     if(!m_weatherStatus.empty())
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_weatherStatus.c_str());
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_weatherStatus.c_str());
     }
 
     DrawWeatherRunning();
@@ -673,7 +674,7 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
     const std::vector<std::string> profiles = ProfileNames(edited, library.get());
     int mode = edited.mode == WeatherMode::Simulated ? 1 : 0;
 
-    if(ImGui::Combo("Mode", &mode, "Pinned\0Simulated\0"))
+    if(InspectorLayout::Combo("Mode", &mode, "Pinned\0Simulated\0"))
     {
         edited.mode = mode == 1 ? WeatherMode::Simulated : WeatherMode::Pinned;
         commit = true;
@@ -693,7 +694,7 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
     ImGui::SeparatorText("Place and date");
     Route(DragDouble("Latitude", edited.latitudeDegrees, 0.1f, -89.0, 89.0, "%.2f deg"), commit, editing);
     Route(DragDouble("Longitude", edited.longitudeDegrees, 0.1f, -180.0, 180.0, "%.2f deg"), commit, editing);
-    Route(ImGui::DragFloat("North", &edited.northDegrees, 0.5f, -180.0f, 180.0f, "%.1f deg"), commit, editing);
+    Route(InspectorLayout::DragFloat("North", &edited.northDegrees, 0.5f, -180.0f, 180.0f, "%.1f deg"), commit, editing);
     Tooltip("The direction of geographic north in the World: degrees from world +z toward +x.");
     int month = edited.month;
 
@@ -714,40 +715,40 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
     }
 
     Route(false, commit, editing);
-    Route(ImGui::DragFloat("Start hour", &edited.startHour, 0.05f, 0.0f, 24.0f, "%.2f h"), commit, editing);
+    Route(InspectorLayout::DragFloat("Start hour", &edited.startHour, 0.05f, 0.0f, 24.0f, "%.2f h"), commit, editing);
     Tooltip("Local solar time the weather starts at (the game drives the sun; this places the first hour on the planet's clock).");
     std::uint64_t seed = edited.seed;
 
-    if(ImGui::InputScalar("Seed", ImGuiDataType_U64, &seed))
+    if(InspectorLayout::InputScalar("Seed", ImGuiDataType_U64, &seed))
     {
         edited.seed = seed;
         commit = true;
     }
 
     Tooltip("The same seed gives the same weather.");
-    Route(ImGui::DragFloat("Time scale", &edited.timeScale, 1.0f, 0.0f, WeatherSettings::MaximumTimeScale, "%.1fx",
+    Route(InspectorLayout::DragFloat("Time scale", &edited.timeScale, 1.0f, 0.0f, WeatherSettings::MaximumTimeScale, "%.1fx",
         ImGuiSliderFlags_Logarithmic), commit, editing);
     Tooltip("Weather time = game time x this (0 pauses). The running weather's own controls below change only this session.");
 
-    if(edited.mode == WeatherMode::Simulated && ImGui::TreeNode("Climate"))
+    if(edited.mode == WeatherMode::Simulated && InspectorLayout::TreeNode("Climate"))
     {
         int ocean = edited.ocean == WeatherOcean::Slab ? 1 : 0;
 
-        if(ImGui::Combo("Ocean", &ocean, "Prescribed\0Slab\0"))
+        if(InspectorLayout::Combo("Ocean", &ocean, "Prescribed\0Slab\0"))
         {
             edited.ocean = ocean == 1 ? WeatherOcean::Slab : WeatherOcean::Prescribed;
             commit = true;
         }
 
-        Route(ImGui::DragFloat("Sea surface anomaly", &edited.climate.seaSurfaceAnomalyK, 0.05f, -10.0f, 10.0f, "%+.2f K"), commit,
+        Route(InspectorLayout::DragFloat("Sea surface anomaly", &edited.climate.seaSurfaceAnomalyK, 0.05f, -10.0f, 10.0f, "%+.2f K"), commit,
             editing);
-        Route(ImGui::DragFloat("Air temperature offset", &edited.climate.temperatureOffsetK, 0.05f, -20.0f, 20.0f, "%+.2f K"), commit,
+        Route(InspectorLayout::DragFloat("Air temperature offset", &edited.climate.temperatureOffsetK, 0.05f, -20.0f, 20.0f, "%+.2f K"), commit,
             editing);
-        Route(ImGui::DragFloat("Humidity scale", &edited.climate.humidityScale, 0.01f, 0.0f, 3.0f, "%.2f"), commit, editing);
+        Route(InspectorLayout::DragFloat("Humidity scale", &edited.climate.humidityScale, 0.01f, 0.0f, 3.0f, "%.2f"), commit, editing);
         ImGui::TreePop();
     }
 
-    if(ImGui::TreeNode("Volumes", "Volumes (%zu)", edited.volumes.size()))
+    if(InspectorLayout::TreeNode("Volumes", "Volumes (%zu)", edited.volumes.size()))
     {
         std::optional<std::size_t> removed;
 
@@ -756,18 +757,18 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
             WeatherVolume& volume = edited.volumes[index];
             ImGui::PushID(int(index));
 
-            if(ImGui::TreeNode("Volume", "%s%s", volume.name.c_str(), volume.enabled ? "" : " (off)"))
+            if(InspectorLayout::TreeNode("Volume", "%s%s", volume.name.c_str(), volume.enabled ? "" : " (off)"))
             {
                 Route(InputName("Name", volume.name), commit, editing);
 
-                if(ImGui::Checkbox("Enabled", &volume.enabled))
+                if(InspectorLayout::Checkbox("Enabled", &volume.enabled))
                 {
                     commit = true;
                 }
 
                 int kind = volume.kind == WeatherVolumeKind::Nudge ? 1 : 0;
 
-                if(ImGui::Combo("Kind", &kind, "Force\0Nudge\0"))
+                if(InspectorLayout::Combo("Kind", &kind, "Force\0Nudge\0"))
                 {
                     volume.kind = kind == 1 ? WeatherVolumeKind::Nudge : WeatherVolumeKind::Force;
                     commit = true;
@@ -775,18 +776,18 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
 
                 int shape = volume.shape == WeatherVolumeShape::Sphere ? 1 : 0;
 
-                if(ImGui::Combo("Shape", &shape, "Box\0Sphere\0"))
+                if(InspectorLayout::Combo("Shape", &shape, "Box\0Sphere\0"))
                 {
                     volume.shape = shape == 1 ? WeatherVolumeShape::Sphere : WeatherVolumeShape::Box;
                     commit = true;
                 }
 
-                Route(ImGui::DragScalarN("Center", ImGuiDataType_Double, volume.centerMeters.data(), 3, 10.0f, nullptr, nullptr, "%.0f m"),
+                Route(InspectorLayout::DragScalarN("Center", ImGuiDataType_Double, volume.centerMeters.data(), 3, 10.0f, nullptr, nullptr, "%.0f m"),
                     commit, editing);
-                Route(ImGui::DragFloat3("Half extents", volume.halfExtentsMeters.data(), 10.0f, 1.0f, WeatherVolume::MaximumExtentMeters,
+                Route(InspectorLayout::DragFloat3("Half extents", volume.halfExtentsMeters.data(), 10.0f, 1.0f, WeatherVolume::MaximumExtentMeters,
                     "%.0f m"), commit, editing);
-                Route(ImGui::DragFloat("Yaw", &volume.yawDegrees, 0.5f, -180.0f, 180.0f, "%.1f deg"), commit, editing);
-                Route(ImGui::DragFloat("Falloff", &volume.falloffMeters, 10.0f, 0.0f, WeatherVolume::MaximumExtentMeters, "%.0f m"), commit,
+                Route(InspectorLayout::DragFloat("Yaw", &volume.yawDegrees, 0.5f, -180.0f, 180.0f, "%.1f deg"), commit, editing);
+                Route(InspectorLayout::DragFloat("Falloff", &volume.falloffMeters, 10.0f, 0.0f, WeatherVolume::MaximumExtentMeters, "%.0f m"), commit,
                     editing);
                 Route(SliderInput::SliderFloat("Strength", &volume.strength, 0.0f, 1.0f, "%.2f"), commit, editing);
                 Route(SliderInput::SliderInt("Priority", &volume.priority, -WeatherVolume::MaximumPriority, WeatherVolume::MaximumPriority), commit,
@@ -801,22 +802,22 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
                 }
                 else
                 {
-                    Route(ImGui::DragFloat("Heat", &volume.heatWattsPerSquareMeter, 1.0f, -WeatherVolume::MaximumHeatWattsPerSquareMeter,
+                    Route(InspectorLayout::DragFloat("Heat", &volume.heatWattsPerSquareMeter, 1.0f, -WeatherVolume::MaximumHeatWattsPerSquareMeter,
                         WeatherVolume::MaximumHeatWattsPerSquareMeter, "%.0f W/m2"), commit, editing);
-                    Route(ImGui::DragFloat("Moisture", &volume.moistureMillimetersPerDay, 0.1f, -WeatherVolume::MaximumMoistureMillimetersPerDay,
+                    Route(InspectorLayout::DragFloat("Moisture", &volume.moistureMillimetersPerDay, 0.1f, -WeatherVolume::MaximumMoistureMillimetersPerDay,
                         WeatherVolume::MaximumMoistureMillimetersPerDay, "%.1f mm/day"), commit, editing);
-                    Route(ImGui::DragFloat("Lift", &volume.liftMetersPerSecond, 0.01f, -WeatherVolume::MaximumLiftMetersPerSecond,
+                    Route(InspectorLayout::DragFloat("Lift", &volume.liftMetersPerSecond, 0.01f, -WeatherVolume::MaximumLiftMetersPerSecond,
                         WeatherVolume::MaximumLiftMetersPerSecond, "%.2f m/s"), commit, editing);
                     int surface = int(volume.surface);
 
-                    if(ImGui::Combo("Surface", &surface, "Unchanged\0Sea\0Land\0Forest\0Urban\0Ice\0"))
+                    if(InspectorLayout::Combo("Surface", &surface, "Unchanged\0Sea\0Land\0Forest\0Urban\0Ice\0"))
                     {
                         volume.surface = WeatherSurfaceType(surface);
                         commit = true;
                     }
                 }
 
-                if(ImGui::Button("Remove"))
+                if(InspectorLayout::Button("Remove"))
                 {
                     removed = index;
                 }
@@ -835,7 +836,7 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
 
         ImGui::BeginDisabled(edited.volumes.size() >= WeatherSettings::MaximumVolumes);
 
-        if(ImGui::Button("Add Volume"))
+        if(InspectorLayout::Button("Add Volume"))
         {
             WeatherVolume volume;
             volume.name = "Weather Volume " + std::to_string(edited.volumes.size() + 1);
@@ -847,7 +848,7 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
         ImGui::TreePop();
     }
 
-    if(edited.mode == WeatherMode::Simulated && ImGui::TreeNode("Steering", "Steering (%zu)", edited.steering.size()))
+    if(edited.mode == WeatherMode::Simulated && InspectorLayout::TreeNode("Steering", "Steering (%zu)", edited.steering.size()))
     {
         std::optional<std::size_t> removed;
 
@@ -856,11 +857,11 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
             WeatherSteering& steering = edited.steering[index];
             ImGui::PushID(int(index));
 
-            if(ImGui::TreeNode("Steering", "%s%s", steering.name.c_str(), steering.enabled ? "" : " (off)"))
+            if(InspectorLayout::TreeNode("Steering", "%s%s", steering.name.c_str(), steering.enabled ? "" : " (off)"))
             {
                 Route(InputName("Name", steering.name), commit, editing);
 
-                if(ImGui::Checkbox("Enabled", &steering.enabled))
+                if(InspectorLayout::Checkbox("Enabled", &steering.enabled))
                 {
                     commit = true;
                 }
@@ -870,9 +871,9 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
                     commit = true;
                 }
 
-                Route(ImGui::DragScalarN("Center", ImGuiDataType_Double, steering.centerMeters.data(), 2, 100.0f, nullptr, nullptr, "%.0f m"),
+                Route(InspectorLayout::DragScalarN("Center", ImGuiDataType_Double, steering.centerMeters.data(), 2, 100.0f, nullptr, nullptr, "%.0f m"),
                     commit, editing);
-                Route(ImGui::DragFloat("Radius", &steering.radiusMeters, 100.0f, 1.0f, WeatherVolume::MaximumExtentMeters, "%.0f m"), commit,
+                Route(InspectorLayout::DragFloat("Radius", &steering.radiusMeters, 100.0f, 1.0f, WeatherVolume::MaximumExtentMeters, "%.0f m"), commit,
                     editing);
                 Route(DragDouble("Start", steering.startHours, 0.05f, 0.0, WeatherSteering::MaximumHours, "%.2f h"), commit, editing);
                 Route(DragDouble("Peak", steering.peakHours, 0.05f, 0.0, WeatherSteering::MaximumHours, "%.2f h"), commit, editing);
@@ -880,7 +881,7 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
                 Route(SliderInput::SliderFloat("Strength", &steering.strength, 0.0f, 1.0f, "%.2f"), commit, editing);
                 Tooltip("1: the air relaxes toward the profile's targets over one hour at the peak; 0.1: over ten hours.");
 
-                if(ImGui::Button("Remove"))
+                if(InspectorLayout::Button("Remove"))
                 {
                     removed = index;
                 }
@@ -899,7 +900,7 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
 
         ImGui::BeginDisabled(edited.steering.size() >= WeatherSettings::MaximumSteering);
 
-        if(ImGui::Button("Add Steering"))
+        if(InspectorLayout::Button("Add Steering"))
         {
             WeatherSteering steering;
             steering.name = "Steering " + std::to_string(edited.steering.size() + 1);
@@ -911,7 +912,7 @@ void Editor::DrawWeatherBlockFields(WeatherSettings& edited, bool& commit, bool&
         ImGui::TreePop();
     }
 
-    ImGui::TextDisabled("%zu scene profile(s); built-in profiles: assets/Weather/Profiles.json.", edited.profiles.size());
+    InspectorLayout::TextDisabled("%zu scene profile(s); built-in profiles: assets/Weather/Profiles.json.", edited.profiles.size());
 }
 
 void Editor::DrawWeatherRunning()
@@ -920,7 +921,7 @@ void Editor::DrawWeatherRunning()
 
     if(m_weatherSystem == nullptr || !m_weatherSystem->Active())
     {
-        ImGui::TextDisabled("No weather is running (a physically based sky with a Weather block).");
+        InspectorLayout::TextDisabled("No weather is running (a physically based sky with a Weather block).");
 
         if(m_weatherSystem != nullptr)
         {
@@ -932,16 +933,16 @@ void Editor::DrawWeatherRunning()
 
     Weather::WeatherSystem& weather = *m_weatherSystem;
     const double hours = weather.TimeSeconds() / 3600.0;
-    ImGui::Text("Weather time %.2f h (%s, %.1fx)", hours, weather.Simulated() ? "simulated" : "pinned", weather.TimeScale());
+    InspectorLayout::Text("Weather time %.2f h (%s, %.1fx)", hours, weather.Simulated() ? "simulated" : "pinned", weather.TimeScale());
 
     if(!weather.Problem().empty())
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", weather.Problem().c_str());
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", weather.Problem().c_str());
     }
 
     const bool paused = weather.TimeScale() <= 0.0f;
 
-    if(ImGui::Button(paused ? "Play" : "Pause"))
+    if(InspectorLayout::Button(paused ? "Play" : "Pause"))
     {
         if(paused)
         {
@@ -956,7 +957,7 @@ void Editor::DrawWeatherRunning()
 
     ImGui::SameLine();
 
-    if(ImGui::Button("Step 10 min"))
+    if(InspectorLayout::Button("Step 10 min"))
     {
         weather.Skip(600.0);
     }
@@ -965,45 +966,45 @@ void Editor::DrawWeatherRunning()
     float scale = weather.TimeScale();
     ImGui::SetNextItemWidth(120.0f);
 
-    if(ImGui::DragFloat("Session scale", &scale, 1.0f, 0.0f, WeatherSettings::MaximumTimeScale, "%.1fx", ImGuiSliderFlags_Logarithmic))
+    if(InspectorLayout::DragFloat("Session scale", &scale, 1.0f, 0.0f, WeatherSettings::MaximumTimeScale, "%.1fx", ImGuiSliderFlags_Logarithmic))
     {
         weather.SetTimeScale(scale);
     }
 
     Tooltip("This session's time scale (not saved; the block's Time scale is the authored one).");
     ImGui::SetNextItemWidth(160.0f);
-    ImGui::SliderFloat("##Scrub", &m_weatherScrubHours, 0.5f, 48.0f, "%.1f h ahead");
+    InspectorLayout::SliderFloat("##Scrub", &m_weatherScrubHours, 0.5f, 48.0f, "%.1f h ahead");
     ImGui::SameLine();
 
-    if(ImGui::Button("Scrub forward"))
+    if(InspectorLayout::Button("Scrub forward"))
     {
         weather.Skip(double(m_weatherScrubHours) * 3600.0);
     }
 
     Tooltip("Shows the weather this much later: the simulation catches up on the worker, coarsened (whole Regional steps).");
     const Weather::WeatherStatistics& statistics = weather.Statistics();
-    ImGui::TextDisabled("Worker: state %.1f ms, pack %.2f ms; main thread %.3f ms per frame", statistics.produceMilliseconds,
+    InspectorLayout::TextDisabled("Worker: state %.1f ms, pack %.2f ms; main thread %.3f ms per frame", statistics.produceMilliseconds,
         statistics.packMilliseconds, statistics.updateMilliseconds);
 
-    if(!statistics.stages.empty() && ImGui::TreeNode("Stages"))
+    if(!statistics.stages.empty() && InspectorLayout::TreeNode("Stages"))
     {
         for(const auto& [name, milliseconds] : statistics.stages)
         {
-            ImGui::Text("%s: %.2f ms", name.c_str(), milliseconds);
+            InspectorLayout::Text("%s: %.2f ms", name.c_str(), milliseconds);
         }
 
         ImGui::TreePop();
     }
 
-    ImGui::Checkbox("Draw volumes and steering in the viewport", &m_showWeatherGizmos);
+    InspectorLayout::Checkbox("Draw volumes and steering in the viewport", &m_showWeatherGizmos);
 
-    if(ImGui::TreeNode("Map"))
+    if(InspectorLayout::TreeNode("Map"))
     {
         DrawWeatherMap();
         ImGui::TreePop();
     }
 
-    if(weather.Simulated() && ImGui::TreeNode("Sounding"))
+    if(weather.Simulated() && InspectorLayout::TreeNode("Sounding"))
     {
         DrawWeatherSounding();
         ImGui::TreePop();
@@ -1020,12 +1021,12 @@ void Editor::DrawWeatherMap()
 
     if(!state)
     {
-        ImGui::TextDisabled("No weather state yet.");
+        InspectorLayout::TextDisabled("No weather state yet.");
         return;
     }
 
-    ImGui::Combo("Tier", &m_weatherMapTier, "Local (192 km)\0Regional (2560 km)\0Global\0");
-    ImGui::Combo("Field", &m_weatherMapField, MapFieldNames);
+    InspectorLayout::Combo("Tier", &m_weatherMapTier, "Local (192 km)\0Regional (2560 km)\0Global\0");
+    InspectorLayout::Combo("Field", &m_weatherMapField, MapFieldNames);
     const MapField field = MapField(m_weatherMapField);
     MapScalars map;
     const Weather::Grid* grid = nullptr;
@@ -1034,7 +1035,7 @@ void Editor::DrawWeatherMap()
     {
         if(!state->global)
         {
-            ImGui::TextDisabled("The Global tier runs only with simulated weather.");
+            InspectorLayout::TextDisabled("The Global tier runs only with simulated weather.");
             return;
         }
 
@@ -1046,7 +1047,7 @@ void Editor::DrawWeatherMap()
 
         if(grid->Empty())
         {
-            ImGui::TextDisabled(m_weatherMapTier == 0 ? "This weather has no Local grid (a pinned sky is uniform)." :
+            InspectorLayout::TextDisabled(m_weatherMapTier == 0 ? "This weather has no Local grid (a pinned sky is uniform)." :
                 "The Regional tier runs only with simulated weather.");
             return;
         }
@@ -1056,7 +1057,7 @@ void Editor::DrawWeatherMap()
 
     if(!map.available)
     {
-        ImGui::TextDisabled("The Global tier keeps pressure, wind, temperature, rain and total cover.");
+        InspectorLayout::TextDisabled("The Global tier keeps pressure, wind, temperature, rain and total cover.");
         return;
     }
 
@@ -1158,7 +1159,7 @@ void Editor::DrawWeatherMap()
         }
     }
 
-    ImGui::TextDisabled("%.1f to %.1f %s%s", map.minimum, map.maximum, map.unit, field == MapField::Pressure ? ", isobars every 4 hPa" : "");
+    InspectorLayout::TextDisabled("%.1f to %.1f %s%s", map.minimum, map.maximum, map.unit, field == MapField::Pressure ? ", isobars every 4 hPa" : "");
 }
 
 void Editor::DrawWeatherSounding()
@@ -1171,12 +1172,12 @@ void Editor::DrawWeatherSounding()
     m_weatherSystem->RequestProfile(m_weatherSoundingPlace);
     const std::shared_ptr<const Weather::State> state = m_weatherSystem->NewestState();
     const Weather::ColumnProfile* profile = state && state->profile ? state->profile.get() : nullptr;
-    ImGui::Text("Column at x %.0f km, z %.0f km (pick another on the Local or Regional map)", (*m_weatherSoundingPlace)[0],
+    InspectorLayout::Text("Column at x %.0f km, z %.0f km (pick another on the Local or Regional map)", (*m_weatherSoundingPlace)[0],
         (*m_weatherSoundingPlace)[1]);
 
     if(profile == nullptr || profile->pressurePa.empty())
     {
-        ImGui::TextDisabled("Waiting for the next weather state.");
+        InspectorLayout::TextDisabled("Waiting for the next weather state.");
         return;
     }
 
@@ -1261,8 +1262,8 @@ void Editor::DrawWeatherSounding()
     draw.PopClipRect();
     const Weather::Sample sample = m_weatherSystem->At((*m_weatherSoundingPlace)[0] * 1000.0, (*m_weatherSoundingPlace)[1] * 1000.0);
     const double lclHeight = (profile->temperatureK.back() / 0.0065) * (1.0 - std::pow(lclPressure / profile->surfacePressurePa, 0.19));
-    ImGui::TextDisabled("Red: temperature, green: dew point, yellow: surface parcel; bars: cloud water.");
-    ImGui::Text("Surface %.0f hPa at %.0f m; LCL %.0f hPa (~%.0f m above ground); CAPE %.0f J/kg; mixed layer %.0f m; cover %.0f%%",
+    InspectorLayout::TextDisabled("Red: temperature, green: dew point, yellow: surface parcel; bars: cloud water.");
+    InspectorLayout::Text("Surface %.0f hPa at %.0f m; LCL %.0f hPa (~%.0f m above ground); CAPE %.0f J/kg; mixed layer %.0f m; cover %.0f%%",
         profile->surfacePressurePa / 100.0, profile->elevationMeters, lclPressure / 100.0, lclHeight, sample.ground.capeJoulesPerKilogram,
         sample.ground.boundaryLayerHeightMeters, sample.ground.totalCover * 100.0f);
 
@@ -1272,7 +1273,7 @@ void Editor::DrawWeatherSounding()
 
         if(clouds.cover > 0.01f)
         {
-            ImGui::Text("S%zu %s: %.0f%% from %.2f km, %.2f km deep", slot + 1, Weather::CloudGenusName(clouds.genus), clouds.cover * 100.0f,
+            InspectorLayout::Text("S%zu %s: %.0f%% from %.2f km, %.2f km deep", slot + 1, Weather::CloudGenusName(clouds.genus), clouds.cover * 100.0f,
                 clouds.baseKm, clouds.depthKm);
         }
     }

@@ -1169,8 +1169,9 @@ void Engine::AdvanceLevelReveals(FileBackedDemoScene& owner)
     // ECS phase 9 (9e-9): the reveal gate. Every mesh of the level resident (the residency path landed them) and every texture
     // bound (decal phase P3: its decals listed and their decal materials' textures resident), or the wait budget
     // spent (a mesh that cannot load does not hold its level hidden); its lights reach the extract with the reveal. Also the
-    // pipelines its materials need first (p1-08), so the reveal compiles none on this thread. Play's activation frame stays
-    // fixed: it does not follow compile timing.
+    // pipelines its materials need first (p1-08), so the reveal compiles none on this thread. Matter MP6: its Matter substances
+    // and sprite atlases loaded (its volumes and emitters start with the reveal). Play's activation frame stays fixed: it does not
+    // follow compile timing.
     for(auto wait = m_levelRevealWaits.begin(); wait != m_levelRevealWaits.end();)
     {
         const std::size_t row = wait->levelIndex + 1;
@@ -1190,7 +1191,7 @@ void Engine::AdvanceLevelReveals(FileBackedDemoScene& owner)
                 !m_physicsSimulation.IsLevelAwaitingCollisions(*owner.m_runtime, static_cast<std::uint32_t>(row)) :
             (owner.m_runtime->AreLevelMeshesResident(row) && m_renderer.AreFirstUsePipelinesReady() &&
                 !m_renderer.AreOpaqueRebuildsWaiting() && AreLevelTexturesReady(owner, wait->levelIndex) &&
-                owner.m_runtime->AreLevelDecalsReady(row)) ||
+                owner.m_runtime->AreLevelDecalsReady(row) && owner.m_runtime->IsLevelMatterReady(row)) ||
                 std::chrono::steady_clock::now() - wait->since >= LevelRevealWait;
 
         // What was spawned into it earlier comes back first, a few objects per frame.
@@ -1660,6 +1661,19 @@ bool Engine::AdvanceEditorMembership()
 }
 
 
+namespace
+{
+    // Ctrl+right-click creation: the object's origin goes `lift` metres off the surface along its normal (half a primitive's
+    // size so it rests on the surface; eye height for a Camera). Rotation is left as creation set it.
+    void PlaceOnSurface(SceneObjectDocument& object, const std::optional<Editor::SurfacePlacement>& placement, float lift)
+    {
+        if(placement)
+        {
+            object.transform.position = placement->point + placement->normal * lift;
+        }
+    }
+}
+
 bool Engine::BeginPrimitiveCreation(const Editor::PrimitiveCreationRequest& intent, std::string& error)
 {
     const auto preparePrimitive = [&](const std::filesystem::path& project, const SceneDocument& document,
@@ -1673,6 +1687,8 @@ bool Engine::BeginPrimitiveCreation(const Editor::PrimitiveCreationRequest& inte
         }
 
         object = PreparePrimitiveObject(document, intent.primitive, reference);
+        // Both primitives are one metre across, centred on their origin.
+        PlaceOnSurface(object, intent.placement, 0.5f);
         return true;
     };
 
@@ -1682,10 +1698,11 @@ bool Engine::BeginPrimitiveCreation(const Editor::PrimitiveCreationRequest& inte
 bool Engine::BeginEmptyObjectCreation(const Editor::EmptyObjectCreationRequest& intent, std::string& error)
 {
     // No asset work: an Empty Object references no mesh or material.
-    const auto prepareEmpty = [](const std::filesystem::path&, const SceneDocument& document,
+    const auto prepareEmpty = [placement = intent.placement](const std::filesystem::path&, const SceneDocument& document,
         SceneObjectDocument& object, std::string&)
     {
         object = PrepareEmptyObject(document);
+        PlaceOnSurface(object, placement, 0.0f);
         return true;
     };
 
@@ -1696,11 +1713,13 @@ bool Engine::BeginCameraObjectCreation(const Editor::CameraObjectCreationRequest
 {
     // The fly view is read only here, after BeginObjectCreation's eligibility checks pass, and is
     // never written: creation copies its pose into authored data.
-    const auto prepareCamera = [this](const std::filesystem::path&, const SceneDocument& document,
+    const auto prepareCamera = [this, placement = intent.placement](const std::filesystem::path&, const SceneDocument& document,
         SceneObjectDocument& object, std::string&)
     {
         const auto& view = m_demoSceneManager.TryGetActiveScene()->GetViewSettings().GetCamera();
         object = PrepareCameraObject(document, view.GetPosition(), view.GetTarget());
+        // Eye height above the surface, still looking the way the Editor view looks.
+        PlaceOnSurface(object, placement, 1.7f);
         return true;
     };
 
@@ -1710,11 +1729,13 @@ bool Engine::BeginCameraObjectCreation(const Editor::CameraObjectCreationRequest
 bool Engine::BeginLightObjectCreation(const Editor::LightObjectCreationRequest& intent, std::string& error)
 {
     // As for Cameras, the fly view is read only after the eligibility checks and never written.
-    const auto prepareLight = [this, type = intent.type](const std::filesystem::path&, const SceneDocument& document,
-        SceneObjectDocument& object, std::string&)
+    const auto prepareLight = [this, type = intent.type, placement = intent.placement](const std::filesystem::path&,
+        const SceneDocument& document, SceneObjectDocument& object, std::string&)
     {
         const auto& view = m_demoSceneManager.TryGetActiveScene()->GetViewSettings().GetCamera();
         object = PrepareLightObject(document, type, view.GetPosition(), view.GetTarget());
+        // Half a metre off the surface, so a Point Light is not buried in it; Spot/Area keep the view's direction.
+        PlaceOnSurface(object, placement, 0.5f);
         return true;
     };
 
@@ -1724,11 +1745,13 @@ bool Engine::BeginLightObjectCreation(const Editor::LightObjectCreationRequest& 
 bool Engine::BeginProbeVolumeObjectCreation(const Editor::ProbeVolumeObjectCreationRequest& intent, std::string& error)
 {
     // As for Cameras, the fly view is read only after the eligibility checks and never written.
-    const auto prepareProbeVolume = [this](const std::filesystem::path&, const SceneDocument& document,
-        SceneObjectDocument& object, std::string&)
+    const auto prepareProbeVolume = [this, placement = intent.placement](const std::filesystem::path&,
+        const SceneDocument& document, SceneObjectDocument& object, std::string&)
     {
         const auto& view = m_demoSceneManager.TryGetActiveScene()->GetViewSettings().GetCamera();
         object = PrepareProbeVolumeObject(document, view.GetPosition());
+        PlaceOnSurface(object, placement, 0.0f);
+
         return true;
     };
 

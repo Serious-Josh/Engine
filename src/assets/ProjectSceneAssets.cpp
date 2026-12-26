@@ -432,6 +432,12 @@ bool ScanProject(const ProjectPaths& paths, Scan& scan, std::string& error)
                 continue;
             }
 
+            // Assets in any folder: the walk is shared with asset discovery (ProjectAssetDiscovery), which needs every file.
+            if(!IsReservedAssetFolder(relative))
+            {
+                result.allFiles.push_back(relative);
+            }
+
             if(!ProjectAssetRegistry::PathsEqual(relative.extension(), ".scene"))
             {
                 continue;

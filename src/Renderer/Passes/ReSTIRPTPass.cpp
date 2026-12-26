@@ -848,6 +848,7 @@ ReSTIRPTConstants ReSTIRPTPass::MakeConstants(const ReSTIRPTSettings& settings, 
     constants.frameIndex = frameIndex;
     constants.counterIndex = settings.counters && m_counters.GetResource() ? m_counters.GetUAVDescriptorIndex() : 0xFFFFFFFFu;
     constants.tableLightCount = tableLightCount;
+    constants.unusedPadding = m_ptsCheckIndexForTesting;
     return constants;
 }
 

@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "DemoContent/FileBackedDemoScene.h"
 
 #include <imgui.h>
@@ -128,7 +129,7 @@ void Editor::DrawCharacterDriveToggle()
     bool driving = m_characterDrive.has_value();
     ImGui::BeginDisabled(!driving && (!m_characterDriveCandidate || !m_characterDiagnostics));
 
-    if(ImGui::Checkbox("Drive Controller", &driving))
+    if(InspectorLayout::Checkbox("Drive Controller", &driving))
     {
         if(driving && m_characterDriveCandidate && m_characterDiagnostics)
         {
@@ -154,7 +155,7 @@ void Editor::DrawCharacterDriveToggle()
     if(m_characterDrive)
     {
         ImGui::SameLine();
-        ImGui::TextColored(ImVec4(1.0f, 0.55f, 0.0f, 1.0f), "DRIVING %s", m_characterDrive->objectID.c_str());
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.55f, 0.0f, 1.0f), "DRIVING %s", m_characterDrive->objectID.c_str());
     }
 }
 
@@ -173,7 +174,7 @@ void Editor::DrawCharacterControllerDiagnostics(const SceneObjectMetadata& selec
 
     if(!diagnostics)
     {
-        ImGui::TextUnformatted("Unavailable: no published runtime state for this controller.");
+        InspectorLayout::TextUnformatted("Unavailable: no published runtime state for this controller.");
         return;
     }
 
@@ -190,39 +191,39 @@ void Editor::DrawCharacterControllerDiagnostics(const SceneObjectMetadata& selec
     const char* jumpNames[] = {"none", "accepted", "ignored (airborne)", "ignored (zero speed)"};
     const char* recoveryNames[] = {"not needed", "recovered", "UNRESOLVED (pose kept)"};
 
-    ImGui::Text("Session %llu, step %llu", static_cast<unsigned long long>(m_characterDiagnostics->sessionGeneration),
+    InspectorLayout::Text("Session %llu, step %llu", static_cast<unsigned long long>(m_characterDiagnostics->sessionGeneration),
         static_cast<unsigned long long>(m_characterDiagnostics->completedSteps));
-    ImGui::Text("State: %s", diagnostics->ground.grounded ? "Grounded" : "Airborne");
-    ImGui::Text("Runtime position: %s", vector(diagnostics->pose.position).c_str());
-    ImGui::Text("Vertical velocity: %.3f m/s", diagnostics->verticalVelocity);
+    InspectorLayout::Text("State: %s", diagnostics->ground.grounded ? "Grounded" : "Airborne");
+    InspectorLayout::Text("Runtime position: %s", vector(diagnostics->pose.position).c_str());
+    InspectorLayout::Text("Vertical velocity: %.3f m/s", diagnostics->verticalVelocity);
 
     if(diagnostics->ground.grounded)
     {
-        ImGui::Text("Ground normal: %s", vector(diagnostics->ground.normal).c_str());
-        ImGui::Text("Ground support: %s", diagnostics->groundObjectID.empty() ? "(controller or unregistered)" :
+        InspectorLayout::Text("Ground normal: %s", vector(diagnostics->ground.normal).c_str());
+        InspectorLayout::Text("Ground support: %s", diagnostics->groundObjectID.empty() ? "(controller or unregistered)" :
             diagnostics->groundObjectID.c_str());
     }
 
-    ImGui::Text("Last commands: move step %s, jump step %s", step(diagnostics->lastMovementCommandStep).c_str(),
+    InspectorLayout::Text("Last commands: move step %s, jump step %s", step(diagnostics->lastMovementCommandStep).c_str(),
         step(diagnostics->lastJumpRequestStep).c_str());
-    ImGui::Text("Last result: %s; jump %s%s%s", statusNames[static_cast<int>(diagnostics->lastStatus)],
+    InspectorLayout::Text("Last result: %s; jump %s%s%s", statusNames[static_cast<int>(diagnostics->lastStatus)],
         jumpNames[static_cast<int>(diagnostics->lastJumpOutcome)], diagnostics->stepped ? "; stepped" : "",
         diagnostics->snapped ? "; snapped" : "");
-    ImGui::Text("Moving bodies: %s", recoveryNames[static_cast<int>(diagnostics->recovery)]);
+    InspectorLayout::Text("Moving bodies: %s", recoveryNames[static_cast<int>(diagnostics->recovery)]);
 
     if(!diagnostics->carrierObjectID.empty())
     {
-        ImGui::Text("Carried by %s: %s", diagnostics->carrierObjectID.c_str(),
+        InspectorLayout::Text("Carried by %s: %s", diagnostics->carrierObjectID.c_str(),
             vector(diagnostics->carriedDisplacement).c_str());
     }
 
-    ImGui::Text("Contacts: %zu (showing %zu)", diagnostics->contactCount, diagnostics->contacts.size());
-    ImGui::Text("Trigger observer: %s; owned Trigger Collider: %s",
+    InspectorLayout::Text("Contacts: %zu (showing %zu)", diagnostics->contactCount, diagnostics->contacts.size());
+    InspectorLayout::Text("Trigger observer: %s; owned Trigger Collider: %s",
         diagnostics->observerRegistered ? "registered" : "missing",
         diagnostics->ownsTriggerCollider ? "follows runtime pose" : "none");
 
     if(!m_characterDriveStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_characterDriveStatus.c_str());
+        InspectorLayout::TextLine("%s", m_characterDriveStatus.c_str());
     }
 }

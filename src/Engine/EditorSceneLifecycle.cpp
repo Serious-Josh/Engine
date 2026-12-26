@@ -66,10 +66,46 @@ bool Engine::ResolveEditorSceneLocation(const std::filesystem::path& requested, 
 
 bool Engine::CanPerformSceneLifecycle(std::string& error) const
 {
-    const bool busy = m_pendingSceneObjectCreation || m_pendingSceneObjectRestoration || m_pendingSceneObjectDeletion ||
-        m_pendingMaterialAssignment || m_pendingViewportMaterialBinding || m_pendingEditorMembership ||
-        m_demoSceneManager.HasPendingSceneChange() || m_editor.HasPendingSceneHistoryOperation() ||
-        m_editor.HasBlockingObjectCreation() || m_buildGame.Poll().busy;
+    // Names every condition that blocks lifecycle commands, so a refusal can be traced in the log.
+    std::string reasons;
+    const auto addReason = [&reasons](bool condition, const char* name)
+    {
+        if(condition)
+        {
+            reasons += reasons.empty() ? "" : ", ";
+            reasons += name;
+        }
+    };
+
+    addReason(m_projectOwnershipLost, "project ownership lost");
+    addReason(m_pendingRelaunch.has_value(), "pending relaunch");
+    addReason(m_state != EngineState::Running, "engine not running");
+    addReason(m_startup.mode != EngineStartup::Mode::Editor, "not in Editor mode");
+    addReason(!m_activeProject, "no active project");
+    addReason(PhysicsBlocksSceneEdits(), "physics state blocks edits");
+    addReason(m_pendingSceneObjectCreation.has_value(), "pending object creation");
+    addReason(m_pendingSceneObjectRestoration.has_value(), "pending object restoration");
+    addReason(m_pendingSceneObjectDeletion.has_value(), "pending/staged object deletion");
+    addReason(m_pendingMaterialAssignment.has_value(), "pending material assignment");
+    addReason(m_pendingViewportMaterialBinding.has_value(), "pending viewport material binding");
+    addReason(m_pendingEditorMembership.has_value(), "pending scene membership");
+    addReason(m_demoSceneManager.HasPendingSceneChange(), "scene manager request pending");
+    addReason(m_editor.HasPendingSceneHistoryOperation(), "history replay pending");
+    addReason(m_editor.HasBlockingObjectCreation(), "blocking object creation");
+    addReason(m_buildGame.Poll().busy, "game build running");
+
+    // Logged only when the set of blocking conditions changes, never every frame. One Engine exists per process.
+    static std::string lastLoggedReasons;
+
+    if(reasons != lastLoggedReasons)
+    {
+        if(!reasons.empty())
+        {
+            Log::Warning("Scene lifecycle commands refused: " + reasons);
+        }
+
+        lastLoggedReasons = reasons;
+    }
 
     if(m_projectOwnershipLost)
     {
@@ -83,8 +119,7 @@ bool Engine::CanPerformSceneLifecycle(std::string& error) const
         return false;
     }
 
-    if(m_state != EngineState::Running || m_startup.mode != EngineStartup::Mode::Editor || !m_activeProject ||
-        PhysicsBlocksSceneEdits() || busy)
+    if(!reasons.empty())
     {
         error = "Finish pending edits/builds and stop physics before using scene or project lifecycle commands.";
         return false;

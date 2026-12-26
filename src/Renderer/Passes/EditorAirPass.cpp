@@ -453,7 +453,8 @@ std::uint32_t EditorAirPass::ExecutePieces(ID3D12GraphicsCommandList* commandLis
 }
 
 std::uint32_t EditorAirPass::ExecuteTemperature(ID3D12GraphicsCommandList* commandList, DescriptorHeap& descriptorHeap, RenderTarget& viewportColor,
-    DepthBuffer& viewportDepth, const Matrix4& viewProjection, const AirFieldBinding& field, const AirTemperatureRequest& request) const
+    DepthBuffer& viewportDepth, const Matrix4& viewProjection, const AirFieldBinding& field, const AirTemperatureRequest& request,
+    const AirMistBinding* mist) const
 {
     // The vectors' anchor placement over the whole window: the largest budget covers it at one-cell spacing (2 x 1,048,576 instances).
     AirVisualizationRequest box;
@@ -471,9 +472,21 @@ std::uint32_t EditorAirPass::ExecuteTemperature(ID3D12GraphicsCommandList* comma
         float displayRange;
         float pointHalfSize[2];
         float padding;
+        // AIR humidity H2: AirPointQuantity, the humidity pieces (UINT32_MAX: none; the air then reads as ambient) and the ambient.
+        std::uint32_t quantity;
+        std::uint32_t humidity0;
+        std::uint32_t humidity1;
+        float ambientTemperature;
+        float ambientVapor;
+        // AIR humidity H3: the skin words (UINT32_MAX: none).
+        std::uint32_t skin0;
+        std::uint32_t skin1;
+        std::uint32_t skinPadding;
     } constants{viewProjection, field, parameters, std::isfinite(request.displayRange) ? std::clamp(request.displayRange, 1.0f, 1000.0f) : 100.0f,
         {pixels / static_cast<float>((std::max)(1u, viewportColor.GetWidth())), pixels / static_cast<float>((std::max)(1u, viewportColor.GetHeight()))},
-        0.0f};
+        0.0f, static_cast<std::uint32_t>(request.quantity), mist ? mist->humidity0Index : UINT32_MAX, mist ? mist->humidity1Index : UINT32_MAX,
+        mist ? mist->ambientTemperature : 293.15f, mist ? mist->ambientVaporDensity : 0.0f, mist ? mist->skin0Index : UINT32_MAX,
+        mist ? mist->skin1Index : UINT32_MAX, 0};
     static_assert(sizeof(constants) == TemperatureConstantCount * sizeof(float));
 
     const std::uint32_t count = field.valid != 0 ? AirVectorCount(parameters) : 0;

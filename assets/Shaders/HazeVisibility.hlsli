@@ -5,7 +5,9 @@
 // volume (HazeVisibility.hlsl builds it, HazeVisibilityPass.h mirrors these constants). Slice k covers the camera distances
 // [near exp(k s), near exp((k + 1) s)) metres with s = ln(far / near) / slices; slice 0 also covers the air before it. A texel holds
 //   rgb  R: the ambient light that arrives (sky and bounced light) over the unoccluded sky's, per channel. 1 in open air, 0 in a closed
-//        dark room, above 1 beside sunlit surfaces (at most 4);
+//        dark room, above 1 beside sunlit surfaces (at most 4). AIR humidity H0 (MistLightingModel.h): over HazeLightReference, the
+//        sky's own wherever there is a sky, without the cap, so that R x HazeLightReference is the mean light that arrives (absolute)
+//        also at night, without an environment and in a lamp-lit room brighter than the sky;
 //   a    the sun's visibility.
 // The texture has two halves of HAZE_VISIBILITY_SIZE.z slices: first the extinction-weighted means from the camera to each slice's far
 // end, then the values in the slices themselves. Beyond the far distance air counts as open.
@@ -14,6 +16,16 @@ static const float HAZE_VISIBILITY_NEAR = 0.5f;
 static const float HAZE_VISIBILITY_FAR = 256.0f;
 // ln(far / near) / slices.
 static const float HAZE_VISIBILITY_LOG_STEP = 0.194947645f;
+
+// AIR humidity H0: the light R is a share of (render units, per channel): the unoccluded sky's mean radiance, but never below a floor, so
+// that a black or missing sky still gives a finite R. Render units are pre-exposed to the scene's reference EV, so with a black sky R stays
+// within half precision for light up to about 6 units (a lit room at the reference exposure is far below that).
+static const float HAZE_LIGHT_REFERENCE_FLOOR = 1.0e-4f;
+
+float3 HazeLightReference(float3 environmentRadiance)
+{
+    return max(environmentRadiance, HAZE_LIGHT_REFERENCE_FLOOR);
+}
 
 // The slice coordinate (slices) of a distance: k at the near end of slice k.
 float HazeVisibilitySlice(float distance)

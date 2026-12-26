@@ -1,5 +1,7 @@
 #include "assets/AssetRegistrySerializer.h"
+#include "assets/AssetMeta.h"
 #include "assets/MeshImportUnitsJson.h"
+#include "assets/MeshSlotUVJson.h"
 
 #include <Windows.h>
 
@@ -27,7 +29,14 @@ namespace
     constexpr int kSceneSchemaVersion = 10;
     // Decal phase P0: decal material assets.
     constexpr int kDecalMaterialSchemaVersion = 11;
-    constexpr int kSchemaVersion = kDecalMaterialSchemaVersion;
+    // Assets in any folder: materials, meshes and scripts may be registered in any folder. Every registry is written as schema
+    // 12 so that an older Engine.exe refuses it instead of misreading it (its folder rules would fail it, or later its
+    // reconciliation would clear references to missing assets that this Engine keeps). Schemas 1-11 are still read.
+    constexpr int kAnyFolderSchemaVersion = 12;
+    // Matter MP0: substance assets. A registry is written as 13 only when it holds a substance, so registries without one
+    // stay readable by an Engine.exe from before Matter.
+    constexpr int kSubstanceSchemaVersion = 13;
+    constexpr int kSchemaVersion = kSubstanceSchemaVersion;
 
     const char* AssetTypeToString(AssetType type)
     {
@@ -58,6 +67,8 @@ namespace
                 return "scene";
             case AssetType::DecalMaterial:
                 return "decalMaterial";
+            case AssetType::Substance:
+                return "substance";
             default:
                 return nullptr;
         }
@@ -139,6 +150,12 @@ namespace
             return true;
         }
 
+        if(value == "substance")
+        {
+            type = AssetType::Substance;
+            return true;
+        }
+
         if(value == "scene")
         {
             type = AssetType::Scene;
@@ -161,10 +178,20 @@ namespace
     }
 }
 
+const char* AssetRegistrySerializer::TypeName(AssetType type)
+{
+    return AssetTypeToString(type);
+}
+
+bool AssetRegistrySerializer::ParseTypeName(const std::string& name, AssetType& type)
+{
+    return ParseAssetType(name, type);
+}
+
 nlohmann::json AssetRegistrySerializer::Serialize(const ProjectAssetRegistry& registry)
 {
     nlohmann::json document = {
-        {"schemaVersion", 1},
+        {"schemaVersion", kAnyFolderSchemaVersion},
         {"assets", nlohmann::json::array()}
     };
 
@@ -204,6 +231,26 @@ nlohmann::json AssetRegistrySerializer::Serialize(const ProjectAssetRegistry& re
 
             document["assets"].back()["defaultMaterials"] = std::move(defaults);
             document["assets"].back()["defaultMaterialsSource"] = record.defaultMaterialsSource;
+        }
+
+        // UV tiling per mesh (U2): optional, so no schema change.
+        if(record.type == AssetType::Mesh)
+        {
+            if(auto uv = SerializeMeshSlotUVTransforms(record.defaultUVTransforms); !uv.empty())
+            {
+                document["assets"].back()["defaultUVTransforms"] = std::move(uv);
+            }
+        }
+
+        // Assets in any folder (schema 12): optional cache members.
+        if(record.missing)
+        {
+            document["assets"].back()["missing"] = true;
+        }
+
+        if(!record.digest.empty())
+        {
+            document["assets"].back()["digest"] = record.digest;
         }
 
         if(record.type == AssetType::Script)
@@ -249,6 +296,11 @@ nlohmann::json AssetRegistrySerializer::Serialize(const ProjectAssetRegistry& re
         if(record.type == AssetType::DecalMaterial)
         {
             document["schemaVersion"] = (std::max)(document["schemaVersion"].get<int>(), kDecalMaterialSchemaVersion);
+        }
+
+        if(record.type == AssetType::Substance)
+        {
+            document["schemaVersion"] = (std::max)(document["schemaVersion"].get<int>(), kSubstanceSchemaVersion);
         }
     }
 
@@ -338,6 +390,11 @@ bool AssetRegistrySerializer::Deserialize(
                 return Fail(errorMessage, "Decal material assets require registry schema 11.");
             }
 
+            if(type == AssetType::Substance && document["schemaVersion"].get<int>() < kSubstanceSchemaVersion)
+            {
+                return Fail(errorMessage, "Substance assets require registry schema 13.");
+            }
+
             if(type == AssetType::AcousticMaterial && document["schemaVersion"].get<int>() < kAcousticMaterialSchemaVersion)
             {
                 return Fail(errorMessage, "Acoustic material assets require registry schema 5.");
@@ -381,6 +438,16 @@ bool AssetRegistrySerializer::Deserialize(
                 return Fail(errorMessage, "Script, audio bank and scene registry paths must use canonical spelling.");
             }
 
+            if(entry.contains("missing") && entry.at("missing").is_boolean())
+            {
+                record.missing = entry.at("missing").get<bool>();
+            }
+
+            if(entry.contains("digest") && entry.at("digest").is_string())
+            {
+                record.digest = entry.at("digest").get<std::string>();
+            }
+
             if(entry.contains("importUnits"))
             {
                 if(type != AssetType::Mesh || document["schemaVersion"].get<int>() < 2)
@@ -418,6 +485,23 @@ bool AssetRegistrySerializer::Deserialize(
                 if(entry.contains("defaultMaterialsSource") && entry.at("defaultMaterialsSource").is_string())
                 {
                     record.defaultMaterialsSource = entry.at("defaultMaterialsSource").get<std::string>();
+                }
+            }
+
+            if(entry.contains("defaultUVTransforms"))
+            {
+                if(type != AssetType::Mesh)
+                {
+                    return Fail(errorMessage, "Default UV transforms require a mesh asset.");
+                }
+
+                try
+                {
+                    record.defaultUVTransforms = DeserializeMeshSlotUVTransforms(entry.at("defaultUVTransforms"));
+                }
+                catch(const std::exception& exception)
+                {
+                    return Fail(errorMessage, exception.what());
                 }
             }
 
@@ -505,6 +589,9 @@ bool AssetRegistrySerializer::SaveToFile(
 
         temporaryPath.clear();
 
+        // Assets in any folder (D2): every record this save added or moved (or whose mesh settings changed) gets its .meta.
+        AssetMeta::SyncAfterRegistrySave(path, registry);
+
         if (errorMessage)
         {
             errorMessage->clear();
@@ -540,7 +627,13 @@ bool AssetRegistrySerializer::LoadFromFile(
 
         const nlohmann::json document = nlohmann::json::parse(file);
 
-        return Deserialize(document, registry, errorMessage);
+        if(!Deserialize(document, registry, errorMessage))
+        {
+            return false;
+        }
+
+        AssetMeta::NoteRegistryLoaded(path, registry);
+        return true;
     }
     catch (const std::exception& exception)
     {

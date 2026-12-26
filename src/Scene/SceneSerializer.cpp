@@ -564,6 +564,22 @@ namespace
         }
     }
 
+    // The air; custom sky SK-3: the Sky Color pick only when set, so scenes without it are unchanged.
+    Json AirJson(const PhysicalSkySettings& sky)
+    {
+        Json air = {{"scatteringPerMeter", ToJson(sky.rayleighScattering)}, {"absorptionPerMeter", ToJson(sky.rayleighAbsorption)},
+            {"scaleHeightKm", sky.rayleighScaleHeightKm}};
+
+        if(sky.skyColorPick)
+        {
+            static const char* const modes[] = {"srgb", "displayP3", "rec2020"};
+            air["skyColor"] = {{"color", ToJson(sky.skyColorPick->color)}, {"mode", modes[std::min<int>(sky.skyColorPick->mode, 2)]},
+                {"thickness", sky.skyColorPick->thickness}};
+        }
+
+        return air;
+    }
+
     // Every field, grouped as the Sky window shows them, so a saved scene never depends on the defaults of a later version.
     Json ToJson(const PhysicalSkySettings& sky)
     {
@@ -571,8 +587,7 @@ namespace
             {"model", PhysicalSkyModelName(sky.model)},
             {"planet", {{"radiusKm", sky.planetRadiusKm}, {"seaLevelMeters", sky.seaLevelMeters},
                 {"atmosphereHeightKm", sky.atmosphereHeightKm}, {"groundAlbedo", ToJson(sky.groundAlbedo)}}},
-            {"air", {{"scatteringPerMeter", ToJson(sky.rayleighScattering)}, {"absorptionPerMeter", ToJson(sky.rayleighAbsorption)},
-                {"scaleHeightKm", sky.rayleighScaleHeightKm}}},
+            {"air", AirJson(sky)},
             {"aerosols", {{"scatteringPerMeter", ToJson(sky.mieScattering)}, {"absorptionPerMeter", ToJson(sky.mieAbsorption)},
                 {"anisotropy", sky.mieAnisotropy}, {"scaleHeightKm", sky.mieScaleHeightKm}}},
             {"ozone", {{"absorptionPerMeter", ToJson(sky.ozoneAbsorption)}, {"minimumAltitudeKm", sky.ozoneMinimumAltitudeKm},
@@ -732,10 +747,28 @@ namespace
         if(block.contains("air"))
         {
             const Json& air = block.at("air");
-            ValidateFields(air, {"scatteringPerMeter", "absorptionPerMeter", "scaleHeightKm"});
+            ValidateFields(air, {"scatteringPerMeter", "absorptionPerMeter", "scaleHeightKm", "skyColor"});
             readChannels(air, "scatteringPerMeter", sky.rayleighScattering);
             readChannels(air, "absorptionPerMeter", sky.rayleighAbsorption);
             readFloat(air, "scaleHeightKm", sky.rayleighScaleHeightKm);
+
+            // Custom sky SK-3: the Sky Color pick (optional).
+            if(air.contains("skyColor"))
+            {
+                const Json& pick = air.at("skyColor");
+                ValidateFields(pick, {"color", "mode", "thickness"});
+                PhysicalSkySettings::SkyColorPick skyColor;
+                readChannels(pick, "color", skyColor.color);
+                readFloat(pick, "thickness", skyColor.thickness);
+
+                if(pick.contains("mode"))
+                {
+                    skyColor.mode = static_cast<std::uint8_t>(ReadPhysicalSkyChoice(pick.at("mode"), "mode",
+                        {"srgb", "displayP3", "rec2020"}));
+                }
+
+                sky.skyColorPick = skyColor;
+            }
         }
 
         if(block.contains("aerosols"))
@@ -1145,6 +1178,10 @@ namespace
         {.key = "decal", .wrapper = "Invalid Decal for object {id}: "},
         {.key = "post_volume", .wrapper = "Invalid Post Volume for object {id}: "},
         {.key = "render_options", .wrapper = "Invalid Render Options for object {id}: "},
+        {.key = "matter_volume", .wrapper = "Invalid Matter Volume for object {id}: "},
+        {.key = "matter_emitter", .wrapper = "Invalid Matter Emitter for object {id}: "},
+        {.key = "surface_uv", .wrapper = "Invalid Surface UV for object {id}: "},
+        {.key = "matter_surface", .wrapper = "Invalid Matter Surface for object {id}: "},
         {.key = "audio_source"},
         {.key = "audio_listener"},
     };
@@ -1379,9 +1416,13 @@ namespace
                 {"curl", {{"enabled", mist.curl}, {"strength", mist.curlStrength}, {"scale", mist.curlScale}, {"flowInfluence", mist.curlFlow}}},
                 {"wisps", {{"enabled", mist.wisps}, {"strength", mist.wispStrength}, {"scale", mist.wispScale}}},
                 {"densityDetail", {{"enabled", mist.densityDetail}, {"strength", mist.densityDetailStrength}}},
+                {"billows", {{"mode", mist.detailMode == MistDetailMode::Billows ? "billows" : "worley"}, {"strength", mist.billowStrength},
+                    {"still", mist.billowStill}, {"scale", mist.billowScale}}},
+                {"water", {{"dropletSize", mist.dropletSize}}},
                 {"lighting", {{"enabled", mist.lighting}, {"sunShadows", mist.sunShadows}, {"scattering", mist.scattering},
                     {"anisotropy", mist.anisotropy}, {"ambient", mist.ambient}, {"scatteringTint", mist.scatteringTint},
-                    {"multipleScattering", mist.multipleScattering}, {"indirectScattering", mist.indirectScattering}}},
+                    {"multipleScattering", mist.multipleScattering}, {"indirectScattering", mist.indirectScattering},
+                    {"ambientScale", mist.ambientScale}, {"multipleScatteringOctaves", mist.multipleScatteringOctaves}}},
                 {"nearClearance", {{"distance", mist.nearDistance}, {"transition", mist.nearTransition}}}
             };
         }
@@ -1391,7 +1432,9 @@ namespace
         {
             scene["airEnvironment"] = {
                 {"ambientTemperature", document.airEnvironment->ambientTemperature},
-                {"relaxationTime", document.airEnvironment->relaxationTime}
+                {"relaxationTime", document.airEnvironment->relaxationTime},
+                {"humidity", document.airEnvironment->humidity},
+                {"relativeHumidity", document.airEnvironment->relativeHumidity}
             };
         }
 
@@ -1795,8 +1838,11 @@ namespace
 
             // AIR.4F F4.4.2 added "wisps" and F4.4.2e "densityDetail" to the schema 24 block (absent: off, as before).
             // AIR.4F.2d.3b added "nearClearance" (absent: off).
-            ValidateFields(block, {"opacity", "worley", "curl", "wisps", "densityDetail", "lighting", "nearClearance"});
+            // AIR humidity H1 added "billows" (absent: the Worley detail mode, so an existing scene keeps its look).
+            // AIR humidity H2 added "water" (absent: the default droplet size; scenes before H2 hold no liquid water).
+            ValidateFields(block, {"opacity", "worley", "curl", "wisps", "densityDetail", "billows", "water", "lighting", "nearClearance"});
             MistRenderSettings mist;
+            mist.detailMode = MistDetailMode::Worley;
             const auto readNumber = [](const Json& group, const char* key, float& target)
             {
                 if(group.contains(key) && group.at(key).is_number())
@@ -1857,10 +1903,28 @@ namespace
                 readNumber(*densityDetail, "strength", mist.densityDetailStrength);
             }
 
+            if(const Json* billows = readGroup("billows", {"mode", "strength", "still", "scale"}))
+            {
+                if(billows->contains("mode") && billows->at("mode").is_string())
+                {
+                    mist.detailMode = billows->at("mode").get<std::string>() == "billows" ? MistDetailMode::Billows : MistDetailMode::Worley;
+                }
+
+                readNumber(*billows, "strength", mist.billowStrength);
+                readNumber(*billows, "still", mist.billowStill);
+                readNumber(*billows, "scale", mist.billowScale);
+            }
+
+            if(const Json* water = readGroup("water", {"dropletSize"}))
+            {
+                readNumber(*water, "dropletSize", mist.dropletSize);
+            }
+
             // AIR.4F.2d.2 added "scatteringTint" (three numbers) and "multipleScattering", AIR.4F.2d.3e "indirectScattering"; absent,
-            // their neutral defaults (so an older scene keeps its look).
+            // their neutral defaults (so an older scene keeps its look). AIR humidity H0 added "ambientScale" and
+            // "multipleScatteringOctaves"; absent, their defaults (1: the mean light that arrives, and the octaves on).
             if(const Json* lighting = readGroup("lighting", {"enabled", "sunShadows", "scattering", "anisotropy", "ambient", "scatteringTint",
-                "multipleScattering", "indirectScattering"}))
+                "multipleScattering", "indirectScattering", "ambientScale", "multipleScatteringOctaves"}))
             {
                 readFlag(*lighting, "enabled", mist.lighting);
                 readFlag(*lighting, "sunShadows", mist.sunShadows);
@@ -1869,6 +1933,8 @@ namespace
                 readNumber(*lighting, "ambient", mist.ambient);
                 readNumber(*lighting, "multipleScattering", mist.multipleScattering);
                 readNumber(*lighting, "indirectScattering", mist.indirectScattering);
+                readNumber(*lighting, "ambientScale", mist.ambientScale);
+                readNumber(*lighting, "multipleScatteringOctaves", mist.multipleScatteringOctaves);
 
                 // Like every number in the block, a malformed tint keeps its default rather than failing the load.
                 if(lighting->contains("scatteringTint") && lighting->at("scatteringTint").is_array() && lighting->at("scatteringTint").size() == 3)
@@ -2036,8 +2102,24 @@ namespace
                 throw std::runtime_error("Air environment settings must be an object.");
             }
 
-            ValidateFields(block, {"ambientTemperature", "relaxationTime"});
+            // AIR humidity H2 added "humidity" and "relativeHumidity"; absent, their defaults (humidity on, 0.6).
+            ValidateFields(block, {"ambientTemperature", "relaxationTime", "humidity", "relativeHumidity"});
             AirEnvironmentSettings environment;
+
+            if(block.contains("humidity"))
+            {
+                if(!block.at("humidity").is_boolean())
+                {
+                    throw std::runtime_error("Air environment humidity must be true or false.");
+                }
+
+                environment.humidity = block.at("humidity").get<bool>();
+            }
+
+            if(block.contains("relativeHumidity"))
+            {
+                environment.relativeHumidity = ReadNumber(block.at("relativeHumidity"), "Relative humidity");
+            }
 
             if(block.contains("ambientTemperature"))
             {
@@ -2230,7 +2312,8 @@ namespace
             ValidateFields(item, {"id", "parentID", "name", "transform", "meshReference", "materialReference",
                 "materialSlotBindings", "physics", "triggerCollider", "characterController", "camera", "light", "script",
                 "audioSource", "audioListener", "acoustics", "probeVolume", "voxel", "airMotor", "mistEmitter", "threadSet",
-                "streamingSource", "streamingCrossing", "saveState", "decal", "postVolume", "renderOptions"});
+                "streamingSource", "streamingCrossing", "saveState", "decal", "postVolume", "renderOptions", "matterVolume", "matterEmitter",
+                "surfaceUV", "matterSurface"});
             if (legacySchema && item.contains("physics"))
             {
                 throw std::runtime_error("Physics fields require scene schema version 2.");

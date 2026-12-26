@@ -1562,25 +1562,6 @@ struct RestirPtWalkEntry
     PathTraceLightSample lightSample;
 };
 
-#ifndef PTS_LIGHT_PREFETCH
-#define PTS_LIGHT_PREFETCH 0
-#endif
-#if PTS_LIGHT_PREFETCH && defined(RESTIR_PT_REGIR) && defined(RESTIR_PT_LIST_PROTOTYPE)
-// The scene-table index of walk member `member` (0 past the end; never loaded then).
-uint RestirPtWalkTableLight(ByteAddressBuffer structures, LightSamplingConstants listSampling, LightSamplingPools pools,
-    uint nominal, uint members, uint member)
-{
-    if(member >= members)
-    {
-        return 0u;
-    }
-
-    return member < nominal ?
-        structures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.listsOffset + (pools.cell.offset + member) * 4u) :
-        structures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.wideOffset + (member - nominal) * 16u + 12u);
-}
-#endif
-
 float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint seed, uint vertex,
     bool meshLights, uint tileBase, inout uint shadowRays, out float3 diffuse, out uint lightIndex, out RestirPtNeeParts parts,
     out float sourceWeight)
@@ -1857,41 +1838,16 @@ float3 RestirPtTableLightNee(PathTraceSurface surface, float3 position, uint see
         RestirPtWalkEntry queueBack = (RestirPtWalkEntry)0;
         uint queued = 0u;
         uint member = 0u;
-#if PTS_LIGHT_PREFETCH
-        // Default-path check (2026-12-23, exact, ENGINE_PTS_LPREFETCH=1): the cheap scan software-pipelined (list entry two
-        // members ahead, record one ahead), so the list -> record chain overlaps the scan. Same values, same order.
-        uint nextTableLight = RestirPtWalkTableLight(structures, listSampling, pools, nominal, members, 0u);
-        uint afterTableLight = RestirPtWalkTableLight(structures, listSampling, pools, nominal, members, 1u);
-        GPULight nextCandidateLight = (GPULight)0;
-
-        if(members != 0u)
-        {
-            nextCandidateLight = SceneLightLoad(sceneLightBufferIndex, nextTableLight);
-        }
-#endif
 
         [loop]
         while(member < members || queued != 0u)
         {
             if(member < members)
             {
-#if PTS_LIGHT_PREFETCH
-                const uint light = nextTableLight;
-                const GPULight candidateLight = nextCandidateLight;
-                nextTableLight = afterTableLight;
-
-                if(member + 1u < members)
-                {
-                    nextCandidateLight = SceneLightLoad(sceneLightBufferIndex, nextTableLight);
-                }
-
-                afterTableLight = RestirPtWalkTableLight(structures, listSampling, pools, nominal, members, member + 2u);
-#else
                 const uint light = member < nominal ?
                     structures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.listsOffset + (pools.cell.offset + member) * 4u) :
                     structures.Load(LIGHT_SAMPLING_HEADER_BYTES + listSampling.wideOffset + (member - nominal) * 16u + 12u);
                 const GPULight candidateLight = SceneLightLoad(sceneLightBufferIndex, light);
-#endif
                 // Emissive mesh lights yield no sample here (g_meshLightSampling), so no cheap target either.
                 const PathTraceLightSample lightSample = PathTraceSampleTableLightFor(surface, candidateLight, position);
                 const float cheap = lightSample.valid && PathTraceDirectionOnSurface(surface, lightSample.direction) ?
@@ -4547,7 +4503,7 @@ RestirPtTreeResult RestirPtTracePathTree(uint2 pixel, uint sampleIndex, PathTrac
         }
 
 #if defined(PTS_X2SHARC) && defined(RESTIR_PT_SHARC)
-        // ptspeed Phase B (ENGINE_PTS_X2SHARC=1, off by default): a path whose x1 continuation took the cosine lobe ends at
+        // ptspeed Phase B (on by default, ENGINE_PTS_X2SHARC=0 off): a path whose x1 continuation took the cosine lobe ends at
         // x2 in the cache when SHARC admits x2 and holds an entry: x2's emission and the cache's outgoing radiance there
         // replace x2's light sampling and everything after it, and K2 never sees the pixel. The cache ending counts as
         // bounce light (length 3); otherwise the path continues as usual.

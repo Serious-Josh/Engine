@@ -413,7 +413,10 @@ cbuffer RtxdiConstants : register(b2)
     float rtxdiGiBoilingEnd;
     uint rtxdiGiBoilingByDistance;
     uint rtxdiPadding1;
-    uint2 rtxdiGiBoilingPadding;
+    uint rtxdiGiBoilingPadding;
+    // Matter MP6 feedback 3 (PathTraceRtxdiConstants::matterEmberBlock): the ember block's first light index (bits 0-21) and size
+    // (bits 22-31), or 0.
+    uint rtxdiMatterEmberBlock;
 };
 #endif
 
@@ -1497,7 +1500,9 @@ float3 PathTraceMissRadiance(float3 origin, float3 direction, bool previousDelta
             }
             else
             {
-                environmentRadiance = SampleSkyView(skyBackgroundIndex, direction);
+                // Custom sky SK-2: the sky-view map leaves the sun's glow out; it is drawn per pixel.
+                environmentRadiance = SampleSkyView(skyBackgroundIndex, direction) +
+                    SkyFrameSunGlow(skyFrameInfoIndex, sun.directionToSun, direction);
                 clearSkyView = true;
             }
         }
@@ -1514,8 +1519,9 @@ float3 PathTraceMissRadiance(float3 origin, float3 direction, bool previousDelta
             dot(direction, sun.directionToSun) >= cos(acos(sun.cosAngularRadius) + 0.0175f))
         {
             const float sinSquared = (1.0f - sun.cosAngularRadius) * (1.0f + sun.cosAngularRadius);
-            sunDisk = SunDiskDisplayRadiance(sun.irradiance / (PI * sinSquared), sun.directionToSun, direction, sun.cosAngularRadius,
-                pixelAngle);
+            // Custom sky SK-1: a styled sun (surface texture, limb darkening) through SkyFrameSunDisk.
+            sunDisk = SkyFrameSunDisk(skyFrameInfoIndex, sun.irradiance / (PI * sinSquared), sun.directionToSun, direction,
+                sun.cosAngularRadius, pixelAngle);
         }
 
         float3 background = environmentRadiance + sunDisk + SkyFrameNightBackground(skyFrameInfoIndex, direction, 0.0f, pixelAngle);

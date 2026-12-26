@@ -5,6 +5,8 @@
 #include "Renderer/ImageLoader.h"
 #include "Renderer/MaterialTypes.h"
 #include "Scene/SceneDocument.h"
+#include "Scene/SurfaceUVDocument.h"
+#include "assets/MeshSlotUVJson.h"
 #include "assets/AssetRegistrySerializer.h"
 #include "assets/DecalMaterialAsset.h"
 #include "assets/LevelProxyBuilder.h"
@@ -302,6 +304,35 @@ namespace
                 hash.Add(slot);
                 hash.Add(digest(reference, AssetType::Material));
             }
+
+            // UV tiling per mesh and object: what the object's UVs follow. Added only where it applies, so a level without
+            // tiling or primitives hashes as before (its stand-in does not bake again).
+            const AssetRecord* record = nullptr;
+
+            try
+            {
+                reader.Resolve(shown.object->meshReference, AssetType::Mesh, &record);
+            }
+            catch(const std::exception&)
+            {
+                record = nullptr;
+            }
+
+            if(SurfaceUV::MayNeedCopy(*shown.object, record))
+            {
+                hash.Add("surface-uv-v1");
+
+                if(record && !record->defaultUVTransforms.empty())
+                {
+                    hash.Add(SerializeMeshSlotUVTransforms(record->defaultUVTransforms).dump());
+                }
+
+                if(const auto& surface = shown.object->surfaceUV)
+                {
+                    hash.Add(std::string(surface->followObjectSize ? "follow " : "fixed ") + std::to_string(surface->textureSize) +
+                        " " + SurfaceUV::SlotsToJsonText(surface->slots));
+                }
+            }
         }
 
         // Decal phase P3: a level without decals hashes as before (its stand-in does not bake again).
@@ -402,6 +433,58 @@ namespace
             return Once(m_meshes, reference, [&] { return LevelFiles::LoadMesh(m_project, reference); });
         }
 
+        // UV tiling per mesh and object (U1-U3): the mesh as the object draws it in the editor and the game, with its effective
+        // UV transform baked (SurfaceUV::ResolveObject: its override, its mesh's slot defaults, a primitive's real size).
+        std::shared_ptr<const ImportedMesh> ObjectMesh(const SceneObjectDocument& object, const Matrix4& world)
+        {
+            std::shared_ptr<const ImportedMesh> base = Mesh(object.meshReference);
+            const AssetRecord* record = nullptr;
+            m_reader.Resolve(object.meshReference, AssetType::Mesh, &record);
+
+            if(!base || !SurfaceUV::MayNeedCopy(object, record))
+            {
+                return base;
+            }
+
+            const SurfaceUV::BakeSpec spec = SurfaceUV::ResolveObject(object, record, *base, world,
+                [&](const std::string& reference) -> UVTransform
+                {
+                    UVTransform legacy;
+
+                    try
+                    {
+                        if(const auto material = Material(reference))
+                        {
+                            legacy.tiling = material->uvTiling;
+                            legacy.offset = material->uvOffset;
+                        }
+                    }
+                    catch(const std::exception&)
+                    {
+                    }
+
+                    return SurfaceUV::IsValid(legacy) ? legacy : UVTransform{};
+                });
+
+            if(spec.Empty())
+            {
+                return base;
+            }
+
+            return Once(m_tiledMeshes, object.meshReference + "\n" + spec.Key(), [&]
+            {
+                auto tiled = std::make_shared<ImportedMesh>(*base);
+                std::string error;
+
+                if(!SurfaceUV::Bake(*tiled, spec, &error))
+                {
+                    throw std::runtime_error("its UV tiling cannot be baked: " + error);
+                }
+
+                return std::shared_ptr<const ImportedMesh>(std::move(tiled));
+            });
+        }
+
         // Null for a material that shows what is behind it.
         std::shared_ptr<const LevelProxy::Material> Material(const std::string& reference)
         {
@@ -439,8 +522,8 @@ namespace
                 material->decalGroups = data.decalGroups.value_or(MaterialAutomaticDecalGroups(data.opacityMode, data.transmissionWeight,
                     data.twoSided));
                 material->vertexColorTint = data.vertexColorTint;
-                material->uvTiling = data.uvTiling;
-                material->uvOffset = data.uvOffset;
+                material->uvTiling = data.legacyUvTiling;
+                material->uvOffset = data.legacyUvOffset;
                 material->baseColorMap = Texture(data.baseColorTexture, true);
                 material->emissionMap = data.emissionLuminance > 0.0f ? Texture(data.emissionTexture, true) : nullptr;
 
@@ -548,6 +631,7 @@ namespace
         const Project& m_project;
         const Reader& m_reader;
         std::map<std::string, std::shared_ptr<const ImportedMesh>> m_meshes;
+        std::map<std::string, std::shared_ptr<const ImportedMesh>> m_tiledMeshes;
         std::map<std::string, std::shared_ptr<const LevelProxy::Material>> m_materials;
         std::map<std::string, std::shared_ptr<const LevelProxy::DecalMaterial>> m_decalMaterials;
         std::map<std::string, std::shared_ptr<const LevelProxy::Image>> m_images;
@@ -678,7 +762,7 @@ std::expected<Files, std::string> Bake(const Project& project, const Level& leve
             try
             {
                 LevelProxy::Object object;
-                object.mesh = assets.Mesh(shown.object->meshReference);
+                object.mesh = assets.ObjectMesh(*shown.object, shown.world);
                 object.world = shown.world;
 
                 for(const MeshMaterialSlot& slot : object.mesh->metadata.materialSlots)

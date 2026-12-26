@@ -71,6 +71,11 @@ public:
     // settled changes. Takes one lock and returns at once while nothing changed.
     void Dispatch();
 
+    // Main thread: true while `subscription` has changes not yet handed to it (still settling, or not yet dispatched). A
+    // subscriber that rescans the folder can wait for this to clear, so its scan does not run ahead of changes it has not
+    // been told about.
+    bool HasPendingChanges(SubscriptionID subscription);
+
 private:
     friend class EditorSpeedVerification;
 

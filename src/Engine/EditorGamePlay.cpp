@@ -3,11 +3,18 @@
 #include "assets/ProjectScriptAssets.h"
 #include "Core/Log.h"
 #include "assets/ContentDigestCache.h"
+#include "assets/AssetMeta.h"
+#include "assets/ProjectAssetDiscovery.h"
+#include "assets/AssetRegistrySerializer.h"
+#include "Debug/TransitionTiming.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
+#include <ctime>
+#include <fstream>
 
 std::size_t Engine::PlaySlotReserve(const FileSceneRuntime& runtime)
 {
@@ -47,6 +54,117 @@ bool Engine::IsEditorSceneStreamingSettled() const
         (!scene || scene->IsTextureStreamingSettled()) && !m_renderer.IsEnvironmentPreparationPending();
 }
 
+namespace
+{
+    std::string DiscoveryCounts(const ProjectAssetDiscovery::Report& report)
+    {
+        return std::to_string(report.registered) + " registered, " + std::to_string(report.moved) + " moved, " +
+            std::to_string(report.reconnected) + " reconnected, " + std::to_string(report.relinked) + " relinked, " +
+            std::to_string(report.newlyMissing) + " newly missing (" + std::to_string(report.missing) + " missing), " +
+            std::to_string(report.duplicates) + " duplicate copies; " + std::to_string(report.metaWritten) + " .meta written, " +
+            std::to_string(report.metaRepaired) + " repaired";
+    }
+
+    void LogDiscoveryLines(const ProjectAssetDiscovery::Report& report)
+    {
+        for(const auto& line : report.lines)
+        {
+            Log::Info("  " + line);
+        }
+    }
+
+    // A migration's record: every .meta file written, one per line, so it can be undone (delete them, restore the registry).
+    void WriteMetaList(const std::filesystem::path& root, const ProjectAssetDiscovery::Report& report)
+    {
+        if(report.writtenMeta.empty())
+        {
+            return;
+        }
+
+        const std::time_t now = std::time(nullptr);
+        std::tm local{};
+        localtime_s(&local, &now);
+        char stamp[32]{};
+        std::strftime(stamp, sizeof(stamp), "%Y%m%d-%H%M%S", &local);
+        const auto directory = root / "Cache" / "AssetMeta";
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        const auto listPath = directory / (std::string("written-") + stamp + ".txt");
+        std::ofstream list(listPath, std::ios::binary | std::ios::app);
+
+        const auto writeLine = [&list](const std::string& prefix, const std::filesystem::path& path)
+        {
+            const auto text = path.generic_u8string();
+            list.write(prefix.data(), static_cast<std::streamsize>(prefix.size()));
+            list.write(reinterpret_cast<const char*>(text.data()), static_cast<std::streamsize>(text.size()));
+            list.write("\r\n", 2);
+        };
+
+        for(const auto& path : report.writtenMeta)
+        {
+            writeLine("wrote ", path);
+        }
+
+        // Undo for these: copy the original back from Cache/AssetMeta/before-meta (deleting it would lose texture settings).
+        for(const auto& path : report.backedUpMeta)
+        {
+            writeLine("rewrote existing (original in " + std::string(ProjectAssetDiscovery::BeforeMetaDirectory) + "/) ", path);
+        }
+
+        if(list)
+        {
+            Log::Info("Asset discovery wrote " + std::to_string(report.writtenMeta.size()) + " .meta files; list: " +
+                listPath.generic_string());
+        }
+    }
+}
+
+void Engine::DiscoverProjectAssets(const ProjectPaths& paths, std::optional<std::vector<std::filesystem::path>> files)
+{
+    const auto start = std::chrono::steady_clock::now();
+    const auto root = paths.GetRoot();
+    ProjectAssetDiscovery::Report report;
+    std::string error;
+    bool discovered = false;
+
+    {
+        const TransitionTiming::Scope timing("Asset discovery (.meta files)", 0.0, TransitionTiming::Startup);
+
+        if(!files)
+        {
+            files = ProjectAssetDiscovery::WalkProject(root);
+        }
+
+        // The registry as it was before .meta files existed, kept once, so the migration can be undone.
+        const auto registryBackup = root / "Cache" / "AssetMeta" / "Assets.registry.before-meta.json";
+        std::error_code backupError;
+
+        if(!std::filesystem::exists(registryBackup, backupError) &&
+            std::filesystem::exists(paths.GetAssetRegistryPath(), backupError))
+        {
+            std::filesystem::create_directories(registryBackup.parent_path(), backupError);
+            std::filesystem::copy_file(paths.GetAssetRegistryPath(), registryBackup, backupError);
+        }
+
+        discovered = ProjectAssetDiscovery::Run(paths, *files, m_projectAssetRegistry, report, error);
+    }
+
+    const double milliseconds = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+
+    if(!discovered)
+    {
+        Log::Warning("Asset discovery skipped; registry retained: " + error);
+        return;
+    }
+
+    char duration[32]{};
+    std::snprintf(duration, sizeof(duration), "%.1f", milliseconds);
+    Log::Info("Asset discovery (" + std::to_string(report.scannedFiles) + " files, " + std::to_string(report.assetFiles) +
+        " assets, " + duration + " ms): " + DiscoveryCounts(report) + ".");
+    LogDiscoveryLines(report);
+    WriteMetaList(root, report);
+}
+
 void Engine::UpdateProjectFileWatcher()
 {
     if(!HasActiveProject())
@@ -72,14 +190,32 @@ void Engine::UpdateProjectFileWatcher()
             m_renderer.SetSavedMaterialThumbnailValidationInterval(std::chrono::seconds(30));
         }
 
+        if(m_projectFileWatcher.IsWatching(root))
+        {
+            // The Engine's own .meta writes (services, discovery) are not reported back as changes.
+            AssetMeta::SetWriteObserver([this](const std::filesystem::path& path)
+            {
+                m_projectFileWatcher.Suppress(path);
+            });
+            m_projectAssetWatcher.Start(m_projectFileWatcher, GetActiveProject().GetPaths());
+        }
+
         if(m_thumbnailWatch == 0)
         {
             m_thumbnailWatch = m_projectFileWatcher.Subscribe([this](std::span<const ProjectFileWatcher::Change> changes)
             {
                 // A changed file's persisted digest is dropped (it is re-hashed on next use) and every displayed material
-                // thumbnail revalidates (stat-only on the worker: unaffected materials keep their images).
+                // thumbnail revalidates (stat-only on the worker: unaffected materials keep their images). A renamed or moved
+                // file keeps its content, size and last-write time: its digest follows it (Asset Browser and Explorer
+                // renames alike). The entry stays keyed by its stat, so a file also written since is hashed again anyway.
                 for(const auto& change : changes)
                 {
+                    if(change.kind == ProjectFileWatcher::ChangeKind::Renamed && !change.oldPath.empty())
+                    {
+                        ContentDigestCache::Move(change.oldPath, change.path);
+                        continue;
+                    }
+
                     for(const auto* path : {&change.path, &change.oldPath})
                     {
                         if(!path->empty())
@@ -102,6 +238,22 @@ void Engine::UpdateProjectFileWatcher()
     }
 
     m_projectFileWatcher.Dispatch();
+
+    if(m_projectAssetWatcher.TakeListingChange())
+    {
+        m_editor.InvalidateAssetBrowserListings();
+    }
+
+    if(const auto applied = m_projectAssetWatcher.Update(m_projectAssetRegistry))
+    {
+        char timing[96]{};
+        std::snprintf(timing, sizeof(timing), "apply %.3f ms, snapshot %.3f ms", applied->applyMilliseconds,
+            applied->snapshotMilliseconds);
+        Log::Info("Asset watcher: " + DiscoveryCounts(applied->report) + " (" + timing + ").");
+        LogDiscoveryLines(applied->report);
+        WriteMetaList(GetActiveProject().GetPaths().GetRoot(), applied->report);
+        m_editor.InvalidateAssetBrowserListings();
+    }
 }
 
 void Engine::ProcessScriptHotReload(FileSceneRuntime* runtime)
@@ -122,7 +274,7 @@ void Engine::ProcessScriptHotReload(FileSceneRuntime* runtime)
             if(!m_scriptWatcher.Start(m_projectFileWatcher, root, std::chrono::milliseconds(200), error))
             {
                 m_scriptWatcherFailed = true;
-                Log::Warning("Script hot reload cannot watch Content/Scripts (" + error +
+                Log::Warning("Script hot reload cannot watch the project's scripts (" + error +
                     "); use Reload Scripts (Ctrl+R) after saving.");
             }
         }

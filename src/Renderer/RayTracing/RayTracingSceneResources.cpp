@@ -2002,49 +2002,62 @@ void RayTracingSceneResources::RecordTableCopies(ID3D12GraphicsCommandList4* com
 
 bool RayTracingSceneResources::ReferencesMesh(const Mesh* mesh) const
 {
+    return DescribeMeshReference(mesh) != nullptr;
+}
+
+const char* RayTracingSceneResources::DescribeMeshReference(const Mesh* mesh) const
+{
     if(!mesh)
     {
-        return false;
+        return nullptr;
     }
 
-    if(m_candidate || std::any_of(m_retiredMemberships.begin(), m_retiredMemberships.end(),
-        [](const auto& retired) { return retired != nullptr; }))
+    if(m_candidate)
     {
-        return true;
+        return "candidate";
+    }
+
+    if(std::any_of(m_retiredMemberships.begin(), m_retiredMemberships.end(), [](const auto& retired) { return retired != nullptr; }))
+    {
+        return "retired membership";
     }
 
     if(m_blasRegistry.meshToBottomLevel.contains(mesh))
     {
-        return true;
+        return "BLAS registry";
     }
 
     if(std::any_of(m_compaction.batch.begin(), m_compaction.batch.end(),
-        [mesh](const BLASCompaction::Entry& entry) { return entry.mesh == mesh; }) ||
-        std::any_of(m_poseMicromapRequests.begin(), m_poseMicromapRequests.end(),
+        [mesh](const BLASCompaction::Entry& entry) { return entry.mesh == mesh; }))
+    {
+        return "BLAS compaction";
+    }
+
+    if(std::any_of(m_poseMicromapRequests.begin(), m_poseMicromapRequests.end(),
         [mesh](const PoseMicromapRequest& request) { return request.pose == mesh; }))
     {
-        return true;
+        return "micromap request";
     }
 
     if(!m_membership)
     {
-        return false;
+        return nullptr;
     }
 
     if(m_membership->slotGeometry.contains(mesh) || m_membership->triangleOffsets.contains(mesh))
     {
-        return true;
+        return "membership geometry";
     }
 
     for(std::size_t index = 0; index < m_membership->materialBindings.size(); ++index)
     {
         if(m_membership->materialBindings[index].mesh == mesh)
         {
-            return true;
+            return "membership binding";
         }
     }
 
-    return false;
+    return nullptr;
 }
 
 bool RayTracingSceneResources::ReferencesMaterial(const Material* material) const

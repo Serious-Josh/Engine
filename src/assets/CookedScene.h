@@ -105,7 +105,11 @@ namespace CookedScene
     // Ten cloud types (2026-12-16): the layer type may be any CloudType up to Cirrocumulus (earlier payloads: up to Cirrus), and each
     // layer's species and variety (u32 each) follow its type. Earlier payloads read Automatic and None.
     inline constexpr std::uint32_t CloudGeneraVersion = 44;
-    inline constexpr std::uint32_t Version = CloudGeneraVersion;
+    // AIR humidity H2: after the weather, the air environment's humidity (u32 on, f32 relative humidity) when the scene has an air
+    // environment; each Mist Emitter's substance (string) and water phase (u32) after its mode fields. Earlier payloads read humidity on
+    // at 0.6 and emitters without a substance.
+    inline constexpr std::uint32_t AirHumidityVersion = 45;
+    inline constexpr std::uint32_t Version = AirHumidityVersion;
     inline constexpr std::uint32_t MaximumWeatherBytes = 1024 * 1024;
     // ECS phase 9 (9g-3): the pak entry payload version of cooked v2 level payloads (CookedLevel, magic ENGCLV01). The v1 versions
     // above are frozen; OpenArchive picks the decoder by the payload's magic.
@@ -156,7 +160,8 @@ namespace CookedScene
             version == CloudVersion ||
             version == CloudTypeVersion ||
             version == WeatherVersion ||
-            version == CloudGeneraVersion;
+            version == CloudGeneraVersion ||
+            version == AirHumidityVersion;
     }
     struct Policy
     {

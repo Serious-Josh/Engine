@@ -228,8 +228,117 @@ bool Visible(AirMotor motor, int3 cell, uint piece)
     return ((word >> ((slot.x % AirSlotsPerObstacleWord) * 2 + piece)) & 1u) != 0;
 }
 
-// Adds the motors' effect on piece `piece` of `cell`, whose anchor is at `world`; returns whether any motor reached it.
-bool ApplyMotors(float3 world, int3 cell, uint piece, inout float3 velocity)
+// AIR fix B: Directional and Cylinder regions are volumes, rasterized by overlap. Point-sampling them at piece anchors alone left a
+// region thinner than a cell (a 0.35 m Cylinder on a 0.5 m cell corner) driving no piece at all.
+bool IsVolumeRegion(AirMotor motor)
+{
+    return motor.type == MotorDirectional || motor.type == MotorCylinder;
+}
+
+// The region's effect at `offset` from the motor's centre: its falloff inside, 0 outside.
+float RegionEffect(AirMotor motor, float3 offset)
+{
+    const float t = RegionT(motor, offset);
+    return t <= 1.0 ? Falloff(t, motor.falloff) : 0.0;
+}
+
+// Where a ball of radius `reach` around `offset` (from the motor's centre) lies against a volume region: 1 wholly inside, -1 wholly
+// outside, 0 across its boundary.
+int RegionBand(AirMotor motor, float3 offset, float reach)
+{
+    const float3 local = ToLocal(motor, offset);
+
+    if(motor.type == MotorDirectional)
+    {
+        const float3 distance = abs(local);
+
+        if(any(distance - reach > motor.size))
+        {
+            return -1;
+        }
+
+        return all(distance + reach <= motor.size) ? 1 : 0;
+    }
+
+    const float radial = length(local.xy);
+    const float along = abs(local.z);
+
+    if(radial - reach > motor.size.x || along - reach > motor.size.y)
+    {
+        return -1;
+    }
+
+    return radial + reach <= motor.size.x && along + reach <= motor.size.y ? 1 : 0;
+}
+
+// A volume motor's weight on piece `mask` of `cell` (`anchorOffset`: its anchor from the motor's centre). A cell wholly inside keeps
+// the anchor's effect (exactly as before the fix) and one wholly outside gets 0; a cell across the boundary gets the mean effect over
+// the piece's own sub-cell centres (4 x 4 x 4 per cell), so the force a piece receives follows the share of it the region covers and
+// the momentum a motor adds follows its volume. AirField uploads a region thinner than a sub-cell spacing widened to one with its
+// strength scaled down by the same volume ratio (RasterizedMotor), so every motor covers at least one sub-cell centre.
+float VolumeWeight(AirMotor motor, int3 cell, uint64_t mask, float3 anchorOffset)
+{
+    const float3 centre = (float3(cell) + 0.5) * field.cellSize - motor.position;
+    const int band = RegionBand(motor, centre, 0.8660254 * field.cellSize);
+
+    if(band > 0)
+    {
+        return Falloff(RegionT(motor, anchorOffset), motor.falloff);
+    }
+
+    if(band < 0)
+    {
+        return -1.0;
+    }
+
+    const float3 cellLow = float3(cell) * field.cellSize - motor.position;
+    float sum = 0.0;
+
+    for(uint index = 0; index < 64; ++index)
+    {
+        const uint word = index < 32 ? uint(mask) : uint(mask >> 32);
+
+        if(((word >> (index & 31u)) & 1u) == 0)
+        {
+            continue;
+        }
+
+        // Sub-cell (x, y, z) is bit x + 4 y + 16 z (Air.hlsli).
+        const float3 subcell = float3(index & 3u, (index >> 2) & 3u, index >> 4);
+        sum += RegionEffect(motor, cellLow + (subcell + 0.5) * (0.25 * field.cellSize));
+    }
+
+    return sum > 0.0 ? sum / float(max(AirSubcellCount(mask), 1u)) : -1.0;
+}
+
+// The share of the motor's effect piece `mask` of `cell` receives (anchor `offset` from the motor's centre), or -1 where the region
+// does not reach the piece. Shaped emitters use their nearest point's region coordinate (`nearest`, from ShapeNearest). Every motor but
+// a volume one is exactly as before the fix: reached when t <= 1 at the anchor, with the falloff there.
+float MotorWeight(AirMotor motor, int3 cell, uint64_t mask, float3 offset, out AirNearestPoint nearest)
+{
+    nearest = (AirNearestPoint)0;
+
+    if(IsVolumeRegion(motor))
+    {
+        return VolumeWeight(motor, cell, mask, offset);
+    }
+
+    float t;
+
+    if(IsShapedEmitter(motor))
+    {
+        nearest = ShapeNearest(motor, offset, t);
+    }
+    else
+    {
+        t = RegionT(motor, offset);
+    }
+
+    return t <= 1.0 ? Falloff(t, motor.falloff) : -1.0;
+}
+
+// Adds the motors' effect on piece `piece` (mask `mask`) of `cell`, whose anchor is at `world`; returns whether any motor reached it.
+bool ApplyMotors(float3 world, int3 cell, uint piece, uint64_t mask, inout float3 velocity)
 {
     bool driven = false;
 
@@ -243,26 +352,16 @@ bool ApplyMotors(float3 world, int3 cell, uint piece, inout float3 velocity)
             continue;
         }
 
-        // A shaped emitter's nearest point gives both its region coordinate and its force direction.
+        // A shaped emitter's nearest point gives both its region coordinate and its force direction. AIR fix B: a volume region's
+        // effect is weighted by its overlap with the piece (MotorWeight).
         const bool shaped = IsShapedEmitter(motor);
-        AirNearestPoint nearest = (AirNearestPoint)0;
-        float t;
+        AirNearestPoint nearest;
+        const float effect = MotorWeight(motor, cell, mask, offset, nearest);
 
-        if(shaped)
-        {
-            nearest = ShapeNearest(motor, offset, t);
-        }
-        else
-        {
-            t = RegionT(motor, offset);
-        }
-
-        if(t > 1.0 || !Visible(motor, cell, piece))
+        if(effect < 0.0 || !Visible(motor, cell, piece))
         {
             continue;
         }
-
-        const float effect = Falloff(t, motor.falloff);
 
         if(motor.type == MotorDirectional || motor.type == MotorCylinder)
         {
@@ -473,7 +572,7 @@ uint ShapeSampleState(AirMotor motor, uint index)
 
 uint SampleWordAddress(uint motorSlot, uint word)
 {
-    return (motorSlot * AirSampleWordsPerMotor + word) * 4;
+    return (motorSlot * AirSampleSlotWords + word) * 4;
 }
 
 // The stored state of lattice sample `index` of the motor's slot (CSEmissionSamples).
@@ -530,10 +629,24 @@ bool ShapeSees(AirMotor motor, AirNearestPoint nearest, float3 world, float3 to,
 
 // One thread per state word of a shaped emitter's lattice (16 samples each): the states of the motor's samples, kept with its
 // visibility slot for CSMotorVisibility and CSEmissionStatus. Runs before the motor's visibility, behind a UAV barrier.
+// AIR fix B: it runs before every motor's visibility recompute: thread 0 zeroes the slot's driven-piece count, which the recompute
+// then fills; a motor without a shape stops there.
 [numthreads(8, 1, 1)]
 void CSEmissionSamples(uint3 thread : SV_DispatchThreadID)
 {
     const AirMotor motor = motors[visibilityMotor];
+    RWByteAddressBuffer slotWords = ResourceDescriptorHeap[NonUniformResourceIndex(emissionSamplesIndex)];
+
+    if(thread.x == 0)
+    {
+        slotWords.Store(SampleWordAddress(motor.visibilitySlot, AirDrivenCountWord), 0u);
+    }
+
+    if(!IsShapedEmitter(motor))
+    {
+        return;
+    }
+
     const uint first = thread.x * 16;
     const uint count = ShapeSampleCount(motor);
     uint word = 0;
@@ -565,6 +678,7 @@ void CSMotorVisibility(uint3 thread : SV_DispatchThreadID)
     uint bits = 0;
     // The bits of this word's cells inside the window; the others are left alone.
     uint owned = 0;
+    uint driven = 0;
 
     for(uint index = 0; index < AirSlotsPerObstacleWord; ++index)
     {
@@ -593,14 +707,28 @@ void CSMotorVisibility(uint3 thread : SV_DispatchThreadID)
             const bool shaped = IsShapedEmitter(motor);
             AirNearestPoint nearest = (AirNearestPoint)0;
             float t;
+            // AIR fix B: whether the step will apply this motor here (MotorWeight's own test, so the count is the pieces driven).
+            bool weighted;
 
-            if(shaped)
+            if(IsVolumeRegion(motor))
             {
-                nearest = ShapeNearest(motor, world - motor.position, t);
+                // A volume region: its overlap weight, computed exactly as the step does; bits only where it is non-negative.
+                AirNearestPoint unused;
+                weighted = MotorWeight(motor, cell, mask, world - motor.position, unused) >= 0.0;
+                t = weighted ? 0.0 : 2.0;
             }
             else
             {
-                t = RegionT(motor, world - motor.position);
+                if(shaped)
+                {
+                    nearest = ShapeNearest(motor, world - motor.position, t);
+                }
+                else
+                {
+                    t = RegionT(motor, world - motor.position);
+                }
+
+                weighted = t <= 1.0;
             }
 
             if(t > 1.001)
@@ -626,7 +754,15 @@ void CSMotorVisibility(uint3 thread : SV_DispatchThreadID)
             }
 
             bits |= seen ? 1u << (index * 2 + piece) : 0u;
+            driven += seen && weighted ? 1u : 0u;
         }
+    }
+
+    // AIR fix B: the pieces this word adds to the motor's driven count (zeroed by CSEmissionSamples before the recompute).
+    if(driven > 0)
+    {
+        RWByteAddressBuffer slotWords = ResourceDescriptorHeap[NonUniformResourceIndex(emissionSamplesIndex)];
+        slotWords.InterlockedAdd(SampleWordAddress(motor.visibilitySlot, AirDrivenCountWord), driven);
     }
 
     // The word's 16 slots are these 16 cells' (the box starts on a multiple of 16 along x, and the window's width is one). Where the
@@ -673,14 +809,25 @@ void CSEmissionStatus(uint3 thread : SV_DispatchThreadID)
         unknown += state == 2 ? 1u : 0u;
     }
 
+    // AIR fix B: then the pieces the motor drives (its slot's count, as of its latest visibility; 0 without a slot). 32 bytes per motor
+    // (AirField.cpp, StatusBytesPerMotor).
+    uint driven = 0;
+
+    if(motor.visibilitySlot != NoVisibility)
+    {
+        RWByteAddressBuffer slotWords = ResourceDescriptorHeap[NonUniformResourceIndex(emissionSamplesIndex)];
+        driven = slotWords.Load(SampleWordAddress(motor.visibilitySlot, AirDrivenCountWord));
+    }
+
     RWByteAddressBuffer status = ResourceDescriptorHeap[NonUniformResourceIndex(statusIndex)];
-    status.Store4(thread.x * 16, uint4(EmissionPointState(motor.position), points, blocked, unknown));
+    status.Store4(thread.x * 32, uint4(EmissionPointState(motor.position), points, blocked, unknown));
+    status.Store4(thread.x * 32 + 16, uint4(driven, 0, 0, 0));
 }
 
 // Step 4: the motors, and the cap on air they touched.
-float3 DriveAndCap(float3 world, int3 cell, uint piece, float3 velocity)
+float3 DriveAndCap(float3 world, int3 cell, uint piece, uint64_t mask, float3 velocity)
 {
-    if(motorCount > 0 && ApplyMotors(world, cell, piece, velocity))
+    if(motorCount > 0 && ApplyMotors(world, cell, piece, mask, velocity))
     {
         const float speed = length(velocity);
 
@@ -707,7 +854,7 @@ float4 StepPiece(int3 cell, uint64_t mask, uint piece)
     float3 velocity = sampled.xyz;
 
     velocity = ambientVelocity + (velocity - ambientVelocity) * dampingFactor;
-    velocity = DriveAndCap((float3(cell) + anchor) * field.cellSize, cell, piece, velocity);
+    velocity = DriveAndCap((float3(cell) + anchor) * field.cellSize, cell, piece, mask, velocity);
 
     // Nothing flows into a wall: remove components pointing at a face this piece has no open sub-face across.
     for(uint axis = 0; axis < 3; ++axis)
@@ -803,7 +950,7 @@ void CSStepOpen(uint3 slot : SV_DispatchThreadID)
             velocity = sampled.xyz;
             temperature = RelaxTemperature(sampled.w);
             velocity = ambientVelocity + (velocity - ambientVelocity) * dampingFactor;
-            velocity = DriveAndCap((float3(cell) + 0.5) * field.cellSize, cell, 0, velocity);
+            velocity = DriveAndCap((float3(cell) + 0.5) * field.cellSize, cell, 0, AirSubcellsAll, velocity);
             settled = true;
 
             // The wall constraint against open neighbours removes nothing; any other neighbour needs the full path's face check.

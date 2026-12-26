@@ -19,6 +19,7 @@
 #include "Weather/WeatherSystem.h"
 #include "Engine/GameSaves.h"
 #include "Engine/LevelScripting.h"
+#include "Engine/MatterScripting.h"
 #include "Engine/WeatherScripting.h"
 
 #include "Editor/Editor.h"
@@ -40,6 +41,7 @@
 #include "Scene/SceneMembershipPublication.h"
 #include "Scene/SceneMaterialBindingPublication.h"
 #include "Scene/ThreadCellPresenter.h"
+#include "Scene/SurfaceUVPresenter.h"
 #include "Engine/PhysicsSimulationController.h"
 #include "Audio/AudioSystem.h"
 #include "Engine/GameRuntime.h"
@@ -50,9 +52,11 @@
 #include "Editor/EditorPreferences.h"
 #include "Editor/ProjectBrowser.h"
 #include "Editor/ScriptSourceWatcher.h"
+#include "Engine/ProjectAssetWatcher.h"
 #include <array>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <chrono>
 
 #include <cstdint>
@@ -399,7 +403,11 @@ class Engine
     bool m_scriptWatcherFailed = false;
     ProjectFileWatcher::SubscriptionID m_thumbnailWatch = 0;
     std::uint64_t m_thumbnailRegistryRevision = 0;
+    // Assets in any folder (D3): live registry updates from the project file watcher (a subscriber, declared after it).
+    ProjectAssetWatcher m_projectAssetWatcher;
     void UpdateProjectFileWatcher();
+    // Assets in any folder: the open scan (.meta migration, registration of new files, moves, Missing, D7 relinks).
+    void DiscoverProjectAssets(const ProjectPaths& paths, std::optional<std::vector<std::filesystem::path>> files);
     void ProcessScriptHotReload(FileSceneRuntime* runtime);
     bool IsEditorGameOwningSimulation() const noexcept;
     bool IsEditorSceneStreamingSettled() const;
@@ -448,6 +456,10 @@ class Engine
     std::shared_ptr<const SceneLightingSnapshot> CaptureSharedSceneLightingForFrame(const FileSceneRuntime& runtime) const;
     // Decal phase P0: the frame's decal change into the renderer (none for a scene without a document).
     void PublishSceneDecals(FileBackedDemoScene* scene);
+    // Matter MP0: the scene's particle volumes and emitters for the renderer, with the frame's ambient wind (`wind`, as the foliage
+    // takes it) and the air's temperature; `paused` stops the particles' time (they still follow the camera). Does nothing with
+    // ENGINE_MATTER=0.
+    void PublishSceneMatter(FileBackedDemoScene* scene, const std::optional<WindFrameRequest>& wind, bool paused);
     // Decal phase P4: the frame's accumulation change into the renderer; a different scene starts from its own files.
     void PublishSceneAccumulation(FileBackedDemoScene* scene);
     // Decal phase P4: runtime decals appended on the GPU (DecalSpawnQueue.hlsli), spawned in the level holding each position.
@@ -477,6 +489,74 @@ private:
     std::optional<std::uint32_t> AccumulationOwnerAt(const FileSceneRuntime& runtime, const std::array<float, 3>& centre) const;
     std::uint64_t m_accumulationRuntime = 0;
     mutable std::string m_decalCaptureError;
+    // Matter MP4 (EngineMatterSurfaces.cpp): the frame's surface writes are live (an accumulation session: Play or a packaged game),
+    // the impact marks' decal templates (by material and lifetime), and the surface records read back, applied to the store: splats
+    // to the volume, dabs to canvases (MatterReference::CanvasTilesPerFrame new tiles a frame, CanvasTilesOwned owned at most: the
+    // oldest is merged into the volume and removed).
+    void RegisterMatterMarks(MatterFrameInput& frame);
+    void ApplyMatterSurfaces(FileSceneRuntime& runtime);
+    void EvictMatterCanvasTile(FileSceneRuntime& runtime, std::vector<Accumulation::Splat>& splats);
+    std::map<std::pair<std::string, float>, std::uint32_t> m_matterMarkTemplates;
+    struct MatterCanvasState
+    {
+        std::deque<std::uint64_t> owned;
+        std::unordered_set<std::uint64_t> known;
+        std::uint64_t canvasToVolume = 0;
+        bool session = false;
+    };
+    MatterCanvasState m_matterCanvases;
+    std::vector<MatterSurfaceRecordGpu> m_matterSurfaceRecords;
+    // Matter MP5 (EngineMatterAudio.cpp): the impact audio frames read back become looping FMOD events per busy 2 m cell and kind and
+    // hero one-shots, while `live` (a game session with audio running); otherwise every loop stops.
+    void UpdateMatterAudio(bool live);
+    // Matter MP6 (design §11, EngineMatterWeather.cpp): the weather volume's precipitation and rows, and the automatic weather volume
+    // (in a scene) while the Weather Field precipitates at the camera.
+    // `sceneRows`: the scene's own substance rows (Engine's sit above them, EngineSubstanceRows).
+    void ApplyMatterWeather(bool inScene, MatterFrameInput& frame, std::size_t sceneRows);
+    // Matter MP6 (design 12.4, MatterScripting.cpp): the scripts' requests applied to the frame (volume switches, emitter rates,
+    // bursts, impact spray).
+    void ApplyMatterScripts(FileBackedDemoScene* scene, MatterFrameInput& frame, std::size_t sceneRows);
+    struct MatterAudioLoop
+    {
+        Audio::EventHandle handle;
+        bool started = false;
+        std::uint32_t kind = 0;
+        std::uint32_t surface = 0;
+        float rate = 0.0f;
+        float energy = 0.0f;
+        float quiet = 0.0f;
+        std::array<float, 3> position{};
+    };
+    struct MatterAudioState
+    {
+        std::map<std::uint64_t, MatterAudioLoop> loops;
+        std::map<std::string, std::optional<Audio::Guid>> events;
+        struct
+        {
+            std::uint64_t frames = 0;
+            std::uint64_t impacts = 0;
+            std::uint64_t heroes = 0;
+            std::uint32_t loops = 0;
+        } statistics;
+    };
+    MatterAudioState m_matterAudio;
+    // Matter MP6 (design 12.2, Save State; EngineMatterSave.cpp): the keys of the last published frame's volumes whose Save option is
+    // on; a saved game's particles waiting for their substances to load (by reference) before they go back.
+    std::vector<std::uint64_t> m_matterSaveKeys;
+    struct MatterRestoreState
+    {
+        std::vector<std::string> references;
+        std::vector<MatterSavedVolume> volumes;
+        std::uint32_t frames = 0;
+    };
+    std::optional<MatterRestoreState> m_matterRestore;
+    // Asks the renderer for the saved volumes' particles (false: none to save).
+    bool BeginMatterSave();
+    // The particles read back, encoded into `bytes`; false while the readback is still on its way.
+    bool TakeMatterSave(const FileSceneRuntime& runtime, std::vector<std::byte>& bytes);
+    // A loaded game's particles, put back once their volumes run (ApplyMatterRestore, each published frame).
+    void LoadMatterSave(const std::vector<std::byte>& bytes);
+    void ApplyMatterRestore(const FileSceneRuntime* runtime);
     // ECS phase 6 (6b): an Editor deletion committed in place on the stable slots (true), or false when the membership path must
     // run (nothing staged or changed). The commit's duration is kept for the harness.
     bool DeleteObjectInPlace(FileBackedDemoScene& owner, const SceneObjectMetadata& target);
@@ -935,6 +1015,12 @@ private:
     void AdvanceSpawnResidency();
     // Threads: every Thread Set's cells as runtime render slots (ThreadCellPresenter), before the spawn residency draws them.
     void AdvanceThreadCells();
+    // UV tiling per mesh and object (U1-U3): swaps authored objects between their mesh and its derived copies with baked UVs
+    // (SurfaceUVPresenter), as one batch on the single residency publication slot when the spawn residency leaves it idle.
+    void AdvanceSurfaceUV();
+    SurfaceUVPresenter m_surfaceUV;
+    bool m_surfaceUVOutstanding = false;
+    bool m_surfaceUVTookLast = false;
     // The stand-ins of Local Levels that are not loaded. After the levels' own changes, so a reveal swaps the two in one frame.
     void AdvanceLevelProxies();
     // Streaming phase 1 (p1-02): FileSceneRuntime::ReserveRuntimeSlots grew the active scene's render slots in place (the
@@ -1519,6 +1605,18 @@ private:
     // ResolvePostProcess's Post Volumes, kept between frames so the capture does not allocate.
     std::vector<PostProcessSettings::VolumeInstance> m_postVolumes;
     WeatherScriptService m_weatherScripts{m_weather};
+    // Matter MP6 (design 12.4, MatterScripting.cpp): namespace Matter for scripts, and the bursts' one-shot emitters kept a few frames.
+    MatterScriptService m_matterScripts{m_renderer};
+    struct ActiveMatterBurst
+    {
+        MatterEmitterInput emitter;
+        std::uint32_t framesLeft = 0;
+        bool spray = false;
+    };
+    std::vector<ActiveMatterBurst> m_matterBursts;
+    std::uint64_t m_matterBurstSerial = 0;
+    std::uint64_t m_matterScriptScene = 0;
+    std::unordered_map<std::string, std::uint32_t> m_matterBurstWaits;
     bool m_weatherLibraryLoaded = false;
     // A5 packaged runtime: the archive's planet and climate bake were handed to the weather (once, at the packaged scene's first frame).
     bool m_weatherArchiveFiles = false;

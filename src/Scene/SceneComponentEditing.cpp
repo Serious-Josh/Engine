@@ -188,6 +188,42 @@ namespace
         renderOptions.sceneMessage = "Render Options editing requires an initialized scene without pending structure changes.";
         renderOptions.historyLabel = "Render Options";
 
+        // Matter MP0.
+        Rules& matterVolume = table[20];
+        matterVolume = Rules::Inspector("SetObjectMatterVolume", "Matter Volume authoring requires an idle editable scene.",
+            "Matter Volume target belongs to a stale scene selection.", "The Matter Volume changed since inspection; edit rejected.",
+            true, true);
+        matterVolume.sceneMessage = "Matter Volume editing requires an initialized scene without pending structure changes.";
+        matterVolume.historyLabel = "Matter Volume";
+
+        Rules& matterEmitter = table[21];
+        matterEmitter = Rules::Inspector("SetObjectMatterEmitter", "Matter Emitter authoring requires an idle editable scene.",
+            "Matter Emitter target belongs to a stale scene selection.", "The Matter Emitter changed since inspection; edit rejected.",
+            true, true);
+        matterEmitter.sceneMessage = "Matter Emitter editing requires an initialized scene without pending structure changes.";
+        matterEmitter.historyLabel = "Matter Emitter";
+
+        // UV tiling per mesh and object (U2/U3).
+        Rules& surfaceUV = table[22];
+        surfaceUV = Rules::Inspector("SetObjectSurfaceUV", "UV tiling authoring requires an idle editable scene.",
+            "UV tiling target belongs to a stale scene selection.", "The object's UV tiling changed since inspection; edit rejected.",
+            true, true);
+        surfaceUV.sceneMessage = "UV tiling editing requires an initialized scene without pending structure changes.";
+        surfaceUV.historyLabel = "UV tiling";
+        surfaceUV.validateReplacement = [](const SceneEcs::ComponentValue& replacement, std::string* error)
+        {
+            const auto& component = std::get<std::optional<SurfaceUVComponent>>(replacement);
+            return !component || ValidateSurfaceUVComponent(*component, error);
+        };
+
+        // Matter MP4.
+        Rules& matterSurface = table[23];
+        matterSurface = Rules::Inspector("SetObjectMatterSurface", "Matter Surface authoring requires an idle editable scene.",
+            "Matter Surface target belongs to a stale scene selection.", "The Matter Surface changed since inspection; edit rejected.",
+            true, true);
+        matterSurface.sceneMessage = "Matter Surface editing requires an initialized scene without pending structure changes.";
+        matterSurface.historyLabel = "Matter Surface";
+
         return table;
     }
 }

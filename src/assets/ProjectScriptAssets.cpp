@@ -196,46 +196,31 @@ bool Reconcile(const ProjectPaths& paths, ProjectAssetRegistry& registry, std::s
     try
     {
         PinnedSources pins(paths);
-        const auto scripts = paths.GetScriptsDirectory();
-
-        const auto content = scripts.parent_path();
-        const DWORD contentAttributes = GetFileAttributesW(content.c_str());
-
-        if(contentAttributes == INVALID_FILE_ATTRIBUTES)
-        {
-            Require(GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND,
-                "Cannot inspect script content directory.");
-            return true;
-        }
-
-        pins.PinDirectory(content);
-        const DWORD scriptAttributes = GetFileAttributesW(scripts.c_str());
-
-        if(scriptAttributes == INVALID_FILE_ATTRIBUTES)
-        {
-            Require(GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND,
-                "Cannot inspect script source directory.");
-            return true;
-        }
-
-        pins.PinDirectory(scripts);
         std::vector<fs::path> files;
         std::size_t visited = 0;
 
-        for(const auto& entry : fs::recursive_directory_iterator(scripts))
+        // Assets in any folder: scripts are discovered in every project folder except the ones the Engine generates. Directory
+        // links are not followed (a script reached through one could not be pinned); a script file that is a link is still
+        // refused when it is pinned below. Each script's folders are pinned while its file is inspected.
+        auto iterator = fs::recursive_directory_iterator(paths.GetRoot());
+
+        for(auto end = fs::recursive_directory_iterator(); iterator != end; ++iterator)
         {
-            Require(++visited <= 16384, "Script discovery entry limit exceeded.");
+            Require(++visited <= 1048576, "Script discovery entry limit exceeded.");
+            const auto& entry = *iterator;
             const DWORD attributes = GetFileAttributesW(entry.path().c_str());
-            Require(attributes != INVALID_FILE_ATTRIBUTES && !(attributes & FILE_ATTRIBUTE_REPARSE_POINT),
-                "Script discovery rejects reparse points.");
+            Require(attributes != INVALID_FILE_ATTRIBUTES, "Cannot inspect a project path during script discovery.");
+            const auto relative = entry.path().lexically_relative(paths.GetRoot());
 
             if(attributes & FILE_ATTRIBUTE_DIRECTORY)
             {
-                pins.PinDirectory(entry.path());
+                if((attributes & FILE_ATTRIBUTE_REPARSE_POINT) || IsReservedAssetFolder(relative))
+                {
+                    iterator.disable_recursion_pending();
+                }
             }
             else if(ProjectAssetRegistry::PathsEqual(entry.path().extension(), ".as"))
             {
-                const auto relative = entry.path().lexically_relative(paths.GetRoot());
                 Scripting::CanonicalScriptSection(UTF8(relative));
                 pins.Inspect(relative);
                 files.push_back(relative);
@@ -283,7 +268,7 @@ bool Reconcile(const ProjectPaths& paths, ProjectAssetRegistry& registry, std::s
 Scripting::Result Validate(Scripting::ScriptHost& host, const ProjectPaths& paths,
     const ProjectAssetRegistry& registry, const AssetID& root, Scripting::SourceLimits limits)
 {
-    std::string rootSection = "Content/Scripts/unavailable.as";
+    std::string rootSection = "unavailable.as";
 
     try
     {
@@ -309,7 +294,7 @@ Scripting::Result Build(Scripting::ScriptHost& host, const ProjectPaths& paths,
     const ProjectAssetRegistry& registry, const AssetID& root, Scripting::ModuleID& module,
     Scripting::SourceLimits limits)
 {
-    std::string rootSection = "Content/Scripts/unavailable.as";
+    std::string rootSection = "unavailable.as";
 
     try
     {

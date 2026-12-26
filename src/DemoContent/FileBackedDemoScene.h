@@ -112,6 +112,18 @@ public:
     {
         m_runtime->InvalidateDecalMaterials();
     }
+    // Matter MP0: the frame's particle volumes, emitters and substances (FileSceneRuntime::CaptureMatter) with this scene's asset
+    // catalog; nothing without a document.
+    void CaptureSceneMatter(MatterFrameInput& frame);
+    void InvalidateSubstances() noexcept
+    {
+        m_runtime->InvalidateSubstances();
+    }
+    // The last capture's emitters outside every volume (sorted runtime ids).
+    const std::vector<std::string>& GetMatterOrphanEmitters() const noexcept
+    {
+        return m_runtime->GetMatterOrphanEmitters();
+    }
     // ECS phase 9 (9h-6): a built-in scene (Sphere Grid, Mirror Test), opened unsaved on the Editor's shipped assets; never
     // saved (its assets are not the project's).
     void SetBuiltin(bool builtin) noexcept { m_builtin = builtin; }
@@ -269,6 +281,9 @@ public:
     bool SetObjectMistEmitter(const SceneObjectMetadata& selection, const std::optional<MistEmitterComponent>& expected,
         const std::optional<MistEmitterComponent>& replacement, std::string* errorMessage = nullptr);
     bool SetObjectStreaming(const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& expected,
+        const SceneEcs::ComponentValue& replacement, std::string* errorMessage = nullptr);
+    // Matter MP0: a Matter Volume or a Matter Emitter (`expected` and `replacement` hold the same component).
+    bool SetObjectMatter(const SceneObjectMetadata& selection, const SceneEcs::ComponentValue& expected,
         const SceneEcs::ComponentValue& replacement, std::string* errorMessage = nullptr);
     // Decal phase P0: add, change or remove the object's Decal.
     bool SetObjectPostVolume(const SceneObjectMetadata& selection, const std::optional<PostVolumeComponent>& expected,

@@ -8,6 +8,7 @@
 #include <cmath>
 #include <string>
 #include <unordered_map>
+#include "Editor/InspectorLayout.h"
 
 // Photographic exposure controls shared by the Camera component inspector and the Editor viewport camera.
 // Edits apply to `exposure` only when complete (a value field on deactivation, a combo or checkbox immediately) and
@@ -31,7 +32,7 @@ inline bool DrawExposureControls(const char* id, CameraExposure& exposure, float
     bool active = false;
     const auto value = [&](const char* label, float& field, const char* format)
     {
-        ImGui::InputFloat(label, &field, 0.0f, 0.0f, format);
+        InspectorLayout::InputFloat(label, &field, 0.0f, 0.0f, format);
         committed |= ImGui::IsItemDeactivatedAfterEdit();
         active |= ImGui::IsItemActive();
     };
@@ -39,7 +40,7 @@ inline bool DrawExposureControls(const char* id, CameraExposure& exposure, float
     int mode = static_cast<int>(edited.mode);
     const char* modes[] = {"Manual", "Auto"};
 
-    if(ImGui::Combo("Exposure Mode", &mode, modes, IM_ARRAYSIZE(modes)))
+    if(InspectorLayout::Combo("Exposure Mode", &mode, modes, IM_ARRAYSIZE(modes)))
     {
         edited.mode = static_cast<ExposureMode>(mode);
         committed = true;
@@ -48,9 +49,11 @@ inline bool DrawExposureControls(const char* id, CameraExposure& exposure, float
     if(edited.mode == ExposureMode::Manual)
     {
         value("Aperture (f-number)", edited.aperture, "f/%.2f");
+        // Room for the "1/N" readout after the field.
+        InspectorLayout::SetNextTrailing(ImGui::CalcTextSize("1/00000").x + ImGui::GetStyle().ItemSpacing.x);
         value("Shutter (s)", edited.shutterSeconds, "%.6g");
         ImGui::SameLine();
-        ImGui::TextDisabled("1/%.0f", edited.shutterSeconds > 0.0f ? 1.0f / edited.shutterSeconds : 0.0f);
+        InspectorLayout::TextDisabled("1/%.0f", edited.shutterSeconds > 0.0f ? 1.0f / edited.shutterSeconds : 0.0f);
         value("ISO", edited.iso, "%.0f");
     }
 
@@ -65,14 +68,14 @@ inline bool DrawExposureControls(const char* id, CameraExposure& exposure, float
         value("Brightening Speed (1/s)", edited.brighteningSpeed, "%.2f");
         value("Darkening Speed (1/s)", edited.darkeningSpeed, "%.2f");
 
-        if(ImGui::Checkbox("Lock Exposure", &edited.locked))
+        if(InspectorLayout::Checkbox("Lock Exposure", &edited.locked))
         {
             committed = true;
         }
 
         bool sunAnchor = ExposureSunAnchor().load(std::memory_order_relaxed);
 
-        if(ImGui::Checkbox("Anchor to sunlight", &sunAnchor))
+        if(InspectorLayout::Checkbox("Anchor to sunlight", &sunAnchor))
         {
             ExposureSunAnchor().store(sunAnchor, std::memory_order_relaxed);
         }
@@ -86,7 +89,7 @@ inline bool DrawExposureControls(const char* id, CameraExposure& exposure, float
 
         bool indoorEase = ExposureIndoorEase().load(std::memory_order_relaxed);
 
-        if(ImGui::Checkbox("Ease off indoors", &indoorEase))
+        if(InspectorLayout::Checkbox("Ease off indoors", &indoorEase))
         {
             ExposureIndoorEase().store(indoorEase, std::memory_order_relaxed);
         }
@@ -100,7 +103,7 @@ inline bool DrawExposureControls(const char* id, CameraExposure& exposure, float
 
         bool weatherAware = ExposureWeatherAware().load(std::memory_order_relaxed);
 
-        if(ImGui::Checkbox("Darker under thick cloud", &weatherAware))
+        if(InspectorLayout::Checkbox("Darker under thick cloud", &weatherAware))
         {
             ExposureWeatherAware().store(weatherAware, std::memory_order_relaxed);
         }
@@ -119,18 +122,18 @@ inline bool DrawExposureControls(const char* id, CameraExposure& exposure, float
 
     if(exposure.mode == ExposureMode::Manual)
     {
-        ImGui::Text("EV100 %.2f  (effective %.2f, scene reference %.2f)", Photometry::ManualEV100(exposure), manual,
+        InspectorLayout::Text("EV100 %.2f  (effective %.2f, scene reference %.2f)", Photometry::ManualEV100(exposure), manual,
             referenceEV100);
     }
 
     if(live && live->valid)
     {
-        ImGui::Text("Current: EV100 %.2f, x%.4g (metered %.2f, target %.2f)", live->effectiveEV100, live->multiplier,
+        InspectorLayout::Text("Current: EV100 %.2f, x%.4g (metered %.2f, target %.2f)", live->effectiveEV100, live->multiplier,
             live->meteredEV100, live->targetEV100);
 
         if(live->invalidPixels != 0)
         {
-            ImGui::TextDisabled("%u non-finite or negative pixels excluded from metering", live->invalidPixels);
+            InspectorLayout::TextDisabled("%u non-finite or negative pixels excluded from metering", live->invalidPixels);
         }
     }
 

@@ -121,6 +121,12 @@ bool ProjectTextureImportService::Import(
             throw std::runtime_error("Import destination must be within the active project's asset root.");
         }
 
+        if(IsReservedAssetFolder(destination.lexically_relative(root)))
+        {
+            throw std::runtime_error("Textures cannot be imported into a folder the Engine generates (Cache, .engine, "
+                "Content/Audio/Probes, Content/Voxels).");
+        }
+
         const auto sourcePath = fs::canonical(source);
 
         if(!fs::is_regular_file(sourcePath))

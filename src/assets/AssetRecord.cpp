@@ -42,6 +42,34 @@ namespace
 
         return true;
     }
+
+    bool HasExtension(const std::filesystem::path& path, const wchar_t* extension)
+    {
+        return _wcsicmp(path.extension().c_str(), extension) == 0;
+    }
+}
+
+bool IsReservedAssetFolder(const std::filesystem::path& relativePath)
+{
+    // Folders the Engine generates or owns; user content never goes there.
+    static constexpr std::wstring_view kReserved[] = {L"Cache", L".engine", L"Content/Audio/Probes", L"Content/Voxels"};
+    std::wstring path = relativePath.generic_wstring();
+
+    while(path.starts_with(L"./"))
+    {
+        path.erase(0, 2);
+    }
+
+    for(const std::wstring_view reserved : kReserved)
+    {
+        if(path.size() >= reserved.size() && _wcsnicmp(path.c_str(), reserved.data(), reserved.size()) == 0 &&
+            (path.size() == reserved.size() || path[reserved.size()] == L'/'))
+        {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 bool ValidateAssetRecord(const AssetRecord& record)
@@ -52,14 +80,16 @@ bool ValidateAssetRecord(const AssetRecord& record)
         return false;
     }
 
-    std::filesystem::path expectedDirectory;
-
     switch(record.type){
         case AssetType::Material:
-            expectedDirectory = "Materials";
+            // Assets in any folder: materials and meshes, like textures, may live in any project folder.
+            if(!HasExtension(record.relativePath, L".material"))
+            {
+                return false;
+            }
+
             break;
         case AssetType::Mesh:
-            expectedDirectory = "Meshes";
             break;
         case AssetType::Texture:
             // Texture identity is independent of organizational folders.
@@ -80,6 +110,13 @@ bool ValidateAssetRecord(const AssetRecord& record)
             }
 
             break;
+        case AssetType::Substance:
+            if(_wcsicmp(record.relativePath.extension().c_str(), L".substance") != 0)
+            {
+                return false;
+            }
+
+            break;
         case AssetType::ProbeBatch:
             return IsCanonicalContentPath(record.relativePath, "Content/Audio/Probes/", L".probebatch");
         case AssetType::BakedReflections:
@@ -91,7 +128,8 @@ bool ValidateAssetRecord(const AssetRecord& record)
         case AssetType::VoxelManifest:
             return IsCanonicalContentPath(record.relativePath, "Content/Voxels/", L".voxelmanifest");
         case AssetType::Script:
-            return IsCanonicalContentPath(record.relativePath, "Content/Scripts/", L".as");
+            // Assets in any folder: a script may live in any project folder; its section name is its project-relative path.
+            return IsCanonicalContentPath(record.relativePath, "", L".as");
         case AssetType::AudioBank:
             return IsCanonicalContentPath(record.relativePath, "Content/Audio/Banks/", L".bank");
         case AssetType::Scene:
@@ -121,24 +159,6 @@ bool ValidateAssetRecord(const AssetRecord& record)
            component == ".."){
             return false;
         }
-    }
-
-    if(record.type == AssetType::Texture || record.type == AssetType::AcousticMaterial ||
-       record.type == AssetType::DecalMaterial)
-    {
-        return true;
-    }
-
-    auto it = path.begin();
-
-    if(it == path.end() || *it != expectedDirectory){
-        return false;
-    }
-
-    ++it;
-
-    if(it == path.end()){
-        return false;
     }
 
     return true;

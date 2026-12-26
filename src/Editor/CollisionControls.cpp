@@ -1,4 +1,5 @@
 #include "DemoContent/FileBackedDemoScene.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/Editor.h"
 #include "Editor/ViewportLineClip.h"
 #include "Physics/CollisionGeometry.h"
@@ -70,7 +71,7 @@ void Editor::DrawCollisionDataControls(FileBackedDemoScene& owner, const SceneOb
         // Index 0 is Automatic (-1), then the levels of detail from the full mesh on.
         int choice = physics.collisionLevel - Physics::PhysicsComponent::AutomaticCollisionLevel;
 
-        if(ImGui::Combo("Mesh Detail", &choice, "Automatic\0Full mesh\0Level 1\0Level 2\0Level 3\0Level 4\0Level 5\0Level 6\0Level 7\0"))
+        if(InspectorLayout::Combo("Mesh Detail", &choice, "Automatic\0Full mesh\0Level 1\0Level 2\0Level 3\0Level 4\0Level 5\0Level 6\0Level 7\0"))
         {
             Physics::PhysicsComponent edited = physics;
             edited.collisionLevel = choice + Physics::PhysicsComponent::AutomaticCollisionLevel;
@@ -87,7 +88,7 @@ void Editor::DrawCollisionDataControls(FileBackedDemoScene& owner, const SceneOb
 
     if(!m_collisionDataProvider || object.meshReference.empty())
     {
-        ImGui::TextDisabled("This object has no mesh: it collides with nothing.");
+        InspectorLayout::TextDisabled("This object has no mesh: it collides with nothing.");
         return;
     }
 
@@ -97,13 +98,13 @@ void Editor::DrawCollisionDataControls(FileBackedDemoScene& owner, const SceneOb
     switch(result.state)
     {
     case MeshCollisionLibrary::State::Preparing:
-        ImGui::TextDisabled("Preparing the collision data...");
+        InspectorLayout::TextDisabled("Preparing the collision data...");
         break;
     case MeshCollisionLibrary::State::Failed:
-        ImGui::TextWrapped("This mesh cannot collide: %s", result.error.c_str());
+        InspectorLayout::TextLine("This mesh cannot collide: %s", result.error.c_str());
         break;
     case MeshCollisionLibrary::State::Ready:
-        ImGui::TextDisabled(hull ? "%zu faces, %zu corners, %s; shared by every object with this mesh." :
+        InspectorLayout::TextDisabled(hull ? "%zu faces, %zu corners, %s; shared by every object with this mesh." :
             "%zu triangles, %zu vertices, %s; shared by every object with this mesh.", result.geometry->GetFaceCount(),
             result.geometry->GetVertexCount(), ByteText(result.geometry->GetByteCount()).c_str());
         break;

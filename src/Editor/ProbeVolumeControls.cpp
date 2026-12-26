@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Editor/ProbeSceneAccess.h"
@@ -395,14 +396,14 @@ void Editor::DrawProbeGenerationProgress()
     }
     else
     {
-        ImGui::TextUnformatted(stage);
+        InspectorLayout::TextUnformatted(stage);
     }
 
     if(job.IsCancelRequested())
     {
-        ImGui::TextDisabled(interruptible ? "Cancelling..." : "Cancelling. Steam Audio's placement can't be interrupted, so this finishes when it does.");
+        InspectorLayout::TextDisabled(interruptible ? "Cancelling..." : "Cancelling. Steam Audio's placement can't be interrupted, so this finishes when it does.");
     }
-    else if(ImGui::Button("Cancel Generation"))
+    else if(InspectorLayout::Button("Cancel Generation"))
     {
         m_probeGeneration->job->Cancel();
     }
@@ -491,15 +492,15 @@ void Editor::OnProbeCleanupCompleted(std::size_t removed, const std::string& err
 
 void Editor::DrawProbeCleanup(const FileBackedDemoScene& owner, const ProjectPaths& paths, const ProjectAssetRegistry& registry, bool blocked)
 {
-    if(!ImGui::TreeNode("Unused Probe Files"))
+    if(!InspectorLayout::TreeNode("Unused Probe Files"))
     {
         return;
     }
 
-    ImGui::TextDisabled("Clear and Regenerate keep old files, so Undo and other scenes stay valid. A file counts as unused only when no scene in the project, the open document or the undo history references it.");
+    InspectorLayout::TextDisabled("Clear and Regenerate keep old files, so Undo and other scenes stay valid. A file counts as unused only when no scene in the project, the open document or the undo history references it.");
     ImGui::BeginDisabled(blocked || m_gameState != GameState::Editing || m_probeGeneration.has_value() || m_reflectionBake.has_value());
 
-    if(ImGui::Button("Find Unused Files"))
+    if(InspectorLayout::Button("Find Unused Files"))
     {
         m_probeCleanupReport = ProbeAssetCleanup::Scan(paths, registry, CollectLiveProbeReferences(owner));
     }
@@ -510,11 +511,11 @@ void Editor::DrawProbeCleanup(const FileBackedDemoScene& owner, const ProjectPat
 
         if(!report.conclusive)
         {
-            ImGui::TextColored(WarningColor, "Nothing can be deleted: %s.", report.reason.c_str());
+            InspectorLayout::TextColored(WarningColor, "Nothing can be deleted: %s.", report.reason.c_str());
         }
         else
         {
-            ImGui::Text("%zu unused (%.1f MB), %zu in use, across %zu saved scenes.", report.unused.size(), static_cast<double>(report.unusedBytes) / 1048576.0, report.referenced, report.scenesRead);
+            InspectorLayout::Text("%zu unused (%.1f MB), %zu in use, across %zu saved scenes.", report.unused.size(), static_cast<double>(report.unusedBytes) / 1048576.0, report.referenced, report.scenesRead);
 
             if(!report.unregisteredFiles.empty())
             {
@@ -523,7 +524,7 @@ void Editor::DrawProbeCleanup(const FileBackedDemoScene& owner, const ProjectPat
 
             ImGui::BeginDisabled(report.unused.empty());
 
-            if(ImGui::Button("Delete Unused Files..."))
+            if(InspectorLayout::Button("Delete Unused Files..."))
             {
                 ImGui::OpenPopup("Delete unused probe files?");
             }
@@ -534,9 +535,9 @@ void Editor::DrawProbeCleanup(const FileBackedDemoScene& owner, const ProjectPat
 
     if(ImGui::BeginPopupModal("Delete unused probe files?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
     {
-        ImGui::Text("This permanently deletes %zu probe files. Regenerating can recreate them.", m_probeCleanupReport ? m_probeCleanupReport->unused.size() : std::size_t{0});
+        InspectorLayout::Text("This permanently deletes %zu probe files. Regenerating can recreate them.", m_probeCleanupReport ? m_probeCleanupReport->unused.size() : std::size_t{0});
 
-        if(ImGui::Button("Delete") && m_probeCleanupReport)
+        if(InspectorLayout::Button("Delete") && m_probeCleanupReport)
         {
             m_probeCleanupRequest = ProbeCleanupRequest{CollectLiveProbeReferences(owner), m_probeCleanupReport->unused};
             ImGui::CloseCurrentPopup();
@@ -544,7 +545,7 @@ void Editor::DrawProbeCleanup(const FileBackedDemoScene& owner, const ProjectPat
 
         ImGui::SameLine();
 
-        if(ImGui::Button("Keep Them"))
+        if(InspectorLayout::Button("Keep Them"))
         {
             ImGui::CloseCurrentPopup();
         }
@@ -633,7 +634,7 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
     ImGui::PushID(selection->objectID.c_str());
     ImGui::PushID("ProbeVolume");
     bool open = true;
-    const bool expanded = ImGui::CollapsingHeader("Steam Audio Probe Volume", &open, ImGuiTreeNodeFlags_DefaultOpen);
+    const bool expanded = InspectorLayout::CollapsingHeader("Steam Audio Probe Volume", &open, ImGuiTreeNodeFlags_DefaultOpen);
 
     if(!open && !blocked)
     {
@@ -659,7 +660,7 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
     ProbeVolumeComponent& draft = m_probeDraft;
     bool commit = false;
 
-    if(ImGui::Checkbox("Enabled", &draft.enabled))
+    if(InspectorLayout::Checkbox("Enabled", &draft.enabled))
     {
         commit = true;
     }
@@ -667,30 +668,30 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
     static constexpr const char* Placements[] = {"Floor (Steam Audio)", "Centroid (Steam Audio)", "Uniform 3D (Engine grid)"};
     int placement = static_cast<int>(draft.placement);
 
-    if(ImGui::Combo("Placement", &placement, Placements, IM_ARRAYSIZE(Placements)))
+    if(InspectorLayout::Combo("Placement", &placement, Placements, IM_ARRAYSIZE(Placements)))
     {
         draft.placement = static_cast<ProbePlacement>(placement);
         commit = true;
     }
 
-    ImGui::DragFloat3("Volume Size", draft.size.data(), 0.05f, 0.01f, 1000000.0f, "%.2f");
+    InspectorLayout::DragFloat3("Volume Size", draft.size.data(), 0.05f, 0.01f, 1000000.0f, "%.2f");
     commit = ImGui::IsItemDeactivatedAfterEdit() || commit;
     ImGui::BeginDisabled(draft.placement == ProbePlacement::Centroid);
-    ImGui::DragFloat("Probe Spacing (m)", &draft.probeSpacing, 0.02f, 0.05f, 1000.0f, "%.2f");
+    InspectorLayout::DragFloat("Probe Spacing (m)", &draft.probeSpacing, 0.02f, 0.05f, 1000.0f, "%.2f");
     commit = ImGui::IsItemDeactivatedAfterEdit() || commit;
     ImGui::EndDisabled();
     ImGui::BeginDisabled(draft.placement != ProbePlacement::UniformFloor);
-    ImGui::DragFloat("Height Above Floor (m)", &draft.heightAboveFloor, 0.02f, 0.0f, 1000.0f, "%.2f");
+    InspectorLayout::DragFloat("Height Above Floor (m)", &draft.heightAboveFloor, 0.02f, 0.0f, 1000.0f, "%.2f");
     commit = ImGui::IsItemDeactivatedAfterEdit() || commit;
     ImGui::EndDisabled();
 
     switch(draft.placement)
     {
         case ProbePlacement::UniformFloor:
-            ImGui::TextDisabled("Rays run down from the top of the box. Each surface found gets a probe at this height, and stacked floors each get their own. The search continues to the floor beneath solid objects, so they can hold probes unless the filter below removes them.");
+            InspectorLayout::TextDisabled("Rays run down from the top of the box. Each surface found gets a probe at this height, and stacked floors each get their own. The search continues to the floor beneath solid objects, so they can hold probes unless the filter below removes them.");
             break;
         case ProbePlacement::Centroid:
-            ImGui::TextDisabled("One probe at the object's origin, with a radius of half the box's smallest side.");
+            InspectorLayout::TextDisabled("One probe at the object's origin, with a radius of half the box's smallest side.");
             break;
         case ProbePlacement::Uniform3D:
             ImGui::TextWrapped("Steam Audio has no 3D mode: Engine computes this grid. It ignores geometry, so probes can land inside solid objects unless the filter below removes them.");
@@ -699,7 +700,7 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
 
     ImGui::BeginDisabled(draft.placement == ProbePlacement::Centroid);
 
-    if(ImGui::Checkbox("Filter Probes Inside Solids", &draft.filterInsideSolids))
+    if(InspectorLayout::Checkbox("Filter Probes Inside Solids", &draft.filterInsideSolids))
     {
         commit = true;
     }
@@ -716,20 +717,20 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
     if(const auto world = MakeSceneAccess(*owner->m_runtime, scene).world(object))
     {
         estimate = ProbeVolumes::Estimate(draft, *world);
-        ImGui::Text(estimate.exact ? "Will generate %llu probes." : "Will test about %llu probe positions; the result depends on the geometry.", static_cast<unsigned long long>(estimate.probes));
+        InspectorLayout::Text(estimate.exact ? "Will generate %llu probes." : "Will test about %llu probe positions; the result depends on the geometry.", static_cast<unsigned long long>(estimate.probes));
 
         if(estimate.needsConfirmation)
         {
-            ImGui::TextColored(WarningColor, "This is a large generation. It runs in the background, but may take a long time and a lot of memory.");
+            InspectorLayout::TextColored(WarningColor, "This is a large generation. It runs in the background, but may take a long time and a lot of memory.");
         }
 
         if(!estimate.fitsAsset)
         {
-            ImGui::TextColored(WarningColor, "This is likely more than one probe file can hold (%zu MB). Increase the spacing or split the volume.", ProbeBatchAssets::MaximumBytes / 1048576);
+            InspectorLayout::TextColored(WarningColor, "This is likely more than one probe file can hold (%zu MB). Increase the spacing or split the volume.", ProbeBatchAssets::MaximumBytes / 1048576);
         }
     }
 
-    if(ImGui::TreeNode("Manual Probes"))
+    if(InspectorLayout::TreeNode("Manual Probes"))
     {
         std::optional<std::size_t> removed;
 
@@ -737,11 +738,11 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
         {
             ImGui::PushID(static_cast<int>(index));
             ImGui::SetNextItemWidth(ImGui::GetContentRegionAvail().x - ImGui::GetFrameHeight() - ImGui::GetStyle().ItemSpacing.x);
-            ImGui::DragFloat3("##Position", draft.manualProbes[index].data(), 0.05f);
+            InspectorLayout::DragFloat3("##Position", draft.manualProbes[index].data(), 0.05f);
             commit = ImGui::IsItemDeactivatedAfterEdit() || commit;
             ImGui::SameLine();
 
-            if(ImGui::Button("X", ImVec2(ImGui::GetFrameHeight(), 0.0f)))
+            if(InspectorLayout::Button("X", ImVec2(ImGui::GetFrameHeight(), 0.0f)))
             {
                 removed = index;
             }
@@ -755,13 +756,13 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
             commit = true;
         }
 
-        if(ImGui::Button("Add Manual Probe"))
+        if(InspectorLayout::Button("Add Manual Probe"))
         {
             draft.manualProbes.push_back({0.0f, 0.0f, 0.0f});
             commit = true;
         }
 
-        ImGui::TextDisabled("Positions are in the object's local space and are added to the placement's probes.");
+        InspectorLayout::TextDisabled("Positions are in the object's local space and are added to the placement's probes.");
         ImGui::TreePop();
     }
 
@@ -783,13 +784,13 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
     if(notReady)
     {
         ImGui::PushStyleColor(ImGuiCol_Text, WarningColor);
-        ImGui::TextWrapped("%s", notReady->c_str());
+        InspectorLayout::TextLine("%s", notReady->c_str());
         ImGui::PopStyleColor();
     }
 
     ImGui::BeginDisabled(!canGenerate || generating || m_probeBatchRequest.has_value() || (estimate.exact && !estimate.fitsAsset));
 
-    if(ImGui::Button(before->probeBatch.empty() ? "Generate Probes" : "Regenerate Probes"))
+    if(InspectorLayout::Button(before->probeBatch.empty() ? "Generate Probes" : "Regenerate Probes"))
     {
         if(estimate.needsConfirmation)
         {
@@ -803,9 +804,9 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
 
     if(ImGui::BeginPopupModal("Generate this many probes?", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
     {
-        ImGui::Text("About %llu probe positions. You can cancel while it runs.", static_cast<unsigned long long>(estimate.probes));
+        InspectorLayout::Text("About %llu probe positions. You can cancel while it runs.", static_cast<unsigned long long>(estimate.probes));
 
-        if(ImGui::Button("Generate"))
+        if(InspectorLayout::Button("Generate"))
         {
             GenerateProbes(scene, *owner, object);
             ImGui::CloseCurrentPopup();
@@ -813,7 +814,7 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
 
         ImGui::SameLine();
 
-        if(ImGui::Button("Not Now"))
+        if(InspectorLayout::Button("Not Now"))
         {
             ImGui::CloseCurrentPopup();
         }
@@ -825,7 +826,7 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
     ImGui::SameLine();
     ImGui::BeginDisabled(before->probeBatch.empty() || generating || m_probeBatchRequest.has_value());
 
-    if(ImGui::Button("Clear Probes"))
+    if(InspectorLayout::Button("Clear Probes"))
     {
         // Only the reference goes, so undo restores working probes. The file waits for Unused Probe Files.
         ProbeVolumeComponent cleared = *before;
@@ -847,7 +848,7 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
 
     if(!canGenerate)
     {
-        ImGui::TextDisabled("Generation needs Steam Audio active in this project.");
+        InspectorLayout::TextDisabled("Generation needs Steam Audio active in this project.");
     }
 
     const ProbeVolumes::Status status = m_probeView.status;
@@ -857,16 +858,16 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
 
     if(quiet)
     {
-        ImGui::TextDisabled("Status: %s", ProbeVolumes::ToString(status));
+        InspectorLayout::TextDisabled("Status: %s", ProbeVolumes::ToString(status));
     }
     else
     {
-        ImGui::TextColored(good ? ValidColor : WarningColor, "Status: %s, %zu probes", ProbeVolumes::ToString(status), stored);
+        InspectorLayout::TextColored(good ? ValidColor : WarningColor, "Status: %s, %zu probes", ProbeVolumes::ToString(status), stored);
     }
 
     if(m_probeView.stored && (m_probeView.stored->rejectedProbes > 0 || m_probeView.stored->ambiguousProbes > 0))
     {
-        ImGui::Text("Filter: %u removed inside solids, %u uncertain and kept.", m_probeView.stored->rejectedProbes, m_probeView.stored->ambiguousProbes);
+        InspectorLayout::Text("Filter: %u removed inside solids, %u uncertain and kept.", m_probeView.stored->rejectedProbes, m_probeView.stored->ambiguousProbes);
     }
 
     if(status == ProbeVolumes::Status::Stale)
@@ -884,12 +885,12 @@ void Editor::DrawObjectProbeVolumeControls(IDemoScene& scene, const ProjectPaths
 
     if(m_gameState != GameState::Editing)
     {
-        ImGui::TextDisabled("Probe changes apply the next time Play starts.");
+        InspectorLayout::TextDisabled("Probe changes apply the next time Play starts.");
     }
 
     if(!m_probeEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_probeEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_probeEditStatus.c_str());
     }
 
     DrawReflectionBakeControls(scene, *selection, object, blocked);

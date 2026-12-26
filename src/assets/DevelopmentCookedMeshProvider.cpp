@@ -285,7 +285,8 @@ namespace DevelopmentCookedMesh
 
         bool SafeSourcePath(std::string_view path)
         {
-            if(!path.starts_with("Meshes/") || path.find_first_of("\\:\0", 0, 3) != std::string_view::npos) { return false; }
+            // Assets in any folder: a mesh source may be in any project folder (it used to have to be below Meshes/).
+            if(path.empty() || path.find_first_of("\\:\0", 0, 3) != std::string_view::npos) { return false; }
 
             while(!path.empty())
             {

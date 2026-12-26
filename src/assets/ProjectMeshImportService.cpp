@@ -111,6 +111,18 @@ bool ProjectMeshImportService::Import(
     std::string& error,
     MeshImportUnits units)
 {
+    return Import(paths, registry, source, paths.GetMeshesDirectory(), importedPath, error, units);
+}
+
+bool ProjectMeshImportService::Import(
+    const ProjectPaths& paths,
+    ProjectAssetRegistry& registry,
+    const std::filesystem::path& source,
+    const std::filesystem::path& destinationDirectory,
+    std::filesystem::path& importedPath,
+    std::string& error,
+    MeshImportUnits units)
+{
     namespace fs = std::filesystem;
     HANDLE input = INVALID_HANDLE_VALUE;
     HANDLE output = INVALID_HANDLE_VALUE;
@@ -148,13 +160,19 @@ bool ProjectMeshImportService::Import(
 
         // Pin ancestors before canonicalization so neither the file destination
         // nor the registry directory can be redirected during publication.
-        directories.Pin(paths.GetMeshesDirectory().lexically_normal());
+        directories.Pin(fs::absolute(destinationDirectory).lexically_normal());
         const auto root = fs::canonical(paths.GetRoot());
-        const auto destination = fs::canonical(paths.GetMeshesDirectory());
+        const auto destination = fs::canonical(destinationDirectory);
 
         if(!Contained(root, destination))
         {
-            throw std::runtime_error("Mesh directory must be within the active project root.");
+            throw std::runtime_error("Mesh destination must be within the active project root.");
+        }
+
+        if(IsReservedAssetFolder(destination.lexically_relative(root)))
+        {
+            throw std::runtime_error("Meshes cannot be imported into a folder the Engine generates (Cache, .engine, "
+                "Content/Audio/Probes, Content/Voxels).");
         }
 
         const auto sourcePath = fs::canonical(source);

@@ -146,6 +146,12 @@ bool ProjectMaterialAssetService::Create(
             return Fail(errorMessage, "Invalid project material path.");
         }
 
+        if(IsReservedAssetFolder(relativePath))
+        {
+            return Fail(errorMessage, "Materials cannot be created in a folder the Engine generates (Cache, .engine, "
+                "Content/Audio/Probes, Content/Voxels).");
+        }
+
         // Stage the registry without modifying the live registry.
         ProjectAssetRegistry stagedRegistry = registry;
 
@@ -159,11 +165,12 @@ bool ProjectMaterialAssetService::Create(
 
         std::error_code ec;
 
-        const fs::path materialsDirectory = fs::canonical(projectPaths.GetMaterialsDirectory(), ec);
+        // Assets in any folder: a material may be created in any folder of the project.
+        const fs::path projectDirectory = fs::canonical(projectPaths.GetRoot(), ec);
 
         if(ec)
         {
-            return Fail(errorMessage, "Failed to resolve project Materials directory: " + ec.message());
+            return Fail(errorMessage, "Failed to resolve the project directory: " + ec.message());
         }
 
         const fs::path destination = projectPaths.GetRoot() / relativePath;
@@ -175,10 +182,10 @@ bool ProjectMaterialAssetService::Create(
             return Fail(errorMessage, "Failed to resolve material destination directory: " + ec.message());
         }
 
-        if(!IsContained(materialsDirectory, destinationDirectory) &&
-           destinationDirectory != materialsDirectory)
+        if(!IsContained(projectDirectory, destinationDirectory) &&
+           destinationDirectory != projectDirectory)
         {
-            return Fail(errorMessage, "Material destination escapes the project Materials directory.");
+            return Fail(errorMessage, "Material destination escapes the project directory.");
         }
 
         const fs::path finalPath = destinationDirectory / destination.filename();

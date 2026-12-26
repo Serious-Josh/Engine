@@ -85,6 +85,8 @@ struct RenderingConfiguration
     bool windInorganic = true;
     std::uint32_t windPromotedPlants = 256;
     std::uint32_t windPromotionThousands = 2000;
+    // MP6 feedback 2: RendererOptions::matterPoolCapacity.
+    std::uint32_t matterPoolCapacity = 262144;
     float heavyFoliageLevelBias = 0.0f;
     int foliageTriangleSize = 0;
     bool meshLevelColors = false;

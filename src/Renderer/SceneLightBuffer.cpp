@@ -208,6 +208,22 @@ SceneLightBuffer::RecordResult SceneLightBuffer::Record(ID3D12Device* device, De
     return RecordResult::Published;
 }
 
+bool SceneLightBuffer::RecordPatch(ID3D12GraphicsCommandList* commandList, ID3D12Resource* source, std::uint64_t sourceOffset,
+    std::uint32_t firstRecord, std::uint32_t count, std::uint32_t publishedCount)
+{
+    if(commandList == nullptr || source == nullptr || count == 0 || m_buffer.GetResource() == nullptr ||
+        std::uint64_t{firstRecord} + count > publishedCount || std::uint64_t{firstRecord} + count > m_capacity)
+    {
+        return false;
+    }
+
+    m_buffer.Transition(commandList, D3D12_RESOURCE_STATE_COPY_DEST);
+    commandList->CopyBufferRegion(m_buffer.GetResource(), std::uint64_t{firstRecord} * RecordBytes, source, sourceOffset,
+        std::uint64_t{count} * RecordBytes);
+    m_buffer.Transition(commandList, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE);
+    return true;
+}
+
 void SceneLightBuffer::Shutdown()
 {
     for(RetiredBuffer& retired : m_retired)

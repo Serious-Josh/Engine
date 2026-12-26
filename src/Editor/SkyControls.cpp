@@ -5,11 +5,14 @@
 // Unreal's form (10^-6 m^-1, km). Each completed edit is one SkyEdit history entry; a held drag re-bakes live from a draft.
 // Editable only while stopped, like the environmental haze. Invalid values are refused and the stored value kept, never clamped.
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/SliderInput.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Editor/InspectorNumericDrag.h"
+#include "Editor/ColorInputControls.h"
 #include "Renderer/Renderer.h"
+#include "Renderer/SkyAtmosphereModel.h"
 #include "Platform/Windows/WindowsWindow.h"
 #include "Scene/CompositeWorld.h"
 #include "Scene/SceneLighting.h"
@@ -148,6 +151,143 @@ namespace
         }
     }
 
+    // Custom sky SK-3: the Sky Color the air shows (its pick when it was solved for one, else the zenith sky the stored air gives,
+    // brightest channel 1), the thickness, and the last solve's note. The derived color is recomputed only when the settings change.
+    struct SkyColorView
+    {
+        std::optional<PhysicalSkySettings> derivedFor;
+        float derived[3] = {0.25f, 0.45f, 1.0f};
+        float draft[3] = {0.25f, 0.45f, 1.0f};
+        ColorInput input;
+        float thicknessDraft = 1.0f;
+        bool gesture = false;
+        std::string note;
+    };
+
+    SkyColorView s_skyColor;
+
+    // Draws Sky Color and Thickness; returns true when it solved and wrote edited.rayleighScattering (and the pick).
+    bool DrawSkyColor(PhysicalSkySettings& edited)
+    {
+        SkyColorView& view = s_skyColor;
+
+        // Not while a field is held (the evaluation builds the atmosphere's tables: a few tens of milliseconds).
+        if(!view.derivedFor || (!(*view.derivedFor == edited) && !ImGui::IsAnyItemActive()))
+        {
+            // The zenith sky the current air gives, as linear sRGB with its brightest channel 1 (a display of the chromaticity).
+            const SkyAtmosphereModel::Rgb working = SkyAtmosphereModel::ZenithSkyRadiance(edited);
+            const Vector3 rec709 = ColorSpace::Rec709FromWorking(Vector3{float(working[0]), float(working[1]), float(working[2])});
+            const float brightest = (std::max)({rec709.x, rec709.y, rec709.z, 1.0e-9f});
+            view.derived[0] = std::clamp(rec709.x / brightest, 0.0f, 1.0f);
+            view.derived[1] = std::clamp(rec709.y / brightest, 0.0f, 1.0f);
+            view.derived[2] = std::clamp(rec709.z / brightest, 0.0f, 1.0f);
+            view.derivedFor = edited;
+        }
+
+        if(!view.gesture && !ImGui::IsAnyItemActive())
+        {
+            if(edited.skyColorPick)
+            {
+                std::copy(edited.skyColorPick->color.begin(), edited.skyColorPick->color.end(), view.draft);
+                view.input.mode = static_cast<ColorInputMode>(edited.skyColorPick->mode);
+                view.thicknessDraft = edited.skyColorPick->thickness;
+            }
+            else
+            {
+                std::copy(std::begin(view.derived), std::end(view.derived), view.draft);
+                view.input = ColorInput{};
+                view.thicknessDraft = float(SkyAtmosphereModel::SkyThickness(edited));
+            }
+        }
+
+        ColorInputControls::Options options;
+        options.kelvin = false;
+        options.wavelength = false;
+        options.srgbFlags = ImGuiColorEditFlags_Float | ImGuiColorEditFlags_NoAlpha;
+        ColorInputControls::Result result = ColorInputControls::ModeCombo("Sky Color Input", view.draft, view.input, options);
+        result |= ColorInputControls::ColorWidget("Sky Color", view.draft, view.input, options);
+        Tooltip("The color of the sky straight up with a white sun 45 degrees high. The air's scattering is solved to give it\n"
+            "(Rayleigh scattering per channel); a color scattering cannot make is brought to the nearest it can.\n"
+            "Editing Density or Tint afterwards replaces it.");
+        view.gesture = view.gesture || result.changed;
+        InspectorLayout::DragFloat("Thickness", &view.thicknessDraft, 0.01f, PhysicalSkySettings::SkyColorPick::MinimumThickness,
+            PhysicalSkySettings::SkyColorPick::MaximumThickness, "%.3f", ImGuiSliderFlags_AlwaysClamp);
+        Tooltip("How much air the sky has, as a multiple of Earth's (its zenith optical depth): thinner air is darker and\n"
+            "paler, thicker air brighter, and the horizon and the setting sun redden sooner.");
+        const bool thicknessDone = ImGui::IsItemDeactivatedAfterEdit();
+
+        if(!view.note.empty())
+        {
+            InspectorLayout::TextDisabled("%s", view.note.c_str());
+        }
+
+        if(!((view.gesture && !ImGui::IsAnyItemActive()) || thicknessDone))
+        {
+            return false;
+        }
+
+        view.gesture = false;
+        float target[3] = {view.draft[0], view.draft[1], view.draft[2]};
+        ColorSpace::WorkingFromAuthored(target, view.input);
+        const double thickness = std::clamp(double(view.thicknessDraft), double(PhysicalSkySettings::SkyColorPick::MinimumThickness),
+            double(PhysicalSkySettings::SkyColorPick::MaximumThickness));
+        const SkyAtmosphereModel::SkyColorSolution solution =
+            SkyAtmosphereModel::SolveSkyColor(edited, {double(target[0]), double(target[1]), double(target[2])}, thickness);
+        edited.rayleighScattering = solution.rayleighScattering;
+        PhysicalSkySettings::SkyColorPick pick;
+        std::copy(std::begin(view.draft), std::end(view.draft), pick.color.begin());
+        pick.mode = static_cast<std::uint8_t>((std::min)(static_cast<int>(view.input.mode), 2));
+        pick.thickness = float(thickness);
+        edited.skyColorPick = pick;
+        view.note = solution.reachable ? std::string() :
+            "Out of reach for clear air: the nearest sky it can make is used.";
+        return true;
+    }
+
+    // Custom sky CK4: the Absorber (former Ozone): its absorbed color (shape, brightest channel 1) and density (1 = Earth's ozone),
+    // a view of ozoneAbsorption that rounds nothing until edited.
+    void DrawAbsorber(SkyFieldResults& results, std::array<float, 3>& ozone)
+    {
+        const SkyAtmosphereModel::Absorber shown = SkyAtmosphereModel::AbsorberFromOzone(ozone);
+        SkyAtmosphereModel::Absorber absorber = shown;
+        const bool colorEdited = InspectorLayout::ColorEdit3("Absorbed Color", absorber.color.data(),
+            ImGuiColorEditFlags_Float | ImGuiColorEditFlags_NoAlpha);
+        Tooltip("The color the layer takes out of light passing through it (linear sRGB; only its hue counts). Earth's ozone\n"
+            "absorbs orange and green, which keeps the twilight sky blue; a green absorber gives a purple sky.");
+        float density = absorber.density;
+        Track(results, InspectorDragFloats("Density", &density, 1, OzoneDimmerDrag));
+        Tooltip("How strongly it absorbs, as a multiple of Earth's ozone (1 Earth, 0 none).");
+
+        // The color picker edits the draft while held and commits once released (one history entry).
+        static bool colorGesture = false;
+        colorGesture = colorGesture || colorEdited;
+
+        if(colorGesture)
+        {
+            if(ImGui::IsAnyItemActive())
+            {
+                results.editing = true;
+            }
+            else
+            {
+                results.committed = true;
+                colorGesture = false;
+            }
+        }
+
+        if(colorEdited || density != shown.density)
+        {
+            absorber.density = density;
+
+            if(colorEdited && !(absorber.density > 0.0f))
+            {
+                absorber.density = 1.0f;
+            }
+
+            ozone = SkyAtmosphereModel::OzoneFromAbsorber(absorber);
+        }
+    }
+
     // A per-metre coefficient triple shown in 10^-6 m^-1 (the Physical Coefficients view).
     void DrawMicroCoefficients(SkyFieldResults& results, const char* label, std::array<float, 3>& coefficients)
     {
@@ -269,7 +409,7 @@ std::optional<PhysicalSkySettings> Editor::GetRenderedPhysicalSky(const FileBack
 
 void Editor::DrawSkySunSection(IDemoScene& scene, FileBackedDemoScene& owner)
 {
-    if(!ImGui::CollapsingHeader("Sun", ImGuiTreeNodeFlags_DefaultOpen))
+    if(!InspectorLayout::CollapsingHeader("Sun", ImGuiTreeNodeFlags_DefaultOpen))
     {
         return;
     }
@@ -284,7 +424,7 @@ void Editor::DrawSkySunSection(IDemoScene& scene, FileBackedDemoScene& owner)
         return;
     }
 
-    ImGui::Text("Sun: %s", sun->name.c_str());
+    InspectorLayout::Text("Sun: %s", sun->name.c_str());
 
     if(sun->parented)
     {
@@ -312,14 +452,14 @@ void Editor::DrawSkySunSection(IDemoScene& scene, FileBackedDemoScene& owner)
 
     bool affectsAtmosphere = sun->light->affectsAtmosphere;
 
-    if(ImGui::Checkbox("Affect Physically Based Sky", &affectsAtmosphere) && editable)
+    if(InspectorLayout::Checkbox("Affect Physically Based Sky", &affectsAtmosphere) && editable)
     {
         LightComponent edited = *sun->light;
         edited.affectsAtmosphere = affectsAtmosphere;
         CommitObjectLight(scene, *metadata, std::optional<LightComponent>(*sun->light), edited);
     }
 
-    ImGui::Text("Illuminance above the atmosphere: %.0f lux", sun->light->intensity);
+    InspectorLayout::Text("Illuminance above the atmosphere: %.0f lux", sun->light->intensity);
     ImGui::EndDisabled();
 
     if(!editable)
@@ -408,7 +548,7 @@ void Editor::DrawSkyHdriSection(IDemoScene& scene, bool editable)
         }
     }
 
-    if(ImGui::BeginCombo("HDRI Sky", preview.c_str()))
+    if(InspectorLayout::BeginCombo("HDRI Sky", preview.c_str()))
     {
         for(size_t index = 0; index < m_skyHdriChoices.size(); ++index)
         {
@@ -438,11 +578,11 @@ void Editor::DrawSkyHdriSection(IDemoScene& scene, bool editable)
 
     // Intensity Mode: Luminance (cd/m^2 per HDRI unit), the scene's environment luminance. Commit on release: each change resamples
     // the HDRI.
-    ImGui::InputFloat("Intensity (cd/m^2 per HDRI unit)", &settings.environmentLuminanceScale, 0.0f, 0.0f, "%.6g");
+    InspectorLayout::InputFloat("Intensity (cd/m^2 per HDRI unit)", &settings.environmentLuminanceScale, 0.0f, 0.0f, "%.6g");
     const bool intensityCommitted = ImGui::IsItemDeactivatedAfterEdit();
     Tooltip("HDRP's Intensity Mode Luminance: the luminance one HDRI texel unit stands for (formerly Scene Lighting >\n"
         "Environment Luminance).");
-    ImGui::DragFloat("Rotation (deg)", &settings.environmentRotationDegrees, 0.5f, -SceneLightingSettings::MaximumEnvironmentRotationDegrees,
+    InspectorLayout::DragFloat("Rotation (deg)", &settings.environmentRotationDegrees, 0.5f, -SceneLightingSettings::MaximumEnvironmentRotationDegrees,
         SceneLightingSettings::MaximumEnvironmentRotationDegrees, "%.1f");
     const bool rotationCommitted = ImGui::IsItemDeactivatedAfterEdit();
     Tooltip("Yaw of the HDRI about the up axis. Applied when the HDRI is resampled into the sky, so it costs nothing per\n"
@@ -463,7 +603,7 @@ void Editor::DrawSkyHdriSection(IDemoScene& scene, bool editable)
         }
     }
 
-    ImGui::TextDisabled("Resolution: Project Settings > Rendering > Sky (HDRI sky quality).");
+    InspectorLayout::TextDisabled("Resolution: Project Settings > Rendering > Sky (HDRI sky quality).");
     ImGui::PopID();
 }
 
@@ -529,7 +669,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
     }
     else if(effective.source == EffectiveSceneEnvironment::Source::InvalidWorld)
     {
-        ImGui::TextColored(warning, "Owning World unavailable: %s The Engine defaults are inherited.", effective.worldProblem.c_str());
+        InspectorLayout::TextColored(warning, "Owning World unavailable: %s The Engine defaults are inherited.", effective.worldProblem.c_str());
     }
     else
     {
@@ -546,7 +686,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
         bool overrideSky = document->environmentOverrides.sky;
         ImGui::BeginDisabled(IsSceneEditingLocked() || m_sceneOperationPending);
 
-        if(ImGui::Checkbox("Override", &overrideSky))
+        if(InspectorLayout::Checkbox("Override", &overrideSky))
         {
             std::string error;
             m_skyStatus = CommitEnvironmentOverride(scene, static_cast<int>(Group::Sky), overrideSky, &error) ? std::string{} : error;
@@ -560,7 +700,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
 
     ImGui::BeginDisabled(!editable);
 
-    if(ImGui::Button("Reset to defaults"))
+    if(InspectorLayout::Button("Reset to defaults"))
     {
         // The selected Model type's Earth values.
         PhysicalSkySettings defaults;
@@ -574,7 +714,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
 
     if(inherited)
     {
-        ImGui::TextDisabled("Inherited from %s: read-only until Override is ticked.", inheritedFrom.c_str());
+        InspectorLayout::TextDisabled("Inherited from %s: read-only until Override is ticked.", inheritedFrom.c_str());
     }
 
     // Stage 3: the values shown: the effective ones while inherited, else the document's (or the held drag's draft).
@@ -595,12 +735,12 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
     ImGui::BeginDisabled(!editable);
 
     // Stage 4: Visual Environment.
-    if(ImGui::CollapsingHeader("Visual Environment", ImGuiTreeNodeFlags_DefaultOpen))
+    if(InspectorLayout::CollapsingHeader("Visual Environment", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::PushID("VisualEnvironment");
         int typeIndex = SkyTypeIndex(editedType);
 
-        if(ImGui::Combo("Sky Type", &typeIndex, "Physically Based Sky\0HDRI Sky\0Neutral\0"))
+        if(InspectorLayout::Combo("Sky Type", &typeIndex, "Physically Based Sky\0HDRI Sky\0Neutral\0"))
         {
             editedType = SkyTypeOrder[typeIndex];
             typeChanged = editedType != shownType;
@@ -627,22 +767,22 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
     }
 
     // Stage 4b (S4): HDRI Sky, HDRP's HDRI Sky override. Its edits apply at once (the HDRI is resampled into the sky).
-    if(editedType == SkyType::Hdri && shownType == SkyType::Hdri && ImGui::CollapsingHeader("HDRI Sky", ImGuiTreeNodeFlags_DefaultOpen))
+    if(editedType == SkyType::Hdri && shownType == SkyType::Hdri && InspectorLayout::CollapsingHeader("HDRI Sky", ImGuiTreeNodeFlags_DefaultOpen))
     {
         DrawSkyHdriSection(scene, editable);
     }
 
     // Stage 5: Physically Based Sky, in HDRP's sections. Earth (Simple) hides the altitudes, Earth (Advanced) shows them, Custom
     // Planet adds Air.
-    if(editedType == SkyType::Physical && ImGui::CollapsingHeader("Physically Based Sky", ImGuiTreeNodeFlags_DefaultOpen))
+    if(editedType == SkyType::Physical && InspectorLayout::CollapsingHeader("Physically Based Sky", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::PushID("PhysicallyBasedSky");
 
-        if(ImGui::TreeNodeEx("Model", ImGuiTreeNodeFlags_DefaultOpen))
+        if(InspectorLayout::TreeNodeEx("Model", ImGuiTreeNodeFlags_DefaultOpen))
         {
             int model = static_cast<int>(edited.model);
 
-            if(ImGui::Combo("Type", &model, "Earth (Simple)\0Earth (Advanced)\0Custom Planet\0"))
+            if(InspectorLayout::Combo("Type", &model, "Earth (Simple)\0Earth (Advanced)\0Custom Planet\0"))
             {
                 edited.model = static_cast<PhysicalSkyModel>(model);
                 immediate = true;
@@ -651,7 +791,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
             Tooltip("Which settings are shown: Earth (Simple) the essentials, Earth (Advanced) also the altitudes, Custom Planet\n"
                 "also the air. The sky always uses every stored value.");
 
-            if(ImGui::Checkbox("Atmospheric Scattering", &edited.atmosphericScattering))
+            if(InspectorLayout::Checkbox("Atmospheric Scattering", &edited.atmosphericScattering))
             {
                 immediate = true;
             }
@@ -663,12 +803,12 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
         const bool advanced = edited.model != PhysicalSkyModel::EarthSimple;
         const bool customPlanet = edited.model == PhysicalSkyModel::CustomPlanet;
 
-        if(ImGui::TreeNodeEx("Planet", ImGuiTreeNodeFlags_DefaultOpen))
+        if(InspectorLayout::TreeNodeEx("Planet", ImGuiTreeNodeFlags_DefaultOpen))
         {
             Track(fields, InspectorDragFloats("Ground Tint", edited.groundAlbedo.data(), 3, UnitDrag));
             Tooltip("Lambertian albedo of the planet ground (RGB). Earth: 0.3.");
 
-            if(ImGui::Checkbox("Show Ground Below Horizon", &edited.showGroundBelowHorizon))
+            if(InspectorLayout::Checkbox("Show Ground Below Horizon", &edited.showGroundBelowHorizon))
             {
                 immediate = true;
             }
@@ -677,16 +817,29 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
             ImGui::TreePop();
         }
 
-        if(customPlanet && ImGui::TreeNodeEx("Air", ImGuiTreeNodeFlags_DefaultOpen))
+        if(customPlanet && InspectorLayout::TreeNodeEx("Air", ImGuiTreeNodeFlags_DefaultOpen))
         {
+            // Custom sky SK-3: Sky Color solves the Rayleigh scattering; a later Density or Tint edit drops the pick.
+            if(DrawSkyColor(edited))
+            {
+                immediate = true;
+            }
+
+            const std::array<float, 3> solvedRayleigh = edited.rayleighScattering;
             DrawDensityAndTint(fields, edited.rayleighScattering, edited.rayleighAbsorption, edited.rayleighScaleHeightKm,
                 "Rayleigh optical depth at the zenith per channel (sigma_t x scale height). Earth: 0.0464, 0.1085, 0.2648.");
+
+            if(edited.rayleighScattering != solvedRayleigh)
+            {
+                edited.skyColorPick.reset();
+            }
+
             Track(fields, InspectorDragFloats("Scale Height (km)", &edited.rayleighScaleHeightKm, 1, ScaleHeightDrag));
             Tooltip("Exponential scale height of the air density (HDRP's Maximum Altitude). Earth: 8 km.");
             ImGui::TreePop();
         }
 
-        if(ImGui::TreeNodeEx("Aerosols", ImGuiTreeNodeFlags_DefaultOpen))
+        if(InspectorLayout::TreeNodeEx("Aerosols", ImGuiTreeNodeFlags_DefaultOpen))
         {
             DrawDensityAndTint(fields, edited.mieScattering, edited.mieAbsorption, edited.mieScaleHeightKm,
                 "Mie optical depth at the zenith per channel (sigma_t x scale height). Earth: 0.0101.");
@@ -702,28 +855,15 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
             ImGui::TreePop();
         }
 
-        if(ImGui::TreeNodeEx("Ozone", ImGuiTreeNodeFlags_DefaultOpen))
+        // Custom sky CK4: the absorbing layer (Earth's ozone by default), any color.
+        if(InspectorLayout::TreeNodeEx("Absorber", ImGuiTreeNodeFlags_DefaultOpen))
         {
-            // The dimmer is a view: the multiple of Earth's ozone in its strongest (green) channel; editing it sets Earth's
-            // proportions.
-            const float earthGreen = PhysicalSkySettings::EarthOzoneAbsorption[1];
-            float dimmer = float(double(edited.ozoneAbsorption[1]) / double(earthGreen));
-            const float shownDimmer = dimmer;
-            Track(fields, InspectorDragFloats("Density Dimmer", &dimmer, 1, OzoneDimmerDrag));
-            Tooltip("Multiple of Earth's ozone: 1 is Earth, 0 none. Setting it gives Earth's proportions per channel.");
-
-            if(dimmer != shownDimmer)
-            {
-                for(std::size_t channel = 0; channel < 3; ++channel)
-                {
-                    edited.ozoneAbsorption[channel] = float(double(PhysicalSkySettings::EarthOzoneAbsorption[channel]) * double(dimmer));
-                }
-            }
+            DrawAbsorber(fields, edited.ozoneAbsorption);
 
             if(advanced)
             {
                 Track(fields, InspectorDragFloats("Minimum Altitude (km)", &edited.ozoneMinimumAltitudeKm, 1, OzoneAltitudeDrag));
-                Tooltip("Where the ozone layer starts. Earth: 10 km.");
+                Tooltip("Where the absorbing layer starts. Earth's ozone: 10 km.");
                 Track(fields, InspectorDragFloats("Layer Width (km)", &edited.ozoneLayerWidthKm, 1, OzoneAltitudeDrag));
                 Tooltip("The layer's thickness; its density is a tent that peaks at half the width. Earth: 30 km (peak at 25 km).");
             }
@@ -731,7 +871,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
             ImGui::TreePop();
         }
 
-        if(ImGui::TreeNodeEx("Artistic Overrides"))
+        if(InspectorLayout::TreeNodeEx("Artistic Overrides"))
         {
             ImGui::TextWrapped("Non-physical. Applied to the visible sky and to the lighting it gives, so they always match.");
             Track(fields, InspectorDragFloats("Color Saturation", &edited.colorSaturation, 1, UnitDrag));
@@ -743,11 +883,11 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
             ImGui::TreePop();
         }
 
-        if(ImGui::TreeNodeEx("Miscellaneous"))
+        if(InspectorLayout::TreeNodeEx("Miscellaneous"))
         {
             int intensityMode = static_cast<int>(edited.intensityMode);
 
-            if(ImGui::Combo("Intensity Mode", &intensityMode, "Exposure\0Multiplier\0"))
+            if(InspectorLayout::Combo("Intensity Mode", &intensityMode, "Exposure\0Multiplier\0"))
             {
                 edited.intensityMode = static_cast<PhysicalSkyIntensityMode>(intensityMode);
                 immediate = true;
@@ -767,7 +907,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
             Track(fields, InspectorDragFloats("Multiple Scattering", &edited.multipleScattering, 1, MultipleScatteringDrag));
             Tooltip("Higher-order scattering: 1 is physical, 0 single scattering only, up to 2.");
 
-            if(ImGui::Checkbox("Sample Below Horizon", &edited.sampleBelowHorizon))
+            if(InspectorLayout::Checkbox("Sample Below Horizon", &edited.sampleBelowHorizon))
             {
                 immediate = true;
             }
@@ -775,7 +915,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
             Tooltip("Importance-sample the ground below the horizon too (path tracers). Off: the lower half is never sampled.");
             int updateMode = static_cast<int>(edited.updateMode);
 
-            if(ImGui::Combo("Update Mode", &updateMode, "On Changed\0On Demand\0Realtime\0"))
+            if(InspectorLayout::Combo("Update Mode", &updateMode, "On Changed\0On Demand\0Realtime\0"))
             {
                 edited.updateMode = static_cast<PhysicalSkyUpdateMode>(updateMode);
                 immediate = true;
@@ -789,7 +929,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
                 Track(fields, InspectorDragFloats("Update Period (s)", &edited.updatePeriodSeconds, 1, PeriodDrag));
             }
 
-            if(ImGui::Button("Update Now"))
+            if(InspectorLayout::Button("Update Now"))
             {
                 m_skyUpdateRequested = true;
             }
@@ -798,7 +938,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
         }
 
         // S5 (§14.1): the night sky. HDRP's Space section, procedural.
-        if(ImGui::TreeNodeEx("Night Sky"))
+        if(InspectorLayout::TreeNodeEx("Night Sky"))
         {
             Track(fields, InspectorDragFloats("Night Sky Intensity", &edited.nightSkyIntensity, 1, NightIntensityDrag));
             Tooltip("Scales the stars and the airglow (1 is physical).");
@@ -811,7 +951,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
             ImGui::TreePop();
         }
 
-        if(ImGui::TreeNodeEx("Physical Coefficients"))
+        if(InspectorLayout::TreeNodeEx("Physical Coefficients"))
         {
             ImGui::TextWrapped("The same stored values in Unreal's form: coefficients in 10^-6 per metre, heights in km.");
             DrawMicroCoefficients(fields, "Rayleigh Scattering", edited.rayleighScattering);
@@ -833,7 +973,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
 
     // Stage 5b (S5, §14.2): Clouds, a list of at most four layers, each a Cloud Layer (2D) or Volumetric clouds with HDRP's Simple,
     // Advanced and Manual control modes.
-    if(editedType == SkyType::Physical && ImGui::CollapsingHeader("Clouds", ImGuiTreeNodeFlags_DefaultOpen))
+    if(editedType == SkyType::Physical && InspectorLayout::CollapsingHeader("Clouds", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::PushID("Clouds");
 
@@ -846,14 +986,14 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
 
         if(!m_cloudPresetError.empty())
         {
-            ImGui::TextColored(warning, "%s", m_cloudPresetError.c_str());
+            InspectorLayout::TextColored(warning, "%s", m_cloudPresetError.c_str());
         }
 
         // Cloud rebuild K3 (CL3): the camera clouds' quality, saved with the sky; switches live.
         {
             int quality = static_cast<int>(edited.cloudQuality);
 
-            if(ImGui::Combo("Cloud Quality", &quality, "Low\0Medium\0High\0Ultra\0Reference\0"))
+            if(InspectorLayout::Combo("Cloud Quality", &quality, "Low\0Medium\0High\0Ultra\0Reference\0"))
             {
                 edited.cloudQuality = static_cast<CloudQuality>(quality);
                 immediate = true;
@@ -881,7 +1021,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
 
             bool allDirections = edited.cloudPowderAllDirections;
 
-            if(ImGui::Checkbox("Powder in all directions", &allDirections))
+            if(InspectorLayout::Checkbox("Powder in all directions", &allDirections))
             {
                 edited.cloudPowderAllDirections = allDirections;
                 immediate = true;
@@ -921,7 +1061,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
             }
 
             ImGui::BeginDisabled(simulated || pinned || !library);
-            if(ImGui::BeginCombo("Cloud cover", current))
+            if(InspectorLayout::BeginCombo("Cloud cover", current))
             {
                 for(const Cover& cover : covers)
                 {
@@ -961,7 +1101,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
 
             if(simulated || pinned)
             {
-                ImGui::TextDisabled(simulated ? "Clouds come from the weather simulation: the layers below are not drawn." :
+                InspectorLayout::TextDisabled(simulated ? "Clouds come from the weather simulation: the layers below are not drawn." :
                     "Clouds come from the pinned Weather Profile: the layers below are not drawn.");
             }
         }
@@ -970,7 +1110,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
         {
             bool nubis = GetCloudNubisErosion();
 
-            if(ImGui::Checkbox("Nubis erosion", &nubis))
+            if(InspectorLayout::Checkbox("Nubis erosion", &nubis))
             {
                 SetCloudNubisErosion(nubis);
             }
@@ -984,7 +1124,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
         {
             bool volume = GetCloudVolumeLook() != 0u;
 
-            if(ImGui::Checkbox("Volume look", &volume))
+            if(InspectorLayout::Checkbox("Volume look", &volume))
             {
                 SetCloudVolumeLook(volume ? 63u : 0u);
             }
@@ -1010,7 +1150,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
 
             bool relief = GetCloudStratocumulusRelief();
 
-            if(ImGui::Checkbox("Stratocumulus relief", &relief))
+            if(InspectorLayout::Checkbox("Stratocumulus relief", &relief))
             {
                 SetCloudStratocumulusRelief(relief);
             }
@@ -1021,7 +1161,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
 
             bool towers = GetCloudCumulonimbusTowers();
 
-            if(ImGui::Checkbox("Cumulonimbus towers", &towers))
+            if(InspectorLayout::Checkbox("Cumulonimbus towers", &towers))
             {
                 SetCloudCumulonimbusTowers(towers);
             }
@@ -1032,7 +1172,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
 
             bool packedCells = GetCloudStratocumulusCells();
 
-            if(ImGui::Checkbox("Stratocumulus cells", &packedCells))
+            if(InspectorLayout::Checkbox("Stratocumulus cells", &packedCells))
             {
                 SetCloudStratocumulusCells(packedCells);
             }
@@ -1054,11 +1194,11 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
             const std::string header = "Layer " + std::to_string(index + 1) + ": " + layer.preset + (sheet ? " (Cloud Layer)" :
                 " (Volumetric)");
 
-            if(ImGui::TreeNodeEx(header.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
+            if(InspectorLayout::TreeNodeEx(header.c_str(), ImGuiTreeNodeFlags_DefaultOpen))
             {
                 int kind = sheet ? 0 : 1;
 
-                if(ImGui::Combo("Type", &kind, "Cloud Layer (2D)\0Volumetric Clouds\0"))
+                if(InspectorLayout::Combo("Type", &kind, "Cloud Layer (2D)\0Volumetric Clouds\0"))
                 {
                     layer.kind = kind == 0 ? CloudLayerKind::Layer : CloudLayerKind::Volumetric;
                     layer.thicknessKm = kind == 0 ? 0.0f : (std::max)(layer.thicknessKm, 2.0f);
@@ -1079,7 +1219,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
                 {
                     int mode = static_cast<int>(layer.controlMode);
 
-                    if(ImGui::Combo("Control Mode", &mode, "Simple\0Advanced\0Manual\0"))
+                    if(InspectorLayout::Combo("Control Mode", &mode, "Simple\0Advanced\0Manual\0"))
                     {
                         layer.controlMode = static_cast<CloudControlMode>(mode);
                         immediate = true;
@@ -1090,7 +1230,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
                 }
 
                 // The presets of this layer's kind (data: assets/Sky/CloudPresets.json).
-                if(ImGui::BeginCombo("Preset", layer.preset.c_str()))
+                if(InspectorLayout::BeginCombo("Preset", layer.preset.c_str()))
                 {
                     for(const CloudPreset& preset : m_cloudPresets)
                     {
@@ -1120,7 +1260,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
                         std::string("Automatic (") + typeNames[static_cast<std::size_t>(resolved)] + ")" :
                         typeNames[static_cast<std::size_t>(layer.type)];
 
-                    if(ImGui::BeginCombo("Cloud Type", preview.c_str()))
+                    if(InspectorLayout::BeginCombo("Cloud Type", preview.c_str()))
                     {
                         struct Group
                         {
@@ -1188,7 +1328,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
                         const bool valid = applies(resolved, value);
                         const std::string preview = std::string(labels[static_cast<std::size_t>(value)]) + (valid ? "" : " (not this type)");
 
-                        if(ImGui::BeginCombo(label, preview.c_str()))
+                        if(InspectorLayout::BeginCombo(label, preview.c_str()))
                         {
                             for(std::size_t index = 0; index < Count; ++index)
                             {
@@ -1249,7 +1389,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
                     Track(fields, InspectorDragFloats("Ambient Strength", &layer.ambientStrength, 1, CloudAmbientDrag));
                     bool shadows = layer.castShadows;
 
-                    if(ImGui::Checkbox("Cast Shadows", &shadows))
+                    if(InspectorLayout::Checkbox("Cast Shadows", &shadows))
                     {
                         layer.castShadows = shadows;
                         immediate = true;
@@ -1266,9 +1406,9 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
                     Tooltip("The forward lobe's weight in the dual Henyey-Greenstein phase.");
                 }
 
-                ImGui::TextDisabled("Coverage map: procedural (the weather-map slot is stored for later).");
+                InspectorLayout::TextDisabled("Coverage map: procedural (the weather-map slot is stored for later).");
 
-                if(ImGui::SmallButton("Remove Layer"))
+                if(InspectorLayout::SmallButton("Remove Layer"))
                 {
                     removed = index;
                 }
@@ -1287,7 +1427,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
 
         ImGui::BeginDisabled(edited.cloudLayers.size() >= PhysicalSkySettings::MaximumCloudLayers);
 
-        if(ImGui::Button("Add Volumetric Layer"))
+        if(InspectorLayout::Button("Add Volumetric Layer"))
         {
             CloudLayerSettings layer;
             float top = 0.0f;
@@ -1312,7 +1452,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
 
         ImGui::SameLine();
 
-        if(ImGui::Button("Add Cloud Layer"))
+        if(InspectorLayout::Button("Add Cloud Layer"))
         {
             CloudLayerSettings layer;
             layer.kind = CloudLayerKind::Layer;
@@ -1339,7 +1479,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
 
         ImGui::EndDisabled();
         ImGui::EndDisabled();
-        ImGui::TextDisabled("At most 10 layers, ordered by base altitude; layers may overlap. Clouds render with the physically based sky.");
+        InspectorLayout::TextDisabled("At most 10 layers, ordered by base altitude; layers may overlap. Clouds render with the physically based sky.");
         ImGui::PopID();
     }
 
@@ -1347,7 +1487,7 @@ void Editor::DrawSkyWindow(IDemoScene& scene)
 
     if(!m_skyStatus.empty())
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_skyStatus.c_str());
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_skyStatus.c_str());
     }
 
     if(SceneDocumentSkyType(*document) == SkyType::Physical || EffectiveSkyType(effective) == SkyType::Physical)

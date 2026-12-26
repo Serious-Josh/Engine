@@ -1,7 +1,9 @@
 #include "MeshDetailsPanel.h"
+#include "Editor/InspectorLayout.h"
 
 #include "MaterialDetailsPanel.h"
 #include "MeshImportUnitsEditor.h"
+#include "UVTransformControls.h"
 #include "Project/ProjectPaths.h"
 #include "Renderer/Material.h"
 #include "assets/ModelImporter.h"
@@ -71,9 +73,9 @@ namespace
     // A label column and a value, as the material Details panel lays its rows out.
     void Row(const char* label, const std::string& value)
     {
-        ImGui::TextDisabled("%s", label);
+        InspectorLayout::TextDisabled("%s", label);
         ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.38f);
-        ImGui::TextUnformatted(value.c_str());
+        InspectorLayout::TextUnformatted(value.c_str());
     }
 }
 
@@ -179,6 +181,24 @@ const std::optional<MaterialPreviewRequest>& MeshDetailsPanel::GetPreviewRequest
             m_previewRequest = *slotRequest;
             m_previewRequest->materialIdentity = "mesh:" + m_record->id.ToReference() + "|slot:" + m_selectedSlot + "|" +
                 slotRequest->materialIdentity;
+
+            // UV tiling per mesh (U2): the slot's default tiling (the fields' value, so a drag previews live) replaces the
+            // material's own legacy transform, as it does on placed objects.
+            const UVTransform* saved = SurfaceUV::FindSlot(m_record->defaultUVTransforms, m_selectedSlot);
+            const std::optional<UVTransform> shown = m_uvDraftSlot == m_selectedSlot ? std::optional<UVTransform>(m_uvDraft) :
+                saved ? std::optional<UVTransform>(*saved) : std::nullopt;
+
+            if(shown && !shown->IsIdentity())
+            {
+                float* uv = m_previewRequest->material.uvTransform;
+                uv[0] = shown->tiling[0];
+                uv[1] = shown->tiling[1];
+                uv[2] = shown->offset[0];
+                uv[3] = shown->offset[1];
+                m_previewRequest->material.opacityFlags |= GpuMaterialOpacityFlags::UvTransform;
+                m_previewRequest->materialIdentity += "|uv:" + SurfaceUV::ToJsonText(*shown);
+            }
+
             return m_previewRequest;
         }
     }
@@ -204,20 +224,22 @@ const std::optional<MaterialPreviewRequest>& MeshDetailsPanel::GetPreviewRequest
 void MeshDetailsPanel::Draw(const ProjectPaths& paths, const ProjectAssetRegistry& registry, bool protectedAction,
     const MaterialPreviewRenderer::InteractiveMeshInfo* mesh)
 {
+    InspectorLayout::Scope inspectorRows;
+
     if(!m_record)
     {
         return;
     }
 
     // Header: name, type and path, then the last operation's result.
-    ImGui::TextUnformatted(m_record->relativePath.stem().string().c_str());
+    InspectorLayout::TextUnformatted(m_record->relativePath.stem().string().c_str());
     ImGui::SameLine();
-    ImGui::TextDisabled("Mesh");
-    ImGui::TextDisabled("%s", m_record->relativePath.generic_string().c_str());
+    InspectorLayout::TextDisabled("Mesh");
+    InspectorLayout::TextDisabled("%s", m_record->relativePath.generic_string().c_str());
 
     if(!m_status.empty())
     {
-        ImGui::TextWrapped("%s", m_status.c_str());
+        InspectorLayout::TextLine("%s", m_status.c_str());
     }
 
     ImGui::Separator();
@@ -233,20 +255,20 @@ void MeshDetailsPanel::Draw(const ProjectPaths& paths, const ProjectAssetRegistr
 
 void MeshDetailsPanel::DrawInfo(const MaterialPreviewRenderer::InteractiveMeshInfo* mesh)
 {
-    if(!ImGui::CollapsingHeader("Info", ImGuiTreeNodeFlags_DefaultOpen))
+    if(!InspectorLayout::CollapsingHeader("Info", ImGuiTreeNodeFlags_DefaultOpen))
     {
         return;
     }
 
     if(!mesh || mesh->loading)
     {
-        ImGui::TextDisabled("Loading the mesh...");
+        InspectorLayout::TextDisabled("Loading the mesh...");
         return;
     }
 
     if(!mesh->error.empty())
     {
-        ImGui::TextWrapped("The mesh could not be loaded: %s", mesh->error.c_str());
+        InspectorLayout::TextLine("The mesh could not be loaded: %s", mesh->error.c_str());
         return;
     }
 
@@ -282,7 +304,7 @@ void MeshDetailsPanel::SetDefault(const std::string& slot, const std::optional<s
 void MeshDetailsPanel::DrawMaterialSlots(const ProjectAssetRegistry& registry, bool protectedAction,
     const MaterialPreviewRenderer::InteractiveMeshInfo* mesh)
 {
-    if(!ImGui::CollapsingHeader("Material slots", ImGuiTreeNodeFlags_DefaultOpen))
+    if(!InspectorLayout::CollapsingHeader("Material slots", ImGuiTreeNodeFlags_DefaultOpen))
     {
         return;
     }
@@ -291,12 +313,12 @@ void MeshDetailsPanel::DrawMaterialSlots(const ProjectAssetRegistry& registry, b
 
     if(!mesh || mesh->slots.empty())
     {
-        ImGui::TextDisabled(mesh && !mesh->loading ? "No material slots." : "Loading the mesh's slots...");
+        InspectorLayout::TextDisabled(mesh && !mesh->loading ? "No material slots." : "Loading the mesh's slots...");
         return;
     }
 
     const bool busy = protectedAction || m_defaultsPending || m_defaultsRequest.has_value();
-    ImGui::TextDisabled("Pick a slot to show its material in the Fast view.");
+    InspectorLayout::TextDisabled("Pick a slot to show its material in the Fast view.");
     int slotIndex = 0;
     m_selectedSlotIndex = -1;
 
@@ -342,7 +364,7 @@ void MeshDetailsPanel::DrawMaterialSlots(const ProjectAssetRegistry& registry, b
             ImGui::PushStyleColor(ImGuiCol_Text, IM_COL32(230, 140, 120, 255));
         }
 
-        ImGui::Button(label.c_str(), ImVec2((std::max)(60.0f, ImGui::GetContentRegionAvail().x - clearWidth -
+        InspectorLayout::Button(label.c_str(), ImVec2((std::max)(60.0f, ImGui::GetContentRegionAvail().x - clearWidth -
             ImGui::GetStyle().ItemSpacing.x), 0.0f));
 
         if(missing)
@@ -380,7 +402,7 @@ void MeshDetailsPanel::DrawMaterialSlots(const ProjectAssetRegistry& registry, b
         ImGui::SameLine();
         ImGui::BeginDisabled(current == m_record->defaultMaterials.end());
 
-        if(ImGui::Button("x", ImVec2(clearWidth, 0.0f)))
+        if(InspectorLayout::Button("x", ImVec2(clearWidth, 0.0f)))
         {
             SetDefault(slotID, std::nullopt);
         }
@@ -389,6 +411,74 @@ void MeshDetailsPanel::DrawMaterialSlots(const ProjectAssetRegistry& registry, b
         ImGui::SetItemTooltip("Use the engine default for this slot");
         ImGui::EndDisabled();
         ImGui::PopID();
+    }
+
+    DrawSlotUVDefault(protectedAction || m_uvDefaultsPending || m_uvDefaultsRequest.has_value());
+}
+
+void MeshDetailsPanel::SetUVDefault(const std::string& slot, const UVTransform& transform)
+{
+    std::vector<MeshSlotUVTransform> defaults = m_record->defaultUVTransforms;
+    std::erase_if(defaults, [&slot](const MeshSlotUVTransform& entry) { return entry.slot == slot; });
+
+    if(!transform.IsIdentity())
+    {
+        defaults.push_back({slot, transform});
+    }
+
+    // Saved at once, like the default materials: Engine writes the registry and the mesh's .meta.
+    m_uvDefaultsRequest = std::move(defaults);
+    m_uvDefaultsPending = true;
+}
+
+void MeshDetailsPanel::DrawSlotUVDefault(bool busy)
+{
+    // UV tiling per mesh (U2): the selected slot's default texture tiling. Unlike the default materials it is live: every
+    // object of this mesh uses it unless the object overrides the slot in the Inspector.
+    ImGui::Spacing();
+
+    if(m_selectedSlot.empty())
+    {
+        InspectorLayout::TextDisabled("Pick a slot to set its default UV tiling.");
+        m_uvDraftSlot.clear();
+        m_uvEditing = false;
+        return;
+    }
+
+    const UVTransform* saved = SurfaceUV::FindSlot(m_record->defaultUVTransforms, m_selectedSlot);
+
+    // The fields follow the saved value except during an edit (and until the save of a finished one arrives).
+    if(m_uvDraftSlot != m_selectedSlot || (!m_uvEditing && !busy))
+    {
+        m_uvDraft = saved ? *saved : UVTransform{};
+        m_uvDraftSlot = m_selectedSlot;
+    }
+
+    InspectorLayout::TextDisabled("Default UV tiling of the selected slot (every object without its own, live):");
+    ImGui::BeginDisabled(busy);
+    const auto result = DrawUVTransformControls("SlotUVDefault", m_uvDraft, saved != nullptr, "no tiling (1 x 1)",
+        ImGui::GetContentRegionAvail().x * 0.36f);
+    ImGui::EndDisabled();
+    m_uvEditing = result == UVTransformControlResult::Editing;
+
+    if(result == UVTransformControlResult::Committed)
+    {
+        SetUVDefault(m_selectedSlot, m_uvDraft);
+    }
+    else if(result == UVTransformControlResult::Reset)
+    {
+        m_uvDraft = {};
+        SetUVDefault(m_selectedSlot, m_uvDraft);
+    }
+}
+
+void MeshDetailsPanel::OnDefaultUVTransformsCompleted(const std::string& error)
+{
+    m_uvDefaultsPending = false;
+
+    if(!error.empty())
+    {
+        m_status = "Default UV tiling not saved: " + error;
     }
 }
 
@@ -401,7 +491,7 @@ void MeshDetailsPanel::DrawImport(bool protectedAction)
         ImGui::SetNextItemOpen(true);
     }
 
-    const bool open = ImGui::CollapsingHeader("Import", ImGuiTreeNodeFlags_DefaultOpen);
+    const bool open = InspectorLayout::CollapsingHeader("Import", ImGuiTreeNodeFlags_DefaultOpen);
 
     if(scroll)
     {
@@ -413,8 +503,8 @@ void MeshDetailsPanel::DrawImport(bool protectedAction)
         return;
     }
 
-    ImGui::Text("Saved policy: %s", ImportPolicyName(m_record->meshImportUnits.mode));
-    ImGui::TextWrapped("%s", m_sourceInfo.c_str());
+    InspectorLayout::Text("Saved policy: %s", ImportPolicyName(m_record->meshImportUnits.mode));
+    InspectorLayout::TextLine("%s", m_sourceInfo.c_str());
     ImGui::TextWrapped("FBX defaults to centimetres when unit metadata is omitted.");
     ImGui::BeginDisabled(protectedAction || m_importPending);
     // The import fields share labels with this panel's "Levels of detail" and "Wind" headers; scope their IDs.
@@ -436,7 +526,7 @@ void MeshDetailsPanel::DrawImport(bool protectedAction)
         "afterwards.");
     const bool changed = HasPendingDraft();
 
-    if(ImGui::Button(changed ? "Apply and Reimport" : "Reimport"))
+    if(InspectorLayout::Button(changed ? "Apply and Reimport" : "Reimport"))
     {
         m_importRequest = m_draft;
         m_importPending = true;
@@ -446,7 +536,7 @@ void MeshDetailsPanel::DrawImport(bool protectedAction)
     ImGui::SameLine();
     ImGui::BeginDisabled(!changed);
 
-    if(ImGui::Button("Revert"))
+    if(InspectorLayout::Button("Revert"))
     {
         m_draft = m_record->meshImportUnits;
         m_manualScale = static_cast<float>(m_draft.scale);
@@ -475,17 +565,17 @@ void MeshDetailsPanel::OnDefaultMaterialsCompleted(const std::string& error)
 
 void MeshDetailsPanel::DrawLevels(const MaterialPreviewRenderer::InteractiveMeshInfo* mesh)
 {
-    if(!ImGui::CollapsingHeader("Levels of detail"))
+    if(!InspectorLayout::CollapsingHeader("Levels of detail"))
     {
         ImGui::SameLine();
-        ImGui::TextDisabled("%s", mesh && !mesh->levels.empty() ? std::format("{} levels", mesh->levels.size()).c_str() :
+        InspectorLayout::TextDisabled("%s", mesh && !mesh->levels.empty() ? std::format("{} levels", mesh->levels.size()).c_str() :
             LevelModeName(m_record->meshImportUnits.levels));
         return;
     }
 
     Row("Generation", LevelModeName(m_record->meshImportUnits.levels));
     Row("Bias", std::format("{:+.1f}", m_record->meshImportUnits.levelBias));
-    ImGui::TextDisabled("Change these in Import. Pick a level to view in the viewport's LOD list.");
+    InspectorLayout::TextDisabled("Change these in Import. Pick a level to view in the viewport's LOD list.");
 
     if(!mesh || mesh->levels.empty())
     {
@@ -505,13 +595,13 @@ void MeshDetailsPanel::DrawLevels(const MaterialPreviewRenderer::InteractiveMesh
             const auto& entry = mesh->levels[level];
             ImGui::TableNextRow();
             ImGui::TableNextColumn();
-            ImGui::Text("%zu", level);
+            InspectorLayout::Text("%zu", level);
             ImGui::TableNextColumn();
-            ImGui::Text("%zu", entry.triangles);
+            InspectorLayout::Text("%zu", entry.triangles);
             ImGui::TableNextColumn();
-            ImGui::Text("%zu", entry.vertices);
+            InspectorLayout::Text("%zu", entry.vertices);
             ImGui::TableNextColumn();
-            ImGui::Text("%.4g", entry.error);
+            InspectorLayout::Text("%.4g", entry.error);
         }
 
         ImGui::EndTable();
@@ -520,12 +610,12 @@ void MeshDetailsPanel::DrawLevels(const MaterialPreviewRenderer::InteractiveMesh
 
 void MeshDetailsPanel::DrawWind(const MaterialPreviewRenderer::InteractiveMeshInfo* mesh)
 {
-    const bool open = ImGui::CollapsingHeader("Wind");
+    const bool open = InspectorLayout::CollapsingHeader("Wind");
 
     if(!open)
     {
         ImGui::SameLine();
-        ImGui::TextDisabled("%s", WindName(m_record->meshImportUnits.wind));
+        InspectorLayout::TextDisabled("%s", WindName(m_record->meshImportUnits.wind));
         return;
     }
 
@@ -545,5 +635,5 @@ void MeshDetailsPanel::DrawWind(const MaterialPreviewRenderer::InteractiveMeshIn
     }
 
     Row("Imported", mesh && !mesh->levels.empty() ? (mesh->wind ? "Bends in the wind" : "Does not bend") : "-");
-    ImGui::TextDisabled("Change the wind in Import. A viewport wind preview arrives in a later stage.");
+    InspectorLayout::TextDisabled("Change the wind in Import. A viewport wind preview arrives in a later stage.");
 }

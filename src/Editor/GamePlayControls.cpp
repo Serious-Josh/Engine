@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/EditorIcons.h"
 #include "imgui.h"
 
@@ -72,7 +73,7 @@ namespace
     {
         const float size = ImGui::GetFrameHeight();
         ImGui::BeginDisabled(!enabled);
-        const bool pressed = ImGui::Button(id, ImVec2(size, size));
+        const bool pressed = InspectorLayout::Button(id, ImVec2(size, size));
         const float inset = ImGui::GetStyle().FramePadding.y;
         const ImVec2 minimum = ImGui::GetItemRectMin();
         icons.Draw(*ImGui::GetWindowDrawList(), icon, ImVec2(minimum.x + inset, minimum.y + inset),
@@ -118,7 +119,7 @@ void Editor::DrawGamePlayControls(const EditorIcons& icons, float centerX)
     // Hot reload: rebuild changed scripts now (Ctrl+R). Saved changes are also picked up automatically.
     ImGui::SameLine();
 
-    if(ImGui::Button("Reload Scripts"))
+    if(InspectorLayout::Button("Reload Scripts"))
     {
         m_scriptReloadRequested = true;
     }
@@ -138,7 +139,7 @@ void Editor::DrawGamePlayControls(const EditorIcons& icons, float centerX)
 
     if(ImGui::BeginPopup("ScriptReloadOptions"))
     {
-        ImGui::TextDisabled("Script changes while playing");
+        InspectorLayout::TextDisabled("Script changes while playing");
 
         for(std::uint8_t index = 0; index < static_cast<std::uint8_t>(ScriptChangesWhilePlaying::Count); ++index)
         {

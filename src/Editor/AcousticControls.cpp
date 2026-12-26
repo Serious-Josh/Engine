@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Engine/AcousticGeometry.h"
@@ -112,7 +113,7 @@ bool Editor::AssignAcousticMaterialReference(IDemoScene& scene, const SceneObjec
 void Editor::DrawAcousticMaterialPicker(IDemoScene& scene, const SceneObjectMetadata& selection,
     const std::optional<AcousticSettings>& before, const std::string& submeshKey, const ProjectAssetRegistry& registry)
 {
-    ImGui::SetNextWindowSize(ImVec2(320.0f, 420.0f), ImGuiCond_Appearing);
+    ImGui::SetNextWindowSize(ImVec2(440.0f, 420.0f), ImGuiCond_Appearing);
 
     if(!ImGui::BeginPopup("AcousticMaterialPicker"))
     {
@@ -122,10 +123,11 @@ void Editor::DrawAcousticMaterialPicker(IDemoScene& scene, const SceneObjectMeta
     if(ImGui::IsWindowAppearing())
     {
         m_acousticMaterialSearch.fill(0);
+        m_acousticMaterialList.Reset();
     }
 
     ImGui::SetNextItemWidth(-1.0f);
-    ImGui::InputTextWithHint("##Search", "Search acoustic materials", m_acousticMaterialSearch.data(), m_acousticMaterialSearch.size());
+    InspectorLayout::InputTextWithHint("##Search", "Search acoustic materials", m_acousticMaterialSearch.data(), m_acousticMaterialSearch.size());
     const std::string search = Lowercase(m_acousticMaterialSearch.data());
     std::optional<std::string> chosen;
     bool cleared = false;
@@ -148,35 +150,26 @@ void Editor::DrawAcousticMaterialPicker(IDemoScene& scene, const SceneObjectMeta
     }
 
     ImGui::SeparatorText("Project");
-    size_t projectEntries = 0;
 
-    for(const AssetRecord& record : registry.GetAssets(AssetType::AcousticMaterial))
+    // Assets in any folder (D5): every project acoustic material wherever it lives, with its folder.
+    AssetPicker::Options options;
+    options.type = AssetType::AcousticMaterial;
+    options.externalSearch = m_acousticMaterialSearch.data();
+    options.emptyText = "None found. Asset Browser: Create > Material > Acoustic Material";
+
+    if(before)
     {
-        const std::string name = record.relativePath.stem().string();
-        const std::string path = record.relativePath.generic_string();
+        const auto current = before->submeshMaterials.find(submeshKey);
 
-        if(Lowercase(path).find(search) == std::string::npos)
+        if(current != before->submeshMaterials.end())
         {
-            continue;
-        }
-
-        ++projectEntries;
-        const std::string label = name + "##" + record.id.ToReference();
-
-        if(ImGui::Selectable(label.c_str()))
-        {
-            chosen = record.id.ToReference();
-        }
-
-        if(ImGui::IsItemHovered())
-        {
-            ImGui::SetTooltip("%s", path.c_str());
+            options.current = current->second;
         }
     }
 
-    if(projectEntries == 0)
+    if(const auto picked = m_acousticMaterialList.Draw("ProjectAcousticMaterials", registry, options))
     {
-        ImGui::TextDisabled("Asset Browser: Create > Material > Acoustic Material");
+        chosen = picked->id.ToReference();
     }
 
     if(chosen || cleared)
@@ -204,7 +197,7 @@ void Editor::DrawAcousticSubmeshField(IDemoScene& scene, const SceneObjectMetada
     const ProjectPaths& paths, const ProjectAssetRegistry& registry, bool blocked)
 {
     ImGui::PushID(submeshKey.c_str());
-    ImGui::TextUnformatted(label.c_str());
+    InspectorLayout::TextUnformatted(label.c_str());
 
     const std::string* reference = nullptr;
 
@@ -229,7 +222,7 @@ void Editor::DrawAcousticSubmeshField(IDemoScene& scene, const SceneObjectMetada
         ImGui::PushStyleColor(ImGuiCol_Text, WarningColor);
     }
 
-    ImGui::InputText("##Reference", display.data(), display.size() + 1, ImGuiInputTextFlags_ReadOnly);
+    InspectorLayout::InputText("##Reference", display.data(), display.size() + 1, ImGuiInputTextFlags_ReadOnly);
 
     if(description.missing)
     {
@@ -263,7 +256,7 @@ void Editor::DrawAcousticSubmeshField(IDemoScene& scene, const SceneObjectMetada
     ImGui::SameLine();
     ImGui::BeginDisabled(blocked);
 
-    if(ImGui::Button("...##AcousticPicker", ImVec2(buttonWidth, 0.0f)))
+    if(InspectorLayout::Button("...##AcousticPicker", ImVec2(buttonWidth, 0.0f)))
     {
         ImGui::OpenPopup("AcousticMaterialPicker");
     }
@@ -271,7 +264,7 @@ void Editor::DrawAcousticSubmeshField(IDemoScene& scene, const SceneObjectMetada
     ImGui::SameLine();
     ImGui::BeginDisabled(!reference);
 
-    if(ImGui::Button("X##AcousticClear", ImVec2(buttonWidth, 0.0f)))
+    if(InspectorLayout::Button("X##AcousticClear", ImVec2(buttonWidth, 0.0f)))
     {
         AcousticSettings after = before.value_or(AcousticSettings{});
         after.submeshMaterials.erase(submeshKey);
@@ -285,7 +278,7 @@ void Editor::DrawAcousticSubmeshField(IDemoScene& scene, const SceneObjectMetada
     {
         ImGui::SameLine();
 
-        if(ImGui::Button("Locate##AcousticLocate"))
+        if(InspectorLayout::Button("Locate##AcousticLocate"))
         {
             std::string error;
 
@@ -336,7 +329,7 @@ void Editor::DrawObjectAcousticControls(IDemoScene& scene, const ProjectPaths& p
     ImGui::PushID(selection->objectID.c_str());
     ImGui::PushID("Acoustics");
 
-    if(!ImGui::CollapsingHeader("Acoustics", ImGuiTreeNodeFlags_DefaultOpen))
+    if(!InspectorLayout::CollapsingHeader("Acoustics", ImGuiTreeNodeFlags_DefaultOpen))
     {
         ImGui::PopID();
         ImGui::PopID();
@@ -347,7 +340,7 @@ void Editor::DrawObjectAcousticControls(IDemoScene& scene, const ProjectPaths& p
     ImGui::BeginDisabled(blocked);
     bool enabled = before && before->enabled;
 
-    if(ImGui::Checkbox("Enable Acoustics", &enabled))
+    if(InspectorLayout::Checkbox("Enable Acoustics", &enabled))
     {
         // Assignments are kept while disabled, so turning acoustics back on restores them.
         AcousticSettings after = before.value_or(AcousticSettings{});
@@ -359,14 +352,14 @@ void Editor::DrawObjectAcousticControls(IDemoScene& scene, const ProjectPaths& p
 
     if(m_gameState != GameState::Editing)
     {
-        ImGui::TextDisabled("Acoustic changes apply the next time Play starts.");
+        InspectorLayout::TextDisabled("Acoustic changes apply the next time Play starts.");
     }
 
     if(enabled)
     {
         if(!geometry)
         {
-            ImGui::TextDisabled("Submeshes are shown once the mesh has loaded.");
+            InspectorLayout::TextDisabled("Submeshes are shown once the mesh has loaded.");
         }
         else
         {
@@ -402,7 +395,7 @@ void Editor::DrawObjectAcousticControls(IDemoScene& scene, const ProjectPaths& p
                     ImGui::PopStyleColor();
                     ImGui::BeginDisabled(blocked);
 
-                    if(ImGui::SmallButton("Remove"))
+                    if(InspectorLayout::SmallButton("Remove"))
                     {
                         AcousticSettings after = *before;
                         after.submeshMaterials.erase(key);
@@ -426,7 +419,7 @@ void Editor::DrawObjectAcousticControls(IDemoScene& scene, const ProjectPaths& p
 
     if(!m_acousticEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_acousticEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_acousticEditStatus.c_str());
     }
 
     ImGui::PopID();

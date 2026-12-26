@@ -8,6 +8,7 @@
 #include "Renderer/ComputePipeline.h"
 #include "Renderer/DepthBuffer.h"
 #include "Renderer/DescriptorHeap.h"
+#include "Renderer/Passes/MistLightingModel.h"
 #include "Renderer/Shader/ShaderLibrary.h"
 #include "Renderer/Sharc/SharcCache.h"
 #include "Renderer/UploadBuffer.h"
@@ -191,7 +192,9 @@ public:
         {
             constants.previousLengthIndex = m_length[m_latest].srv;
             constants.lengthIndex = m_length[1u - m_latest].uav;
-            constants.lightFlags = (sharc ? LightSharc : 0u) | (inputs.shadowDataIndex != UINT32_MAX ? LightHitShading : 0u);
+            // AIR humidity H0: R over HazeLightReference, uncapped, unless ENGINE_MIST_AMBIENT_LEGACY=1.
+            constants.lightFlags = (sharc ? LightSharc : 0u) | (inputs.shadowDataIndex != UINT32_MAX ? LightHitShading : 0u) |
+                (MistLightingModel::AmbientLegacy() ? 0u : LightReference);
             constants.ambientRays = AmbientRays();
             constants.historyFrames = 64.0f;
             constants.emissionScale = inputs.emissionScale;
@@ -308,6 +311,7 @@ private:
     // HazeVisibility.hlsl's HAZE_LIGHT_*.
     static constexpr std::uint32_t LightSharc = 1;
     static constexpr std::uint32_t LightHitShading = 2;
+    static constexpr std::uint32_t LightReference = 4;
     static constexpr D3D12_RESOURCE_STATES ShaderRead =
         D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
 

@@ -1,6 +1,7 @@
 // The World window (Level > World): how the open World streams, its Local Levels and their settings; and the streaming overlay in the
 // viewport.
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Editor/HierarchyDragPayload.h"
@@ -133,7 +134,7 @@ void LevelChoices::ForEach(const std::function<void(const std::string& levelID, 
 bool DrawLevelList(const char* title, const char* tooltip, std::vector<std::string>& levels, const LevelChoices& choices)
 {
     ImGui::PushID(title);
-    ImGui::TextUnformatted(title);
+    InspectorLayout::TextUnformatted(title);
     ImGui::SetItemTooltip("%s", tooltip);
     const float remove = ImGui::GetFrameHeight();
     const auto listed = [&levels](const std::string& level) { return std::ranges::find(levels, level) != levels.end(); };
@@ -146,7 +147,7 @@ bool DrawLevelList(const char* title, const char* tooltip, std::vector<std::stri
         ImGui::PushID(static_cast<int>(slot));
         ImGui::SetNextItemWidth(-(remove + ImGui::GetStyle().ItemSpacing.x));
 
-        if(ImGui::BeginCombo("##level", empty ? "Drop a Local Level here" : choices.Name(levels[slot]).c_str()))
+        if(InspectorLayout::BeginCombo("##level", empty ? "Drop a Local Level here" : choices.Name(levels[slot]).c_str()))
         {
             choices.ForEach([&](const std::string& level, const std::string& name)
             {
@@ -194,7 +195,7 @@ bool DrawLevelList(const char* title, const char* tooltip, std::vector<std::stri
         {
             ImGui::SameLine();
 
-            if(ImGui::Button("x", ImVec2(remove, 0.0f)))
+            if(InspectorLayout::Button("x", ImVec2(remove, 0.0f)))
             {
                 removed = slot;
             }
@@ -339,7 +340,7 @@ void Editor::DrawLevelStreaming(const CompositeWorld& composite)
 
     if(!view || view->levels.size() != composite.levels.size())
     {
-        ImGui::TextDisabled("Streaming starts when the World has opened.");
+        InspectorLayout::TextDisabled("Streaming starts when the World has opened.");
         return;
     }
 
@@ -350,7 +351,7 @@ void Editor::DrawLevelStreaming(const CompositeWorld& composite)
     };
     ImGui::BeginDisabled(IsSceneEditingLocked());
     WorldStreamingSettings world = composite.streaming;
-    bool worldChanged = ImGui::Checkbox("Stream by distance", &world.byDistance);
+    bool worldChanged = InspectorLayout::Checkbox("Stream by distance", &world.byDistance);
     ImGui::SetItemTooltip("On: in the game a Local Level loads as a Streaming Source comes near it, by the level's distances.\n"
         "Off: the game starts with the start levels below.\n"
         "Either way, a level that a Streaming Crossing names loads only through crossings. Saved with the World.");
@@ -374,30 +375,29 @@ void Editor::DrawLevelStreaming(const CompositeWorld& composite)
     const bool around = view->aroundCamera;
     bool aroundEdit = around;
 
-    if(ImGui::Checkbox("Stream around camera", &aroundEdit))
+    if(InspectorLayout::Checkbox("Stream around camera", &aroundEdit))
     {
         request(Kind::StreamAroundCamera, 0, aroundEdit);
     }
 
     ImGui::SetItemTooltip("On: the Editor camera stands in for the player, so levels load and unload here as they do in the game.\n"
         "Off: exactly the ones ticked below are loaded. Remembered for you only, not in the project.");
-    ImGui::SameLine();
-    ImGui::Checkbox("Show bounds", &m_showLevelStreamingOverlay);
+    InspectorLayout::Checkbox("Show bounds", &m_showLevelStreamingOverlay);
     ImGui::SetItemTooltip("Draws every level's box in the color of its state, and every Streaming Crossing's in pink with the levels it loads\n"
         "and unloads. A selected crossing is drawn without this too.");
     ImGui::SameLine();
 
-    if(ImGui::Button("World map"))
+    if(InspectorLayout::Button("World map"))
     {
         m_worldMap.open = true;
     }
 
-    ImGui::TextDisabled("In flight %zu; last frame %.2f of %.0f ms", view->queued, view->lastCommitMilliseconds,
+    InspectorLayout::TextDisabled("In flight %zu; last frame %.2f of %.0f ms", view->queued, view->lastCommitMilliseconds,
         view->commitBudgetMilliseconds);
 
     ImGui::BeginDisabled(IsVoxelBakeRunning());
 
-    if(ImGui::SmallButton("Bake voxels"))
+    if(InspectorLayout::SmallButton("Bake voxels"))
     {
         RequestVoxelBake();
     }
@@ -408,19 +408,19 @@ void Editor::DrawLevelStreaming(const CompositeWorld& composite)
     ImGui::SameLine();
     DrawWorldVoxelStatus();
 
-    ImGui::TextUnformatted("Distant stand-ins:");
+    InspectorLayout::TextUnformatted("Distant stand-ins:");
     ImGui::SameLine();
 
     if(view->baking)
     {
-        if(ImGui::SmallButton("Cancel bake"))
+        if(InspectorLayout::SmallButton("Cancel bake"))
         {
             request(Kind::CancelBake, 0);
         }
     }
     else
     {
-        if(ImGui::SmallButton("Bake"))
+        if(InspectorLayout::SmallButton("Bake"))
         {
             request(Kind::BakeOutdated, 0);
         }
@@ -429,14 +429,14 @@ void Editor::DrawLevelStreaming(const CompositeWorld& composite)
             "Levels that have not changed since their last bake are left alone.");
         ImGui::SameLine();
 
-        if(ImGui::SmallButton("Bake all again"))
+        if(InspectorLayout::SmallButton("Bake all again"))
         {
             request(Kind::BakeAll, 0);
         }
 
         ImGui::SameLine();
 
-        if(ImGui::SmallButton("Check"))
+        if(InspectorLayout::SmallButton("Check"))
         {
             request(Kind::CheckBakes, 0);
             RequestVoxelStatus();
@@ -486,7 +486,7 @@ void Editor::DrawLevelStreaming(const CompositeWorld& composite)
             ImGui::TableNextColumn();
             bool kept = level.kept;
 
-            if(ImGui::Checkbox("##kept", &kept))
+            if(InspectorLayout::Checkbox("##kept", &kept))
             {
                 const bool unsaved = index + 1 < m_compositeDirty.size() && m_compositeDirty[index + 1];
 
@@ -503,7 +503,7 @@ void Editor::DrawLevelStreaming(const CompositeWorld& composite)
             ImGui::TableNextColumn();
             bool shown = level.eyeVisible;
 
-            if(ImGui::Checkbox("##shown", &shown))
+            if(InspectorLayout::Checkbox("##shown", &shown))
             {
                 request(Kind::Eye, index, shown);
             }
@@ -518,7 +518,7 @@ void Editor::DrawLevelStreaming(const CompositeWorld& composite)
 
             ImGui::TableNextColumn();
             ImGui::PushStyleColor(ImGuiCol_Text, StateColor(level));
-            ImGui::TextUnformatted(level.report.failures > 0 && level.state == LevelState::Unloaded ? "Failed" :
+            InspectorLayout::TextUnformatted(level.report.failures > 0 && level.state == LevelState::Unloaded ? "Failed" :
                 SceneLevels::LevelStateName(level.state));
             ImGui::PopStyleColor();
             ImGui::SetItemTooltip("%s", Reasons(level).c_str());
@@ -526,11 +526,11 @@ void Editor::DrawLevelStreaming(const CompositeWorld& composite)
             if(level.report.distance >= 0.0f)
             {
                 ImGui::SameLine();
-                ImGui::TextDisabled("%.0f m", level.report.distance);
+                InspectorLayout::TextDisabled("%.0f m", level.report.distance);
             }
 
             ImGui::TableNextColumn();
-            ImGui::TextDisabled("%s", WorldBakes::StateName(level.bake));
+            InspectorLayout::TextDisabled("%s", WorldBakes::StateName(level.bake));
 
             if(!level.bakeDetail.empty())
             {
@@ -553,23 +553,23 @@ void Editor::DrawLevelStreaming(const CompositeWorld& composite)
     if(ImGui::BeginPopupModal("Unsaved Local Level", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
     {
         const std::size_t index = m_unsavedUnload.value_or(0);
-        ImGui::Text("'%s' has unsaved edits.", index < composite.levels.size() ? composite.levels[index].name.c_str() : "");
+        InspectorLayout::Text("'%s' has unsaved edits.", index < composite.levels.size() ? composite.levels[index].name.c_str() : "");
         std::optional<Kind> choice;
 
-        if(ImGui::Button("Save and unload"))
+        if(InspectorLayout::Button("Save and unload"))
         {
             choice = Kind::SaveAndUnload;
         }
 
         ImGui::SameLine();
 
-        if(ImGui::Button("Discard and unload"))
+        if(InspectorLayout::Button("Discard and unload"))
         {
             choice = Kind::DiscardAndUnload;
         }
 
         ImGui::SameLine();
-        const bool cancel = ImGui::Button("Cancel");
+        const bool cancel = InspectorLayout::Button("Cancel");
 
         if(choice)
         {
@@ -618,7 +618,7 @@ void Editor::DrawWorldWindow(IDemoScene& scene)
     if(selected == world->levels.end())
     {
         ImGui::SeparatorText("Level settings");
-        ImGui::TextDisabled("Select a Local Level above or in the Hierarchy.");
+        InspectorLayout::TextDisabled("Select a Local Level above or in the Hierarchy.");
     }
     else
     {
@@ -626,19 +626,19 @@ void Editor::DrawWorldWindow(IDemoScene& scene)
         ImGui::SeparatorText(selected->name.c_str());
         DrawLevelStreamingSettings(*selected, static_cast<std::size_t>(selected - world->levels.begin()));
 
-        if(ImGui::TreeNode("About this level"))
+        if(InspectorLayout::TreeNode("About this level"))
         {
             constexpr float degrees = 180.0f / std::numbers::pi_v<float>;
             const ScenePlacement& placement = selected->placement;
-            ImGui::TextDisabled("%s", selected->relativePath.generic_string().c_str());
-            ImGui::Text("%zu entities, %zu lights", selected->entityCount, selected->lightCount);
-            ImGui::Text("Position: %.3f, %.3f, %.3f m", placement.position.x, placement.position.y, placement.position.z);
-            ImGui::Text("Rotation: %.2f, %.2f, %.2f deg", placement.rotation.x * degrees, placement.rotation.y * degrees,
+            InspectorLayout::TextDisabled("%s", selected->relativePath.generic_string().c_str());
+            InspectorLayout::Text("%zu entities, %zu lights", selected->entityCount, selected->lightCount);
+            InspectorLayout::Text("Position: %.3f, %.3f, %.3f m", placement.position.x, placement.position.y, placement.position.z);
+            InspectorLayout::Text("Rotation: %.2f, %.2f, %.2f deg", placement.rotation.x * degrees, placement.rotation.y * degrees,
                 placement.rotation.z * degrees);
 
             if(selected->differencesFromWorld.empty())
             {
-                ImGui::TextDisabled("Environment: same as the World's.");
+                InspectorLayout::TextDisabled("Environment: same as the World's.");
             }
             else
             {
@@ -677,10 +677,10 @@ void Editor::DrawSelectedLevelStreaming(const IDemoScene& scene)
 
     ImGui::PushID("LevelStreaming");
     ImGui::Separator();
-    ImGui::TextUnformatted("Local Level streaming");
+    InspectorLayout::TextUnformatted("Local Level streaming");
     ImGui::SameLine();
 
-    if(ImGui::SmallButton("World window"))
+    if(InspectorLayout::SmallButton("World window"))
     {
         m_showWorldWindow = true;
     }
@@ -699,7 +699,7 @@ void Editor::DrawLevelStreamingSettings(const CompositeWorld::Level& level, std:
     if(!byDistance)
     {
         ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextWrapped("%s", m_levelStreamingView->worldByDistance ?
+        InspectorLayout::TextLine("%s", m_levelStreamingView->worldByDistance ?
             "A Streaming Crossing names this level, so it loads through crossings only, not by distance." :
             "The World does not stream by distance: start levels, Streaming Crossings and scripts load it.");
         ImGui::PopStyleColor();
@@ -708,12 +708,12 @@ void Editor::DrawLevelStreamingSettings(const CompositeWorld::Level& level, std:
     ImGui::BeginDisabled(IsSceneEditingLocked());
     ImGui::BeginDisabled(!byDistance);
     // Each pair keeps the second distance at least as large as the first.
-    changed |= ImGui::DragFloatRange2("Load / unload (m)", &edited.loadDistance, &edited.unloadDistance, 1.0f, 0.0f, FLT_MAX, "%.1f");
-    changed |= ImGui::DragFloatRange2("Activate / deactivate (m)", &edited.activationDistance, &edited.deactivationDistance, 1.0f, 0.0f,
+    changed |= InspectorLayout::DragFloatRange2("Load / unload (m)", &edited.loadDistance, &edited.unloadDistance, 1.0f, 0.0f, FLT_MAX, "%.1f");
+    changed |= InspectorLayout::DragFloatRange2("Activate / deactivate (m)", &edited.activationDistance, &edited.deactivationDistance, 1.0f, 0.0f,
         FLT_MAX, "%.1f");
     ImGui::SetItemTooltip("Within these the level simulates: physics and scripts run.");
     ImGui::EndDisabled();
-    changed |= ImGui::DragFloat("Distant stand-in up to (m)", &edited.proxyDistance, 10.0f, 0.0f, FLT_MAX, "%.0f");
+    changed |= InspectorLayout::DragFloat("Distant stand-in up to (m)", &edited.proxyDistance, 10.0f, 0.0f, FLT_MAX, "%.0f");
     ImGui::SetItemTooltip("While the level is not loaded, a simple mesh baked from it is shown up to this far. 0: none.");
 
     if(m_levelStreamingView && index < m_levelStreamingView->levels.size())
@@ -721,40 +721,37 @@ void Editor::DrawLevelStreamingSettings(const CompositeWorld::Level& level, std:
         const LevelStreamingView::Level& shown = m_levelStreamingView->levels[index];
         ImGui::BeginDisabled(m_levelStreamingView->baking);
 
-        if(ImGui::SmallButton("Bake stand-in"))
+        if(InspectorLayout::SmallButton("Bake stand-in"))
         {
             m_levelStreamingRequests.push_back({LevelStreamingRequest::Kind::BakeLevel, index, true, {}});
         }
 
         ImGui::EndDisabled();
         ImGui::SameLine();
-        ImGui::TextDisabled("%s", WorldBakes::StateName(shown.bake));
+        InspectorLayout::TextDisabled("%s", WorldBakes::StateName(shown.bake));
 
         if(!shown.bakeDetail.empty())
         {
-            ImGui::TextWrapped("%s", shown.bakeDetail.c_str());
+            InspectorLayout::TextLine("%s", shown.bakeDetail.c_str());
         }
     }
 
-    changed |= ImGui::InputInt("Priority", &edited.priority);
-    changed |= ImGui::Checkbox("Always loaded", &edited.alwaysLoaded);
-    ImGui::SameLine();
-    changed |= ImGui::Checkbox("Always active", &edited.alwaysActive);
+    changed |= InspectorLayout::InputInt("Priority", &edited.priority);
+    changed |= InspectorLayout::Checkbox("Always loaded", &edited.alwaysLoaded);
+    changed |= InspectorLayout::Checkbox("Always active", &edited.alwaysActive);
 
-    ImGui::TextUnformatted("While inside its bounds, show the level's own:");
-    changed |= ImGui::Checkbox("Sky", &edited.ownSky);
+    InspectorLayout::TextUnformatted("While inside its bounds, show the level's own:");
+    changed |= InspectorLayout::Checkbox("Sky", &edited.ownSky);
     ImGui::SetItemTooltip("Its clouds blend in over the World's weather, which carries on unseen. Another sky type or HDRI replaces the sky.");
-    ImGui::SameLine();
-    changed |= ImGui::Checkbox("Fog", &edited.ownFog);
+    changed |= InspectorLayout::Checkbox("Fog", &edited.ownFog);
     ImGui::SetItemTooltip("Haze and mist.");
-    ImGui::SameLine();
-    changed |= ImGui::Checkbox("Exposure", &edited.ownExposure);
+    changed |= InspectorLayout::Checkbox("Exposure", &edited.ownExposure);
     ImGui::SetItemTooltip("The viewport exposure saved in the Local Level replaces the camera's.");
     ImGui::BeginDisabled(!edited.HasOwnEnvironment());
-    changed |= ImGui::DragFloat("Blend (s)", &edited.environmentBlendSeconds, 0.1f, 0.0f, 3600.0f, "%.1f");
+    changed |= InspectorLayout::DragFloat("Blend (s)", &edited.environmentBlendSeconds, 0.1f, 0.0f, 3600.0f, "%.1f");
     ImGui::EndDisabled();
 
-    if(ImGui::Checkbox("Own bounds", &edited.authoredBounds))
+    if(InspectorLayout::Checkbox("Own bounds", &edited.authoredBounds))
     {
         changed = true;
 
@@ -770,9 +767,9 @@ void Editor::DrawLevelStreamingSettings(const CompositeWorld::Level& level, std:
     for(std::size_t box = 0; box < edited.bounds.size(); ++box)
     {
         ImGui::PushID(static_cast<int>(box));
-        changed |= ImGui::DragFloat3("Minimum", &edited.bounds[box].minimum.x, 0.1f);
-        changed |= ImGui::DragFloat3("Maximum", &edited.bounds[box].maximum.x, 0.1f);
-        const bool remove = edited.bounds.size() > 1 && ImGui::SmallButton("Remove box");
+        changed |= InspectorLayout::DragFloat3("Minimum", &edited.bounds[box].minimum.x, 0.1f);
+        changed |= InspectorLayout::DragFloat3("Maximum", &edited.bounds[box].maximum.x, 0.1f);
+        const bool remove = edited.bounds.size() > 1 && InspectorLayout::SmallButton("Remove box");
         ImGui::PopID();
 
         if(remove)
@@ -783,7 +780,7 @@ void Editor::DrawLevelStreamingSettings(const CompositeWorld::Level& level, std:
         }
     }
 
-    if(edited.authoredBounds && ImGui::SmallButton("Add box"))
+    if(edited.authoredBounds && InspectorLayout::SmallButton("Add box"))
     {
         const LevelBounds last = edited.bounds.back();
         edited.bounds.push_back(last);

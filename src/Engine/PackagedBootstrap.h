@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <string>
 #include <vector>
 namespace PackagedBootstrap
 {
@@ -36,6 +37,13 @@ namespace PackagedBootstrap
     const char* MistNoiseFileName(MistNoise noise);
     // Reads assets/Textures/Air/<file> beside the given shader root. Throws std::runtime_error when it is missing, too large or not a DDS.
     std::vector<std::byte> ReadBundledMistNoise(const std::filesystem::path& shaderRoot, MistNoise noise);
+
+    // Custom sky SK-1 (2026-12-26): a Directional Light's surface or glow texture, a Resource entry of payload version 1 holding the
+    // project file's bytes unchanged, under an ID derived from its project-relative path ('\\' read as '/'). Cooked when a cooked scene
+    // names it; the game decodes it as the Editor does (stb), and a missing entry draws the plain disk (no glow texture).
+    AssetID CelestialTextureID(const std::string& relativePath);
+    inline constexpr std::uint32_t CelestialTexturePayloadVersion = 1;
+    inline constexpr std::size_t MaximumCelestialTextureBytes = std::size_t{64} << 20;
 
     // Reads assets/MaterialTables beside the given shader root and verifies the SHA-256 pin and layout.
     // Throws std::runtime_error when the tables are missing or do not match: packaging never ships others.

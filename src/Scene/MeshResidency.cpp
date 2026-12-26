@@ -275,11 +275,25 @@ FileSceneAssetCatalog::ValidationPassState* FileSceneAssetCatalog::ActiveValidat
 }
 
 MeshResidencySourceLock FileSceneAssetCatalog::ValidateMeshResidencyCandidate(
-    const MeshResidencyCandidate& candidate, std::string_view reference, std::string* error) const
+    const MeshResidencyCandidate& candidate, std::string_view authoredReference, std::string* error) const
 {
     if(error)
     {
         error->clear();
+    }
+
+    // UV tiling per object: a derived copy of the authored mesh is validated as the built-in geometry it is, under its own
+    // reference, when it is a copy of exactly the reference the object authors.
+    std::string_view reference = authoredReference;
+
+    if(candidate.sourceKind == MeshResidencyCandidate::SourceKind::Builtin && candidate.builtinReference != authoredReference)
+    {
+        const auto derived = m_derivedMeshes.find(candidate.builtinReference);
+
+        if(derived != m_derivedMeshes.end() && derived->second.base == authoredReference)
+        {
+            reference = candidate.builtinReference;
+        }
     }
 
     const auto reject = [&](const std::string& message)
@@ -859,7 +873,12 @@ std::optional<FileSceneRuntime::MeshResidencyEntry> FileSceneRuntime::PrepareMes
         return std::nullopt;
     }
 
-    if(current->GetMeshResidency(object) != SceneMeshResidency::Pending)
+    // UV tiling per object (SurfaceUVPresenter): a resident object may also swap between its authored mesh and a derived copy
+    // of it (baked texture coordinates). The old mesh stays drawn until this publication replaces it.
+    const bool replacement = current->GetMeshResidency(object) == SceneMeshResidency::Resident &&
+        object.GetMesh() != candidate.mesh && catalog.AcceptsMeshFor(object.GetMesh(), current->meshReference);
+
+    if(current->GetMeshResidency(object) != SceneMeshResidency::Pending && !replacement)
     {
         Fail(error, "Residency preparation requires a nonempty authored mesh assignment with no resident geometry.");
         return std::nullopt;
@@ -888,6 +907,7 @@ std::optional<FileSceneRuntime::MeshResidencyEntry> FileSceneRuntime::PrepareMes
     MeshResidencyEntry prepared;
     prepared.selection = *current;
     prepared.candidate = candidate;
+    prepared.originalMesh = replacement ? object.GetMesh() : nullptr;
 
     prepared.fallback = catalog.ResolveResidencyMaterial(current->materialReference, object.GetMaterial(), error);
 
@@ -981,7 +1001,10 @@ std::optional<SceneObjectMetadata> FileSceneRuntime::ValidatePreparedMeshResiden
 
     const auto& object = m_scene.GetSlots()[current->runtimeIndex];
 
-    if(current->GetMeshResidency(object) != SceneMeshResidency::Pending || object.GetMaterial() != prepared.fallback ||
+    const bool unchangedMesh = prepared.originalMesh ? object.GetMesh() == prepared.originalMesh :
+        current->GetMeshResidency(object) == SceneMeshResidency::Pending;
+
+    if(!unchangedMesh || object.GetMaterial() != prepared.fallback ||
         object.GetSlotMaterials() != prepared.originalSlots ||
         current->bindingRevision == (std::numeric_limits<std::uint64_t>::max)())
     {

@@ -26,6 +26,14 @@ struct MeshDefaultMaterialsRequest
     std::vector<MeshDefaultMaterial> defaults;
 };
 
+// UV tiling per mesh (U2): a mesh tab's edited per-slot default UV transforms, for Engine to write to the registry.
+struct MeshDefaultUVTransformsRequest
+{
+    std::filesystem::path project;
+    AssetID mesh;
+    std::vector<MeshSlotUVTransform> defaults;
+};
+
 // Asset editor tabs AE5/AE6: the mesh tab's Details panel. Sections: Info, Material slots (the mesh's default material
 // per slot, saved at once), Import (the former Import Units dialog: Apply re-imports), Levels of detail and Wind.
 class MeshDetailsPanel
@@ -91,6 +99,12 @@ public:
     }
 
     void OnDefaultMaterialsCompleted(const std::string& error);
+    std::optional<std::vector<MeshSlotUVTransform>> TakeDefaultUVTransformsRequest()
+    {
+        return std::exchange(m_uvDefaultsRequest, std::nullopt);
+    }
+
+    void OnDefaultUVTransformsCompleted(const std::string& error);
 
 private:
 #if defined(ENGINE_HAS_VERIFICATION)
@@ -106,6 +120,13 @@ private:
     bool m_defaultsPending = false;
     std::optional<MeshImportUnits> m_importRequest;
     std::optional<std::vector<MeshDefaultMaterial>> m_defaultsRequest;
+    // UV tiling per mesh (U2): the selected slot's Tiling/Offset as the fields show them (while a drag is under way it differs
+    // from the record), and the defaults waiting to be saved.
+    UVTransform m_uvDraft;
+    std::string m_uvDraftSlot;
+    bool m_uvEditing = false;
+    bool m_uvDefaultsPending = false;
+    std::optional<std::vector<MeshSlotUVTransform>> m_uvDefaultsRequest;
     MaterialDropValidator m_validateMaterial;
     std::optional<MaterialPreviewRequest> m_previewRequest;
     // P5-1: the selected slot (id and index), and its default material loaded for the Fast view.
@@ -123,4 +144,6 @@ private:
     void DrawLevels(const MaterialPreviewRenderer::InteractiveMeshInfo* mesh);
     void DrawWind(const MaterialPreviewRenderer::InteractiveMeshInfo* mesh);
     void SetDefault(const std::string& slot, const std::optional<std::string>& material);
+    void DrawSlotUVDefault(bool busy);
+    void SetUVDefault(const std::string& slot, const UVTransform& transform);
 };

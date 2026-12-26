@@ -108,6 +108,12 @@ cbuffer AirMovingSolidConstants : register(b0)
     uint naiveCoupling;
     // F2b.4: the tangential wall coupling's rate k (1/s) times the step (s); 0 records no coupling (CSWallTangential).
     float tangentialRateStep;
+    // AIR humidity H2: the current humidity of pieces 0 and 1 (AirHumidity.hlsli; AirMovingSolidNone: none), kept over the retained
+    // sub-cells of a geometric remap like the mist. Orphaned water (on sub-cells that turned solid or were truncated) is dropped: the
+    // humidity has no relay, ledger or continuous control-volume remap.
+    uint humidityUnordered0;
+    uint humidityUnordered1;
+    uint2 humidityPadding;
     // Dirty boxes in world cells: xyz the minimum and w the first linear thread of the box; xyz the size and w its cell count.
     int4 boxMinimum[AirMovingSolidBoxCapacity];
     int4 boxSize[AirMovingSolidBoxCapacity];
@@ -150,6 +156,7 @@ static const uint AirRemapOutsideShift0 = 8;
 static const uint AirRemapOutsideShift1 = 16;
 
 #include "AirGeometryBuild.hlsli"
+#include "AirHumidity.hlsli"
 
 // World space. Box: center, unit axes and half extents. Sphere: center and radius. Capsule: the segment and radius. Every shape also
 // carries its world bounds, which reject most sub-cells with one test.
@@ -744,6 +751,17 @@ void RemapCell(uint address, uint64_t free, AirPieces previous, AirPieces pieces
         const float4 previousMist1 = asfloat(mist1.Load4(address));
         mist0.Store4(address, asuint(RetainedMist(pieces.piece0, previous, previousMist0, previousMist1)));
         mist1.Store4(address, asuint(RetainedMist(pieces.piece1, previous, previousMist0, previousMist1)));
+
+        if(humidityUnordered0 != AirMovingSolidNone)
+        {
+            RWByteAddressBuffer water0 = RawBuffer(humidityUnordered0);
+            RWByteAddressBuffer water1 = RawBuffer(humidityUnordered1);
+            const uint waterAddress = address >> 2;
+            const float4 previousWater0 = float4(AirHumidityUnpack(water0.Load(waterAddress)), 0.0, 0.0);
+            const float4 previousWater1 = float4(AirHumidityUnpack(water1.Load(waterAddress)), 0.0, 0.0);
+            water0.Store(waterAddress, AirHumidityPack(RetainedMist(pieces.piece0, previous, previousWater0, previousWater1).xy));
+            water1.Store(waterAddress, AirHumidityPack(RetainedMist(pieces.piece1, previous, previousWater0, previousWater1).xy));
+        }
 
         // The orphan amounts: exactly each old piece's mist over the sub-cells no new piece kept.
         const float4 amount0 = orphan0 != 0 ? previousMist0 * float(AirSubcellCount(orphan0)) : float4(0.0, 0.0, 0.0, 0.0);

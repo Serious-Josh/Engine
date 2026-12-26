@@ -5,6 +5,7 @@
 #include "assets/MaterialAssetSerializer.h"
 #include "assets/ProjectAssetResolver.h"
 #include "assets/SourceDigestMemo.h"
+#include "assets/SubstanceAsset.h"
 #include "assets/TextureImportSettings.h"
 #include "Core/JobPoolOrdered.h"
 #include "Scene/Accumulation/AccumulationBricks.h"
@@ -331,6 +332,69 @@ void CookDependencies(const CookedScene::Metadata& scene,const ProjectPaths& pat
         }
     }
 
+    // Matter MP0: the substances the scene's Matter Emitters name, the substances those name in turn (phase-change targets and
+    // combustion products), and the decal materials they leave on impact. Each ships as an archive Resource entry (its JSON).
+    std::map<std::string,SubstanceData> substances;
+    {
+        std::vector<std::string> pending;
+
+        for(const auto& o:scene.document.objects)
+        {
+            if(o.matterEmitter && !o.matterEmitter->substance.empty())
+            {
+                pending.push_back(o.matterEmitter->substance);
+            }
+
+            // AIR humidity H2: a Mist Emitter's substance (water or a colored mist).
+            if(o.mistEmitter && !o.mistEmitter->substance.empty())
+            {
+                pending.push_back(o.mistEmitter->substance);
+            }
+        }
+
+        while(!pending.empty())
+        {
+            const std::string reference=pending.back();
+            pending.pop_back();
+            const auto id=AssetID::ParseReference(reference);
+            Check(bool(id),"Unsupported substance identity.");
+
+            if(substances.contains(id->ToString()))
+            {
+                continue;
+            }
+
+            Check(substances.size()<4096,"Substance cook count limit.");
+            const auto* record=registry.Find(*id);
+            const auto resolved=ProjectAssetResolver::Resolve(paths,registry,*id);
+            const std::string name=record ? SourceName(*record) : id->ToString();
+            Check(record && record->type==AssetType::Substance && resolved.status==AssetAvailability::Available,
+                "Substance "+name+" is missing or unreadable; restore it or remove it from its Matter Emitters.");
+            SourcePin pin(resolved.resolvedPath);
+            SubstanceData substance;
+            std::string substanceError;
+            Check(Substances::LoadFromFile(resolved.resolvedPath,substance,&substanceError),"Substance "+name+": "+substanceError);
+
+            for(const std::string& named:Substances::ReferencedAssets(substance))
+            {
+                const auto namedID=AssetID::ParseReference(named);
+                const auto* namedRecord=namedID ? registry.Find(*namedID) : nullptr;
+
+                if(namedRecord && namedRecord->type==AssetType::Substance)
+                {
+                    pending.push_back(named);
+                }
+                else if(namedRecord && namedRecord->type==AssetType::DecalMaterial)
+                {
+                    requiredDecals.insert(namedID->ToString());
+                }
+                // MP0 draws procedural sprite shapes: a sprite texture is not cooked yet (MP2 sprite atlases).
+            }
+
+            substances.emplace(id->ToString(),std::move(substance));
+        }
+    }
+
     Check(requiredDecals.size()<=4096,"Decal material cook count limit.");
     std::map<std::string,DecalMaterialData> decalMaterials;
 
@@ -485,6 +549,13 @@ void CookDependencies(const CookedScene::Metadata& scene,const ProjectPaths& pat
     {
         Asset asset{*AssetID::Parse(text),EngineAssetPak::Type::Resource,generation,DecalMaterials::EncodePackaged(decal),
             DecalMaterials::PackagedPayloadVersion};
+        sink(std::move(asset));
+    }
+
+    for(const auto& [text,substance]:substances)
+    {
+        Asset asset{*AssetID::Parse(text),EngineAssetPak::Type::Resource,generation,Substances::EncodePackaged(substance),
+            Substances::PackagedPayloadVersion};
         sink(std::move(asset));
     }
 

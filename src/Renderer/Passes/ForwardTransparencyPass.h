@@ -272,5 +272,14 @@ private:
     std::uint64_t m_tileListBytes = 0;
     D3D12_GPU_VIRTUAL_ADDRESS m_cameraConstants = 0;
     D3D12_GPU_VIRTUAL_ADDRESS m_passConstants = 0;
+
+public:
+    // Matter MP0: this recording's pass constants (b4), for the particle sprites drawn among the light draws.
+    D3D12_GPU_VIRTUAL_ADDRESS GetPassConstantsAddress() const noexcept
+    {
+        return m_passConstants;
+    }
+
+private:
     D3D12_GPU_VIRTUAL_ADDRESS m_topLevel = 0;
 };

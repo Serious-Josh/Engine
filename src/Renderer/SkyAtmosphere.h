@@ -120,7 +120,33 @@ public:
         // S4: the HDRI sky the set holds instead of the atmosphere (null: the physical sky). The settings and the sun are then
         // unused.
         std::shared_ptr<const SkyHdriTexels> hdri;
+        // Custom sky CK6: the sun's angular radius (radians). Above DiskAverageMinimumRadius (and unless ENGINE_SKY_DISK_AVERAGE=0)
+        // every sun-direction term of the sky (environment, sky-view map, aerial perspective) averages DiskAverageSamples
+        // directions over the disk; at or below it the bake is unchanged.
+        float sunAngularRadius = 0.0f;
+        // Custom sky SK-2 (CK2): the sun's glow baked into the environment (not the sky-view map: camera rays draw it per pixel):
+        // radiance above the atmosphere in render units (zero: no glow), reach beyond the disk's edge (radians), exponent and
+        // optional texture (divided by textureNormalization).
+        struct Glow
+        {
+            Vector3 radiance{0.0f, 0.0f, 0.0f};
+            float radius = 0.0f;
+            float falloff = 3.0f;
+            std::uint32_t textureIndex = 0xFFFFFFFFu;
+            float textureNormalization = 1.0f;
+
+            bool Active() const noexcept
+            {
+                return radius > 0.0f && (radiance.x > 0.0f || radiance.y > 0.0f || radiance.z > 0.0f);
+            }
+        };
+
+        Glow glow;
     };
+
+    // Custom sky CK6: the radius above which the sky averages the sun over its disk, and the sample count (centre + a ring).
+    static constexpr float DiskAverageMinimumRadius = 0.01745329252f;
+    static constexpr unsigned int DiskAverageSamples = 7;
 
     // The re-bake thresholds (§4.9). S1 re-bakes in full in one frame; time slicing is S4.
     static constexpr double SunTurnDegrees = 0.25;
@@ -173,6 +199,14 @@ public:
     bool IsInitialized() const noexcept
     {
         return m_initialized;
+    }
+
+    // AIR humidity H1: the cloud detail noise (CloudDetailNoiseSize^3, r/g billowy inverted-Worley fBm, b/a curl-warped fBm, tiling,
+    // mipped) for the mist's billows, once the first sky recording generated it (RecordFrame runs every frame, whatever the sky);
+    // 0xFFFFFFFF before, so a reader turns its billows off until then.
+    unsigned int GetCloudDetailNoiseSrv() const noexcept
+    {
+        return m_initialized && m_noiseState == 2u ? m_detailNoise.srv : 0xFFFFFFFFu;
     }
 
     const std::string& GetFailure() const noexcept
@@ -298,6 +332,36 @@ public:
         float sunAngularRadius = 0.0f;
         // The reference exposure's render scale (the stars' render units).
         double renderScale = 0.0;
+
+        // Custom sky SK-1 (CK1): a disk's look (SkyFrame.hlsli's SkyFrameStyledDisk). Unstyled: today's disk (the sun limb-darkened
+        // at 0.6, the moon flat). cells: flipbook columns | rows << 8 | frame << 16; rotation (radians) includes the spin.
+        struct DiskStyle
+        {
+            bool styled = false;
+            std::uint32_t textureIndex = 0xFFFFFFFFu;
+            std::uint32_t cells = 0x0101u;
+            float limbDarkening = 0.6f;
+            double normalization = 1.0;
+            double peak = 1.0;
+            double rotation = 0.0;
+        };
+
+        DiskStyle sunStyle;
+        DiskStyle moonStyle;
+
+        // Custom sky SK-2 (CK2): the sun's glow drawn per pixel: its radiance above the atmosphere (render units), reach beyond the
+        // disk's edge (radians), exponent and optional texture (divided by textureNormalization).
+        struct Glow
+        {
+            bool active = false;
+            Vector3 radiance{0.0f, 0.0f, 0.0f};
+            float radius = 0.0f;
+            float falloff = 3.0f;
+            std::uint32_t textureIndex = 0xFFFFFFFFu;
+            float textureNormalization = 1.0f;
+        };
+
+        Glow glow;
     };
     void RecordFrame(ID3D12GraphicsCommandList* commandList, DescriptorHeap& resourceHeap, UploadBuffer& uploadBuffer,
         const FrameParameters& frame);

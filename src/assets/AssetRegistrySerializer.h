@@ -28,4 +28,8 @@ class AssetRegistrySerializer
             const std::filesystem::path& path,
             ProjectAssetRegistry& registry,
             std::string* errorMessage = nullptr);
+
+        // The registry's name of an asset type ("material", "mesh", ...), or nullptr; and the reverse.
+        static const char* TypeName(AssetType type);
+        static bool ParseTypeName(const std::string& name, AssetType& type);
 };

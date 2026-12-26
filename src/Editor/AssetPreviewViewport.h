@@ -55,12 +55,18 @@ public:
         unsigned int materialTextures = 0;
         // Asset editor stage 2: the Full view's state and image (null: no Full view, as for the Inspector).
         const AssetPreviewStageStatus* fullView = nullptr;
+        // Matter MP3b: a Substance tab (the studio view only: no Fast view, shapes, ground switch or stats), and what it draws in
+        // the image's top-left corner (the sprite swatch).
+        bool substanceTab = false;
+        std::function<void(const ImVec2& corner)> drawCorner;
     };
     // Fills the current window's remaining area: a toolbar row, then the image with orbit input and overlays.
     void DrawInteractive(const std::optional<MaterialPreviewImage>& image, const InteractiveContext& context);
 
     // Turns this viewport interactive (an asset tab's); a mesh tab passes its mesh, previewed in place of a shape.
     void MakeInteractive(const std::string& meshReference = {});
+    // Matter MP3b: a Substance tab's viewport: interactive, always the Full (studio) view, framed on the emitter 2 m above the floor.
+    void MakeInteractiveSubstance();
     bool IsInteractive() const noexcept
     {
         return m_interactive;
@@ -121,6 +127,7 @@ private:
     // Asset tabs.
     bool m_interactive = false;
     bool m_meshTab = false;
+    bool m_substanceTab = false;
     MaterialPreviewView m_view = DefaultMaterialPreviewView();
     // The mesh dropped onto a material tab's viewport (the Mesh shape), kept when another shape is picked.
     std::string m_droppedMesh;

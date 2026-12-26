@@ -196,6 +196,16 @@ struct AirMistRenderRequest
     // strength wispStrength x (1 - s n). Every factor still averages 1, so the mist's mean density is unchanged.
     bool densityDetail = false;
     float densityDetailStrength = 1.0f;
+    // AIR humidity H1: billows (MistDetailMode::Billows) replace the Worley detail (and its curl and wisps): the mist's thin edges are
+    // eroded by the sky's billowy detail noise (billowNoiseIndex, SkyAtmosphere::GetCloudDetailNoiseSrv; UINT32_MAX until generated,
+    // then the Worley detail draws) by billowStill in still air up to billowStrength where the air turns; billowScale is the tile.
+    bool billows = false;
+    float billowStrength = 0.8f;
+    float billowStill = 0.15f;
+    float billowScale = 3.0f;
+    std::uint32_t billowNoiseIndex = UINT32_MAX;
+    // AIR humidity H2: the liquid water's droplet effective radius (micrometres): its extinction per gram.
+    float dropletSize = 10.0f;
     // V1a diagnostics (the Editor never sets them; AirVolumetricV1aReport.md): with froxelSunVisibility, a lit and shadowed mist takes the
     // sun's visibility from a camera-aligned froxel volume (one ray per froxel) instead of the per-piece cell visibility. The volume is
     // the reduced target's size / froxelDivisor in x and y (rounded up) by froxelSlices geometric depth slices from froxelNear metres to
@@ -386,6 +396,15 @@ public:
     // Phase B runs half a period behind phase A; each restarts (a new cycle offset, its time back to 0) exactly when its weight
     // 1 - |2 * phase - 1| is 0.
     static AirMistDetailPhases DetailPhasesAt(double mistSeconds) noexcept;
+    // AIR humidity H1: the billows' two flow phases (period BillowPhaseSeconds), and the turn of the air, in metres per second per cell
+    // (|curl v| x cell size), at which the billows reach their full erosion: a 2-4 m/s jet's shear.
+    static constexpr double BillowPhaseSeconds = 4.0;
+    // H1b: 0.25 (H1: 1.5); the air's speed counts at half weight and its warmth at 0.1 m/s per K (AirMistBillowFactor).
+    static constexpr float BillowTurbulenceSaturation = 0.25f;
+    // H1b: the length the mist's opacity is taken over for the billows' erosion (H1 used the tile, 3 m by default), independent of the
+    // tile so a smaller tile does not eat thin smoke away.
+    static constexpr float BillowThicknessLength = 3.0f;
+    static AirMistDetailPhases BillowPhasesAt(double mistSeconds) noexcept;
 
     // `noisePath` names the Worley texture (a 3D R8_UNORM DDS of equal power-of-two sides); when it is missing or invalid the pass
     // still initializes and draws without detail. AIR.4F F4.4: `curlPath` names the curl texture (a 3D R16G16B16A16_SNORM DDS of equal
@@ -929,6 +948,29 @@ private:
     bool EnsureHybridLightPipelines();
     bool EnsureHybridLightTextures(const std::array<std::uint32_t, 3>& size);
     void RetireHybridLights(std::uint64_t fence);
+    // AIR humidity H0 GM3 (MistLightingModel.h): CSMistLightShadows (built on first use; a failure is not retried and the Lights stay
+    // unshadowed on frames without shadow maps) and its two R32G32B32A32_UINT volumes at the hybrid lights' froxel size, ping-ponged: each
+    // frame reads m_lightShadows[m_lightShadowLatest] as history and writes the other. Retired with the other storage or when a frame
+    // does not use them; the history is the last writing frame's mapping.
+    struct LightShadowHistory
+    {
+        bool valid = false;
+        std::uint64_t execution = 0;
+        Matrix4 worldToClip;
+        Vector3 cameraPosition{0.0f, 0.0f, 0.0f};
+        std::array<std::uint32_t, 3> size{0, 0, 0};
+        float nearDistance = 0.0f;
+        float slicesPerLog = 0.0f;
+    };
+    bool EnsureLightShadowPipeline();
+    bool EnsureLightShadowTextures(const std::array<std::uint32_t, 3>& size, std::uint64_t lastSubmissionFence);
+    void RetireLightShadows(std::uint64_t fence);
+    ComputePipeline m_lightShadowPipeline;
+    bool m_lightShadowPipelineFailed = false;
+    std::array<FroxelTexture, 2> m_lightShadows;
+    std::array<std::uint32_t, 3> m_lightShadowSize{0, 0, 0};
+    std::size_t m_lightShadowLatest = 0;
+    LightShadowHistory m_lightShadowHistory;
     ComputePipeline m_froxelHybridLightsPipeline;
     ComputePipeline m_raymarchVolumeLightsPipeline;
     ComputePipeline m_atmosphereVolumeLightsPipeline;

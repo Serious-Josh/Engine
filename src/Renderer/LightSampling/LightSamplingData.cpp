@@ -429,6 +429,14 @@ double LightSamplingReach(const GPULight& light) noexcept
 
 double LightSamplingPower(const GPULight& light) noexcept
 {
+    // Matter MP5: an ember light record's GPU values change every frame; the distributions take its nominal intensity
+    // (ShaderData.h MatterEmberLightMarker).
+    if(IsMatterEmberLight(light))
+    {
+        const double nominal = 4.0 * 3.14159265358979323846 * static_cast<double>(light.cosInnerCone);
+        return std::isfinite(nominal) && nominal > 0.0 ? nominal : 0.0;
+    }
+
     const double power = ColorSpace::WorkingLuminance(light.radiance) * LightSamplingEmissionSolidAngle(light);
     return std::isfinite(power) && power > 0.0 ? power : 0.0;
 }
@@ -472,6 +480,13 @@ bool BuildLightSamplingData(const SceneLightTable& table, const LightSamplingSet
         if(light.type == LightSamplingDirectionalType)
         {
             category[index] = Category::Directional;
+            continue;
+        }
+
+        // Matter MP5: an ember light moves on the GPU every frame, so no cell list can hold it: always the wide pool.
+        if(IsMatterEmberLight(light))
+        {
+            category[index] = Category::Wide;
             continue;
         }
 

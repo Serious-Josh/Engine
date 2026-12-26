@@ -395,6 +395,9 @@ namespace
         wind.Name("movement", settings.wind.movement, kWindMovements);
         wind.UInt("promotedPlants", settings.wind.promotedPlants, 0, WindRenderingSettings::MaximumPromotedPlants);
         wind.UInt("promotionThousands", settings.wind.promotionThousands, 0, WindRenderingSettings::MaximumPromotionThousands);
+        // MP6 feedback 2: Matter's particle pool; an older file has no group, so it keeps 262,144.
+        rendering.Child("matter").UInt("poolCapacity", settings.matter.poolCapacity, MatterRenderingSettings::MinimumPoolCapacity,
+            MatterRenderingSettings::MaximumPoolCapacity);
         // F-08 HDR display output: an older file has no group, so HDR output stays off.
         using Display = DisplayRenderingSettings;
         const auto display = rendering.Child("display");
@@ -576,6 +579,9 @@ bool ValidateProjectSettings(ProjectSettings& settings, std::vector<std::string>
     Repair(rendering.wind.promotionThousands, (std::min)(rendering.wind.promotionThousands,
         WindRenderingSettings::MaximumPromotionThousands),
         "rendering.wind.promotionThousands was out of range; it was clamped.", warnings, valid);
+    Repair(rendering.matter.poolCapacity, std::clamp(rendering.matter.poolCapacity, MatterRenderingSettings::MinimumPoolCapacity,
+        MatterRenderingSettings::MaximumPoolCapacity), "rendering.matter.poolCapacity was out of range; it was clamped.", warnings,
+        valid);
 
     if(!IsKnown(kDisplayBrightnessModes, rendering.display.brightness))
     {
@@ -886,6 +892,8 @@ namespace ProjectSettingsFile
         wind["movement"] = ToSerializedName(source.wind.movement);
         wind["promotedPlants"] = source.wind.promotedPlants;
         wind["promotionThousands"] = source.wind.promotionThousands;
+
+        ObjectMember(rendering, "matter")["poolCapacity"] = source.matter.poolCapacity;
 
         auto& display = ObjectMember(rendering, "display");
         display["hdrOutput"] = source.display.hdrOutput;

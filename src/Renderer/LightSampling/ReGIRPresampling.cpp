@@ -554,7 +554,8 @@ std::uint32_t CountReGIRLocalLights(const SceneLightTable& table)
 
     for(std::uint32_t index = 0; index < table.lightCount; ++index)
     {
-        local += table.lights[index].type != DirectionalType ? 1u : 0u;
+        // Matter MP5: the ember light block's records do not count (its size alone would switch ReGIR on).
+        local += table.lights[index].type != DirectionalType && !IsMatterEmberLight(table.lights[index]) ? 1u : 0u;
     }
 
     return local;

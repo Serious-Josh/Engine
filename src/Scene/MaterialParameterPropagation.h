@@ -56,8 +56,8 @@ namespace MaterialParameterPropagation
         material.wallTexture = data.wallTexture;
         material.displacementGeometry = data.displacementGeometry;
         material.preferARM = data.preferARM;
-        std::copy(data.uvTiling.begin(), data.uvTiling.end(), material.uvTiling);
-        std::copy(data.uvOffset.begin(), data.uvOffset.end(), material.uvOffset);
+        std::copy(data.legacyUvTiling.begin(), data.legacyUvTiling.end(), material.uvTiling);
+        std::copy(data.legacyUvOffset.begin(), data.legacyUvOffset.end(), material.uvOffset);
 
         material.opacityMode = data.opacityMode;
         material.geometryOpacity = data.geometryOpacity;

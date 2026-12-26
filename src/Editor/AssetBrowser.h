@@ -7,6 +7,7 @@
 #include "Editor/MeshDragPayload.h"
 #include "Editor/MaterialDragPayload.h"
 #include "Editor/ThumbnailAdmission.h"
+#include "Editor/MissingAssetCleanupDialog.h"
 #include "Debug/EditorPhaseTiming.h"
 #include <filesystem>
 #include <map>
@@ -165,6 +166,12 @@ public:
     std::optional<std::filesystem::path> TakeDeletionRequest();
     void OnDeletionCompleted(const std::filesystem::path& path, const std::string& error);
 
+    // Assets in any folder follow-up F2: "Clean up missing assets..." (Asset Browser context menu) opens a confirmation listing
+    // Missing records and stray .meta files; the Editor runs the ticked ones (ProjectMissingAssetCleanup) after the press.
+    void DrawMissingCleanupDialog(bool protectedEdits);
+    std::optional<ProjectMissingAssetCleanup::Request> TakeMissingCleanupRequest();
+    void OnMissingCleanupCompleted(const std::string& message);
+
     // The Asset Browser's asset drag payload: a canonical reference of any asset type, which each drop target validates.
     struct MovePayload
     {
@@ -217,6 +224,8 @@ private:
     void DrawAssetMoveSource(const std::filesystem::path& path, const std::string& name, const AssetID& id, AssetType type);
     void DrawAssetMoveTarget(const std::filesystem::path& directory);
     std::optional<MoveRequest> m_moveRequest;
+    MissingAssetCleanupDialog m_cleanupDialog;
+    std::optional<ProjectMissingAssetCleanup::Request> m_cleanupRequest;
     class SceneMembershipPanel* m_sceneMembership = nullptr;
     std::filesystem::path m_moveSource;
 
@@ -402,12 +411,16 @@ private:
         bool sceneDocument = false;
         bool scriptDocument = false;
         bool script = false;
+        // The registered script's identity (a move drags it like other assets).
+        std::optional<AssetID> scriptID;
         bool materialExtension = false;
         bool registryFile = false;
         const AssetRecord* texture = nullptr;
         const AssetRecord* material = nullptr;
         const AssetRecord* mesh = nullptr;
         std::optional<AssetID> acousticMaterial;
+        // Matter MP0: a registered substance (opens in a substance tab).
+        std::optional<AssetRecord> substance;
     };
 
     void ClassifyEntry(Entry& entry, const ProjectContext* project) const;
@@ -458,6 +471,30 @@ private:
         const std::string& label);
     void Navigate(const std::filesystem::path& path);
     void DrawContents(const ProjectContext* project, const FileBackedDemoScene* activeScene);
+
+    // Assets in any folder (D4): registered assets whose file is gone, shown greyed in the folder they were last in. Rebuilt
+    // when the registry, the folder or the project changes.
+    struct MissingEntry
+    {
+        std::string name;
+        std::filesystem::path relativePath;
+        AssetType type = AssetType::Texture;
+    };
+    std::vector<MissingEntry> m_missingEntries;
+    std::uint64_t m_missingRevision = 0;
+    std::filesystem::path m_missingDirectory;
+    void DrawMissingEntries(const ProjectContext* project);
+
+    // Assets in any folder (stage D): a type filter for the folder view and the project search, and a search of every
+    // registered asset in the project (name or folder) whose results lead to the asset's folder with it selected.
+    int m_typeFilter = 0;
+    bool m_searchWholeProject = true;
+    std::vector<AssetRecord> m_searchResults;
+    std::uint64_t m_searchRevision = 0;
+    std::string m_searchKey;
+    bool PassesTypeFilter(const Entry& entry) const;
+    bool PassesTypeFilter(AssetType type) const;
+    void DrawProjectSearch(const ProjectContext& project);
     bool IsSceneEntry(const std::filesystem::path& path, const ProjectContext& project) const;
     bool IsActiveSceneEntry(const std::filesystem::path& path, const ProjectContext& project,
         const FileBackedDemoScene* activeScene) const;

@@ -66,11 +66,18 @@ struct MaterialAssetData
 
     bool preferARM = true;
 
-    // Engine extension: the texture coordinate transform (MaterialX calls it a texcoord transform; OpenPBR leaves texture
-    // mapping to the host). Every texture of the material is sampled at uv * uvTiling + uvOffset, in raster and in every
-    // traced path; parallax relief keeps its world height (the tangent frame follows the tiled UV). Tiling is positive.
-    std::array<float, 2> uvTiling = {1.0f, 1.0f};
-    std::array<float, 2> uvOffset = {0.0f, 0.0f};
+    // Legacy (UV tiling per object, decision U1, Josh 2026-12-24): materials no longer author a texture coordinate transform;
+    // meshes (per-slot defaults) and objects (per-slot overrides, SurfaceUVComponent) own tiling. A material saved before
+    // that may still carry "uvTiling"/"uvOffset": they are read here, still applied by the material's GPU row (uv * tiling +
+    // offset) so unmigrated content looks the same, kept on save until the Editor's migration moves them onto the objects'
+    // slots (SurfaceUV::MigrateLegacyMaterialTiling) and clears them. Nothing edits them. Tiling is positive.
+    std::array<float, 2> legacyUvTiling = {1.0f, 1.0f};
+    std::array<float, 2> legacyUvOffset = {0.0f, 0.0f};
+
+    bool HasLegacyUvTransform() const noexcept
+    {
+        return legacyUvTiling != std::array<float, 2>{1.0f, 1.0f} || legacyUvOffset != std::array<float, 2>{0.0f, 0.0f};
+    }
 
     // Opacity (masked materials): Opaque, or Masked where opacity (opacityTexture, or the base color texture's alpha
     // when none, times geometry_opacity) below opacityCutoff is a hole. twoSided renders both faces in raster (allowed

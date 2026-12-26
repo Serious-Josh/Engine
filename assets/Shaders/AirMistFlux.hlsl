@@ -70,7 +70,17 @@ cbuffer AirMistFluxConstants : register(b0)
     uint effectiveOffsetIndex;
     uint wallSourceIndex;
     uint substepPadding2;
+    // AIR humidity H2 (AirHumidity.hlsli): the humidity's current and outgoing buffers, transported with the mist by the same faces
+    // and caps (never dissipated); humidityEnabled 0: not read.
+    uint humidityCurrent0;
+    uint humidityCurrent1;
+    uint humidityOutgoing0;
+    uint humidityOutgoing1;
+    uint humidityEnabled;
+    uint3 humidityPadding;
 };
+
+#include "AirHumidity.hlsli"
 
 static const uint AirFluxGeometric = 0xFFFFFFFFu;
 
@@ -114,11 +124,25 @@ void StoreMist(uint index0, uint index1, uint slotIndex, uint piece, float4 valu
     mist.Store4(slotIndex * 16, asuint(value));
 }
 
-// What a pass gathers over a piece's faces: the outgoing volume (both passes) and, in the update pass, the mass flowing in.
+float2 LoadWater(uint index0, uint index1, uint slotIndex, uint piece)
+{
+    RWByteAddressBuffer humidity = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? index0 : index1)];
+    return AirHumidityUnpack(humidity.Load(slotIndex * 4));
+}
+
+void StoreWater(uint index0, uint index1, uint slotIndex, uint piece, float2 value)
+{
+    RWByteAddressBuffer humidity = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? index0 : index1)];
+    humidity.Store(slotIndex * 4, AirHumidityPack(value));
+}
+
+// What a pass gathers over a piece's faces: the outgoing volume (both passes) and, in the update pass, the mass flowing in (AIR
+// humidity H2: and the water flowing in).
 struct FluxSums
 {
     float outgoing;
     float4 incoming;
+    float2 incomingWater;
 };
 
 // One face's outward volume per step, F = dt cell^2 (a / 16) d (u_f - c) (see the file comment), added to `sums`; with `gather`, an
@@ -136,6 +160,11 @@ void AddFace(inout FluxSums sums, bool gather, uint area, float direction, float
     else if(gather && volume < 0.0 && neighbourSlot != ~0u)
     {
         sums.incoming += -volume * LoadMist(mistOutgoing0, mistOutgoing1, neighbourSlot, neighbourPiece);
+
+        if(humidityEnabled != 0)
+        {
+            sums.incomingWater += -volume * LoadWater(humidityOutgoing0, humidityOutgoing1, neighbourSlot, neighbourPiece);
+        }
     }
 }
 
@@ -146,6 +175,7 @@ FluxSums PieceFaces(int3 cell, uint piece, uint64_t mask, float3 velocity, float
     FluxSums sums;
     sums.outgoing = 0.0;
     sums.incoming = float4(0.0, 0.0, 0.0, 0.0);
+    sums.incomingWater = float2(0.0, 0.0);
 
     [unroll]
     for(uint axis = 0; axis < 3; ++axis)
@@ -405,6 +435,7 @@ void CSMistFluxOut(uint3 slot : SV_DispatchThreadID)
     {
         const uint64_t mask = piece == 0 ? pieces.piece0 : pieces.piece1;
         float4 outgoing = float4(0.0, 0.0, 0.0, 0.0);
+        float2 outgoingWater = float2(0.0, 0.0);
 
         if(mask != 0)
         {
@@ -413,9 +444,19 @@ void CSMistFluxOut(uint3 slot : SV_DispatchThreadID)
             const FluxSums sums = SlotPieceFaces(cell, slotIndex, piece, mask, false);
             const float share = sums.outgoing > volume ? volume / sums.outgoing : 1.0;
             outgoing = share * LoadMist(mistCurrent0, mistCurrent1, slotIndex, piece);
+
+            if(humidityEnabled != 0)
+            {
+                outgoingWater = share * LoadWater(humidityCurrent0, humidityCurrent1, slotIndex, piece);
+            }
         }
 
         StoreMist(mistOutgoing0, mistOutgoing1, slotIndex, piece, outgoing);
+
+        if(humidityEnabled != 0)
+        {
+            StoreWater(humidityOutgoing0, humidityOutgoing1, slotIndex, piece, outgoingWater);
+        }
     }
 }
 
@@ -441,6 +482,7 @@ void CSMistFluxUpdate(uint3 slot : SV_DispatchThreadID)
     {
         const uint64_t mask = piece == 0 ? pieces.piece0 : pieces.piece1;
         float4 updated = float4(0.0, 0.0, 0.0, 0.0);
+        float2 updatedWater = float2(0.0, 0.0);
 
         if(mask != 0 && effectiveOffsetIndex != AirFluxGeometric)
         {
@@ -454,6 +496,14 @@ void CSMistFluxUpdate(uint3 slot : SV_DispatchThreadID)
             const float4 outgoing = LoadMist(mistOutgoing0, mistOutgoing1, slotIndex, piece);
             const float4 retained = capped ? float4(0.0, 0.0, 0.0, 0.0) : own * start - outgoing * sums.outgoing;
             updated = end > 0.0 ? (retained + sums.incoming) / end * dissipation : float4(0.0, 0.0, 0.0, 0.0);
+
+            if(humidityEnabled != 0)
+            {
+                const float2 ownWater = LoadWater(humidityCurrent0, humidityCurrent1, slotIndex, piece);
+                const float2 outgoingWater = LoadWater(humidityOutgoing0, humidityOutgoing1, slotIndex, piece);
+                const float2 retainedWater = capped ? float2(0.0, 0.0) : ownWater * start - outgoingWater * sums.outgoing;
+                updatedWater = end > 0.0 ? (retainedWater + sums.incomingWater) / end : float2(0.0, 0.0);
+            }
         }
         else if(mask != 0)
         {
@@ -467,8 +517,21 @@ void CSMistFluxUpdate(uint3 slot : SV_DispatchThreadID)
             const float4 outgoing = LoadMist(mistOutgoing0, mistOutgoing1, slotIndex, piece);
             const float4 retained = capped ? float4(0.0, 0.0, 0.0, 0.0) : own - outgoing * (sums.outgoing / volume);
             updated = (retained + sums.incoming / volume) * dissipation;
+
+            if(humidityEnabled != 0)
+            {
+                const float2 ownWater = LoadWater(humidityCurrent0, humidityCurrent1, slotIndex, piece);
+                const float2 outgoingWater = LoadWater(humidityOutgoing0, humidityOutgoing1, slotIndex, piece);
+                const float2 retainedWater = capped ? float2(0.0, 0.0) : ownWater - outgoingWater * (sums.outgoing / volume);
+                updatedWater = retainedWater + sums.incomingWater / volume;
+            }
         }
 
         StoreMist(mistCurrent0, mistCurrent1, slotIndex, piece, updated);
+
+        if(humidityEnabled != 0)
+        {
+            StoreWater(humidityCurrent0, humidityCurrent1, slotIndex, piece, updatedWater);
+        }
     }
 }

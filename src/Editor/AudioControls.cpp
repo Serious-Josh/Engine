@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "DemoContent/FileBackedDemoScene.h"
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -26,7 +27,7 @@ namespace
     void StatusText(const std::string& text, const ImVec4* color = nullptr)
     {
         ImGui::PushStyleColor(ImGuiCol_Text, color ? *color : ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
-        ImGui::TextWrapped("%s", text.c_str());
+        InspectorLayout::TextLine("%s", text.c_str());
         ImGui::PopStyleColor();
     }
 
@@ -177,7 +178,7 @@ bool Editor::DrawAudioComponentMenu(IDemoScene& scene, const SceneObjectMetadata
     const char* popup = kind == AudioComponentKind::Source ? "AudioSourceManagement" : "AudioListenerManagement";
     ImGui::BeginDisabled(blocked);
 
-    if(ImGui::SmallButton("..."))
+    if(InspectorLayout::SmallButton("..."))
     {
         m_audioManagementKind = kind;
         m_audioManagementPopup = ComponentPopupTarget{*m_historySession, selection, m_historyEpoch, ImGui::GetID(popup)};
@@ -232,17 +233,17 @@ void Editor::DrawAudioEventPicker(IDemoScene& scene, const SceneObjectMetadata& 
     const SceneObjectDocument& object)
 {
     const AudioSourceComponent& source = *object.audioSource;
-    ImGui::TextUnformatted("Select FMOD event");
+    InspectorLayout::TextUnformatted("Select FMOD event");
     ImGui::SameLine();
 
-    if(ImGui::Button("Close"))
+    if(InspectorLayout::Button("Close"))
     {
         ImGui::CloseCurrentPopup();
         return;
     }
 
     ImGui::SetNextItemWidth(-1.0f);
-    ImGui::InputTextWithHint("##AudioEventSearch", "Search events...", m_audioEventSearch.data(), m_audioEventSearch.size());
+    InspectorLayout::InputTextWithHint("##AudioEventSearch", "Search events...", m_audioEventSearch.data(), m_audioEventSearch.size());
     const std::string query = Lowercase(m_audioEventSearch.data());
     std::optional<AudioSourceComponent> chosen;
 
@@ -316,7 +317,7 @@ void Editor::DrawAudioSourceControls(IDemoScene& scene, const SceneObjectMetadat
 {
     ImGui::PushID("AudioSource");
     ImGui::Separator();
-    ImGui::TextUnformatted("Audio Source");
+    InspectorLayout::TextUnformatted("Audio Source");
     ImGui::SameLine();
 
     if(DrawAudioComponentMenu(scene, selection, AudioComponentKind::Source, blocked))
@@ -332,7 +333,7 @@ void Editor::DrawAudioSourceControls(IDemoScene& scene, const SceneObjectMetadat
     const AudioSourceComponent source = *object.audioSource;
     bool enabled = source.enabled;
 
-    if(ImGui::Checkbox("Enabled", &enabled) && !blocked)
+    if(InspectorLayout::Checkbox("Enabled", &enabled) && !blocked)
     {
         auto after = before;
         after.source->enabled = enabled;
@@ -344,7 +345,7 @@ void Editor::DrawAudioSourceControls(IDemoScene& scene, const SceneObjectMetadat
     const float buttonWidth = ImGui::GetFrameHeight() * 1.5f;
     ImGui::SetNextItemWidth((std::max)(1.0f, ImGui::CalcItemWidth() - buttonWidth - ImGui::GetStyle().ItemInnerSpacing.x));
     std::string fieldText = description.text;
-    ImGui::InputText("##AudioEvent", fieldText.data(), fieldText.size() + 1, ImGuiInputTextFlags_ReadOnly);
+    InspectorLayout::InputText("##AudioEvent", fieldText.data(), fieldText.size() + 1, ImGuiInputTextFlags_ReadOnly);
 
     // The field is narrow in small layouts: the tooltip shows the whole name and the stored GUID.
     if(!source.eventGuid.empty() && ImGui::IsItemHovered())
@@ -354,14 +355,14 @@ void Editor::DrawAudioSourceControls(IDemoScene& scene, const SceneObjectMetadat
 
     ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
 
-    if(ImGui::Button("...##AudioEventPicker", ImVec2(buttonWidth, 0.0f)))
+    if(InspectorLayout::Button("...##AudioEventPicker", ImVec2(buttonWidth, 0.0f)))
     {
         m_audioEventSearch.fill(0);
         ImGui::OpenPopup("AudioEventPicker");
     }
 
     ImGui::SameLine(0.0f, ImGui::GetStyle().ItemInnerSpacing.x);
-    ImGui::TextUnformatted("Event");
+    InspectorLayout::TextUnformatted("Event");
     ImGui::SetNextWindowSize(ImVec2(380.0f, 320.0f), ImGuiCond_Appearing);
 
     if(ImGui::BeginPopup("AudioEventPicker"))
@@ -380,7 +381,7 @@ void Editor::DrawAudioSourceControls(IDemoScene& scene, const SceneObjectMetadat
 
     bool autoplay = source.autoplay;
 
-    if(ImGui::Checkbox("Autoplay", &autoplay) && !blocked)
+    if(InspectorLayout::Checkbox("Autoplay", &autoplay) && !blocked)
     {
         auto after = before;
         after.source->autoplay = autoplay;
@@ -389,7 +390,7 @@ void Editor::DrawAudioSourceControls(IDemoScene& scene, const SceneObjectMetadat
 
     bool sourceCentric = source.sourceCentricReflections;
 
-    if(ImGui::Checkbox("Source-Centric Reflections", &sourceCentric) && !blocked)
+    if(InspectorLayout::Checkbox("Source-Centric Reflections", &sourceCentric) && !blocked)
     {
         auto after = before;
         after.source->sourceCentricReflections = sourceCentric;
@@ -398,7 +399,7 @@ void Editor::DrawAudioSourceControls(IDemoScene& scene, const SceneObjectMetadat
 
     bool sourceBaked = source.bakedReflections;
 
-    if(ImGui::Checkbox("Baked Reflections", &sourceBaked) && !blocked)
+    if(InspectorLayout::Checkbox("Baked Reflections", &sourceBaked) && !blocked)
     {
         auto after = before;
         after.source->bakedReflections = sourceBaked;
@@ -407,7 +408,7 @@ void Editor::DrawAudioSourceControls(IDemoScene& scene, const SceneObjectMetadat
 
     bool pathing = source.pathing;
 
-    if(ImGui::Checkbox("Pathing", &pathing) && !blocked)
+    if(InspectorLayout::Checkbox("Pathing", &pathing) && !blocked)
     {
         auto after = before;
         after.source->pathing = pathing;
@@ -458,7 +459,7 @@ void Editor::DrawAudioListenerControls(IDemoScene& scene, const SceneObjectMetad
 {
     ImGui::PushID("AudioListener");
     ImGui::Separator();
-    ImGui::TextUnformatted("Audio Listener");
+    InspectorLayout::TextUnformatted("Audio Listener");
     ImGui::SameLine();
 
     if(DrawAudioComponentMenu(scene, selection, AudioComponentKind::Listener, blocked))
@@ -472,7 +473,7 @@ void Editor::DrawAudioListenerControls(IDemoScene& scene, const SceneObjectMetad
     const AudioComponentState before{object.audioSource, object.audioListener};
     bool enabled = object.audioListener->enabled;
 
-    if(ImGui::Checkbox("Enabled", &enabled) && !blocked)
+    if(InspectorLayout::Checkbox("Enabled", &enabled) && !blocked)
     {
         auto after = before;
         after.listener->enabled = enabled;
@@ -481,7 +482,7 @@ void Editor::DrawAudioListenerControls(IDemoScene& scene, const SceneObjectMetad
 
     bool baked = object.audioListener->bakedReflections;
 
-    if(ImGui::Checkbox("Baked Reflections", &baked) && !blocked)
+    if(InspectorLayout::Checkbox("Baked Reflections", &baked) && !blocked)
     {
         auto after = before;
         after.listener->bakedReflections = baked;
@@ -582,7 +583,7 @@ void Editor::DrawObjectAudioControls(IDemoScene& scene)
     {
         if(!m_audioEditStatus.empty())
         {
-            ImGui::TextWrapped("%s", m_audioEditStatus.c_str());
+            InspectorLayout::TextLine("%s", m_audioEditStatus.c_str());
         }
 
         return;
@@ -604,7 +605,7 @@ void Editor::DrawObjectAudioControls(IDemoScene& scene)
 
     if(!m_audioEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_audioEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_audioEditStatus.c_str());
     }
 
     ImGui::PopID();

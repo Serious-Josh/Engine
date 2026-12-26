@@ -20,6 +20,11 @@ struct AirEnvironmentSettings
     float ambientTemperature = 293.15f;
     // Seconds: the exponential time constant of ΔT's return to the ambient (ΔT x exp(-t / time)); 0: no relaxation.
     float relaxationTime = 30.0f;
+    // AIR humidity H2 (decision HD6 a): the air carries water vapour and liquid water wherever its mist is on (AirField humidity field),
+    // unless turned off here. The ambient relative humidity (0 to 1) is used while the scene's weather is not simulated (the weather's
+    // own humidity wins otherwise); inside the AIR window it is capped at 0.99.
+    bool humidity = true;
+    float relativeHumidity = 0.6f;
 
     bool operator==(const AirEnvironmentSettings&) const = default;
 };
@@ -47,6 +52,11 @@ inline bool ValidateAirEnvironmentSettings(const AirEnvironmentSettings& setting
         settings.relaxationTime > AirEnvironmentSettings::MaximumRelaxationTime)
     {
         return fail("Thermal relaxation time must be finite, from 0 (off) to 3600 s.");
+    }
+
+    if(!std::isfinite(settings.relativeHumidity) || settings.relativeHumidity < 0.0f || settings.relativeHumidity > 1.0f)
+    {
+        return fail("Relative humidity must be finite, from 0 to 1.");
     }
 
     return true;

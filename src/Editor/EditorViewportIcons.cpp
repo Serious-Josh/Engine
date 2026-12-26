@@ -3,6 +3,7 @@
 #include "Scene/Scene.h"
 #include "Scene/SceneEcsComponents.h"
 #include "Scene/SceneEcsShadow.h"
+#include "Scene/Matter/MatterComponents.h"
 #include "Ecs/Registry.h"
 #include "imgui_internal.h"
 #include "ImGuizmo.h"
@@ -42,7 +43,7 @@ void Editor::BuildViewportIcons(const IDemoScene& demoScene, const EditorIcons& 
 
     if(!owner || !owner->m_runtime || !owner->m_runtime->GetFileScene().HasDocument() ||
         m_viewportImage.size.x <= 0 || m_viewportImage.size.y <= 0 ||
-        (!m_showCameraIcons && !m_showLightIcons && !m_showAudioIcons))
+        (!m_showCameraIcons && !m_showLightIcons && !m_showAudioIcons && !m_showMatterIcons))
     {
         return;
     }
@@ -76,7 +77,7 @@ void Editor::BuildViewportIcons(const IDemoScene& demoScene, const EditorIcons& 
     const SceneEcsShadow* iconShadow = owner->m_runtime->GetEcsShadow();
     const ViewportIconSourceKey sourceKey{scene.GetIdentity(), owner->GetRuntimeIdentity(), scene.GetStructureRevision(),
         fileScene.GetEditRevision(), iconShadow ? iconShadow->Generation() : 0, iconShadow ? iconShadow->AuthoredCount() : 0,
-        m_showCameraIcons, m_showLightIcons, m_showAudioIcons};
+        m_showCameraIcons, m_showLightIcons, m_showAudioIcons, m_showMatterIcons};
 
     // ECS phase 6 (6c): the key differs only by one in-place structural edit from it (same scene, runtime and toggles): its
     // removed slots' sources leave and an added object's source joins at the end (the document's new last object). An edit
@@ -163,12 +164,14 @@ void Editor::BuildViewportIcons(const IDemoScene& demoScene, const EditorIcons& 
                 const bool showCamera = object.camera && m_showCameraIcons;
                 const bool showLight = object.light && m_showLightIcons;
                 const bool showSource = object.audioSource && m_showAudioIcons;
+                const bool showMatter = object.matterEmitter && m_showMatterIcons;
 
-                if(showCamera || showLight || showSource)
+                if(showCamera || showLight || showSource || showMatter)
                 {
                     ViewportIconSource source;
                     source.objectIndex = slot;
                     source.audioSource = showSource;
+                    source.matterEmitter = showMatter;
 
                     if(showCamera || showLight)
                     {
@@ -242,8 +245,9 @@ void Editor::BuildViewportIcons(const IDemoScene& demoScene, const EditorIcons& 
             const bool showLight = light && m_showLightIcons;
             const bool showSource = audioSource && m_showAudioIcons;
             const bool showListener = audioListener && m_showAudioIcons;
+            const bool showMatter = m_showMatterIcons && registry->TryGet<MatterEmitterComponent>(entity) != nullptr;
 
-            if(!showCamera && !showLight && !showSource && !showListener)
+            if(!showCamera && !showLight && !showSource && !showListener && !showMatter)
             {
                 continue;
             }
@@ -252,6 +256,7 @@ void Editor::BuildViewportIcons(const IDemoScene& demoScene, const EditorIcons& 
             source.objectIndex = registry->Get<SceneEcs::RenderSlot>(entity).slot;
             source.orderKey = registry->Get<SceneEcs::DocumentOrder>(entity).key;
             source.audioSource = showSource;
+            source.matterEmitter = showMatter;
             source.audioListener = showListener;
             source.activeListener = active;
 
@@ -286,8 +291,9 @@ void Editor::BuildViewportIcons(const IDemoScene& demoScene, const EditorIcons& 
             const bool showLight = object.light && m_showLightIcons;
             const bool showSource = object.audioSource && m_showAudioIcons;
             const bool showListener = object.audioListener && m_showAudioIcons;
+            const bool showMatter = object.matterEmitter && m_showMatterIcons;
 
-            if(!showCamera && !showLight && !showSource && !showListener)
+            if(!showCamera && !showLight && !showSource && !showListener && !showMatter)
             {
                 continue;
             }
@@ -304,6 +310,7 @@ void Editor::BuildViewportIcons(const IDemoScene& demoScene, const EditorIcons& 
             source.audioSource = showSource;
             source.audioListener = showListener;
             source.activeListener = &object == activeListener;
+            source.matterEmitter = showMatter;
 
             if(showCamera || showLight)
             {
@@ -362,6 +369,11 @@ void Editor::BuildViewportIcons(const IDemoScene& demoScene, const EditorIcons& 
         if(source.audioSource)
         {
             addIcon(EditorIcon::AudioSource);
+        }
+
+        if(source.matterEmitter)
+        {
+            addIcon(EditorIcon::MatterEmitter);
         }
 
         if(source.audioListener && addIcon(EditorIcon::AudioListener))
@@ -504,6 +516,7 @@ void Editor::DrawViewportTools(IDemoScene& scene, const EditorIcons& icons, bool
         const Matrix4 viewProjection = camera.GetProjectionMatrix() * camera.GetViewMatrix();
         DrawProbeVolumeOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
         DrawDecalOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
+        DrawMatterOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
         DrawAccumulationBrushOverlay(*draw, viewProjection, m_viewportImage.position, m_viewportImage.size);
         DrawDecalBudgetReadout(scene, *draw, m_viewportImage.position);
         DrawThreadsOverlay(scene, *draw, viewProjection, m_viewportImage.position, m_viewportImage.size);

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "assets/MaterialAssetData.h"
+#include "assets/SubstanceAsset.h"
 #include "Renderer/Preview/MaterialPreviewRequest.h"
 
 #include <cstdint>
@@ -24,6 +25,29 @@ inline const char* AssetPreviewLightingName(AssetPreviewLighting lighting)
     return lighting == AssetPreviewLighting::ProjectSky ? "Project sky" :
         lighting == AssetPreviewLighting::LevelEnvironment ? "Level environment" : "Studio";
 }
+
+// Matter MP3b (Josh's feedback #1, #2): a Substance tab's studio view. One emitter of the working substance, 2 m above the ground and
+// pointing down, in a Matter Volume over the studio floor, drawn by the Matter renderer; the tab's Preview controls set the emitter.
+struct SubstancePreviewRequest
+{
+    // The working copy (every edit shows before any save).
+    SubstanceData substance;
+    // Particles a second, the radius range (m), the launch speed range (m/s) and the cone's half angle (degrees).
+    float rate = 200.0f;
+    float radiusMinimum = 0.001f;
+    float radiusMaximum = 0.002f;
+    float speedMinimum = 0.5f;
+    float speedMaximum = 1.5f;
+    float spreadDegrees = 15.0f;
+    // MP3c: a steady sideways wind (m/s, across the view), so drag differences (shape, drag factor, density) show as drift.
+    float crosswind = 1.0f;
+    // The spawn temperature and the air's (K).
+    float spawnTemperature = 293.15f;
+    float airTemperature = 293.15f;
+    // Paused: the particles hold still (drawn as they are). A new serial clears them and starts again.
+    bool paused = false;
+    std::uint32_t restartSerial = 0;
+};
 
 // Asset editor stage 2 (build/asseteditors/stage2/DESIGN.md section 3): what the front asset tab's Full view shows. The Editor
 // builds it each frame while a tab in Full is in front; the Engine's AssetPreviewStage renders it with the full renderer in the
@@ -60,6 +84,8 @@ struct AssetPreviewStageRequest
     // Mesh tabs: each slot's default material as placement uses it (Engine::GetMeshDefaultMaterials: registered materials,
     // current source stamp); filled by the Engine.
     std::map<std::string, std::string> slotDefaults;
+    // Matter MP3b: Substance tabs (the scene is the studio floor and the emitter; no asset mesh).
+    std::optional<SubstancePreviewRequest> substance;
 };
 
 // What a Full image shows: a tab draws it only while it matches the tab, so a tab or shape switch never shows the previous
@@ -70,11 +96,14 @@ struct AssetPreviewStageSubject
     MaterialPreviewShape shape = MaterialPreviewShape::Sphere;
     std::string meshReference;
     bool ground = true;
+    // Matter MP3b: a Substance tab's view (its restarts show at once: the particles are cleared).
+    bool substance = false;
 
     static AssetPreviewStageSubject Of(const AssetPreviewStageRequest& request)
     {
         return {request.assetReference, request.view.shape,
-            request.view.shape == MaterialPreviewShape::Mesh ? request.view.meshReference : std::string(), request.view.ground};
+            request.view.shape == MaterialPreviewShape::Mesh ? request.view.meshReference : std::string(), request.view.ground,
+            request.substance.has_value()};
     }
 
     bool operator==(const AssetPreviewStageSubject&) const = default;

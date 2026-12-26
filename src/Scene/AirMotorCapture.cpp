@@ -364,6 +364,34 @@ void FileSceneRuntime::CaptureMistEmitters(std::vector<MistEmitterInstance>& emi
 
         emitter.color = component.color;
         emitter.temperature = component.temperature;
+
+        // AIR humidity H2 (decision HD5 a): a substance's emitter. Water emits vapour or droplets (its rates in water: a Legacy rate in
+        // g/s spread over the shape's volume); any other substance emits mist in its own color. A substance not resolved yet (or
+        // unusable) emits the component's mist as before.
+        if(!component.substance.empty())
+        {
+            if(const auto kind = m_mistSubstanceKinds.find(component.substance); kind != m_mistSubstanceKinds.end())
+            {
+                if(kind->second.water)
+                {
+                    emitter.target = component.water == MistEmitterWater::Liquid ? MistEmitterTarget::Liquid : MistEmitterTarget::Vapor;
+
+                    if(component.mode == MistEmitterMode::Legacy)
+                    {
+                        const double volume = component.shape == MistEmitterShape::Sphere ?
+                            4.18879020478639 * double(component.radius) * component.radius * component.radius :
+                            8.0 * double(component.halfExtents.x) * component.halfExtents.y * component.halfExtents.z;
+                        emitter.densityRate = volume > 0.0 ? static_cast<float>(double(component.rate) / volume) : 0.0f;
+                    }
+                }
+                else
+                {
+                    emitter.color = Vector3{kind->second.color[0], kind->second.color[1], kind->second.color[2]};
+                    emitter.colorWorking = true;
+                }
+            }
+        }
+
         emitter.tag = MistEmitterTag(source.id);
         emitters.push_back(emitter);
     }
@@ -744,3 +772,14 @@ bool FileSceneRuntime::CaptureEditorAirMotorWireframes(const Renderer& renderer,
     overlay.airMotorWireframes.insert(overlay.airMotorWireframes.end(), selectedWireframes.begin(), selectedWireframes.end());
     return true;
 }
+
+// Matter MP0 (SceneMatterCapture.cpp): the capture templates for the Matter components.
+template void FileSceneRuntime::CollectSources<MatterVolumeComponent>(const std::optional<MatterVolumeComponent> SceneObjectDocument::*,
+    std::vector<ComponentSource<MatterVolumeComponent>>&) const;
+template void FileSceneRuntime::CollectSources<MatterEmitterComponent>(const std::optional<MatterEmitterComponent> SceneObjectDocument::*,
+    std::vector<ComponentSource<MatterEmitterComponent>>&) const;
+template void FileSceneRuntime::DropInactiveLevels<MatterVolumeComponent>(std::vector<ComponentSource<MatterVolumeComponent>>&) const;
+template void FileSceneRuntime::DropInactiveLevels<MatterEmitterComponent>(std::vector<ComponentSource<MatterEmitterComponent>>&) const;
+// Matter MP4.
+template void FileSceneRuntime::CollectSources<MatterSurfaceComponent>(const std::optional<MatterSurfaceComponent> SceneObjectDocument::*,
+    std::vector<ComponentSource<MatterSurfaceComponent>>&) const;

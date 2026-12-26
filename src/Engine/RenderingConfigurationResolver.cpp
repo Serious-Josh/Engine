@@ -195,6 +195,7 @@ RenderingConfiguration ResolveRenderingConfiguration(const RenderingSettings& se
         settings.wind.movement == ProjectWindMovement::All;
     configuration.windPromotedPlants = settings.wind.promotedPlants;
     configuration.windPromotionThousands = settings.wind.promotionThousands;
+    configuration.matterPoolCapacity = settings.matter.poolCapacity;
     configuration.meshLevels = diagnostics.meshLevels;
     configuration.meshLevelColors = diagnostics.meshLevelColors;
     configuration.triangleDensity = diagnostics.triangleDensity;

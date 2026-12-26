@@ -2,6 +2,7 @@
 // AssetEditorTabs draws the strip; MaterialDetailsPanel is one material's editing session; this file opens, closes,
 // restores and draws the tabs, and runs every session's per-frame work.
 #include "Editor.h"
+#include "Editor/SubstanceEditorPanel.h"
 
 #include "MeshDetailsPanel.h"
 #include "DemoContent/DemoSceneManager.h"
@@ -30,7 +31,7 @@ namespace
 
     const char* TabTypeName(AssetEditorTabKind kind)
     {
-        return kind == AssetEditorTabKind::Material ? "material" : "mesh";
+        return kind == AssetEditorTabKind::Material ? "material" : kind == AssetEditorTabKind::Substance ? "substance" : "mesh";
     }
 
     void BeginFixedPanel(const char* name, const EditorWorkspaceRect& rectangle, ImGuiWindowFlags extraFlags)
@@ -95,6 +96,16 @@ std::optional<AssetPreviewStageRequest> Editor::GetAssetPreviewStageRequest()
         request.draft = tab->material->GetWorkingMaterial();
         request.savedBytes = tab->material->GetSavedBytes();
     }
+    else if(tab->substance)
+    {
+        // Matter MP3b: the working substance and the Preview section's emitter.
+        if(!tab->substance->IsLoaded())
+        {
+            return std::nullopt;
+        }
+
+        request.substance = tab->substance->GetPreviewRequest();
+    }
     else if(!tab->mesh)
     {
         return std::nullopt;
@@ -112,7 +123,8 @@ bool Editor::HasUnsavedAssetEdits() const
 
     return std::any_of(m_assetTabs.GetTabs().begin(), m_assetTabs.GetTabs().end(), [](const auto& tab)
     {
-        return (tab->material && tab->material->HasUnsavedChanges()) || (tab->mesh && tab->mesh->HasUnsavedChanges());
+        return (tab->material && tab->material->HasUnsavedChanges()) || (tab->mesh && tab->mesh->HasUnsavedChanges()) ||
+            (tab->substance && tab->substance->HasUnsavedChanges());
     });
 }
 
@@ -158,14 +170,14 @@ std::shared_ptr<MaterialDetailsPanel> Editor::FindMaterialSession(const std::fil
 bool Editor::OpenAssetTab(const AssetRecord& record, const ProjectPaths& paths, const ProjectAssetRegistry& registry,
     bool showImport, std::string& error)
 {
-    if(record.type != AssetType::Material && record.type != AssetType::Mesh)
+    if(record.type != AssetType::Material && record.type != AssetType::Mesh && record.type != AssetType::Substance)
     {
-        error = "Only materials and meshes open in asset tabs.";
+        error = "Only materials, meshes and substances open in asset tabs.";
         return false;
     }
 
     const AssetEditorTabKind kind = record.type == AssetType::Material ? AssetEditorTabKind::Material :
-        AssetEditorTabKind::Mesh;
+        record.type == AssetType::Substance ? AssetEditorTabKind::Substance : AssetEditorTabKind::Mesh;
     const int existing = m_assetTabs.Find(kind, paths.GetRoot(), record.id);
 
     if(existing >= 0)
@@ -204,6 +216,18 @@ bool Editor::OpenAssetTab(const AssetRecord& record, const ProjectPaths& paths, 
 
         session->AddTabReference();
         tab->material = std::move(session);
+    }
+    else if(kind == AssetEditorTabKind::Substance)
+    {
+        tab->substance = std::make_unique<SubstanceEditorPanel>();
+
+        if(!tab->substance->Load(record, paths, error))
+        {
+            return false;
+        }
+
+        // Matter MP3b: the studio view (always Full: the particles need the engine's renderer).
+        tab->viewport.MakeInteractiveSubstance();
     }
     else
     {
@@ -250,6 +274,14 @@ void Editor::RequestCloseAssetTab(int index)
     // The Inspector keeps a session it shares: closing the tab then loses nothing.
     const bool inspectorKeeps = tab.material && m_inspectorPanel.GetMaterialSession() == tab.material;
 
+    if(tab.substance && tab.substance->HasUnsavedChanges())
+    {
+        // Matter MP0: a substance tab closes once its changes are saved or reverted.
+        m_assetTabs.Activate(index);
+        ReportLifecycleMessage("Save or revert " + tab.name + " before closing its tab.");
+        return;
+    }
+
     if(tab.material && tab.material->HasUnsavedChanges() && !inspectorKeeps)
     {
         m_leaveSession = tab.material;
@@ -280,6 +312,44 @@ void Editor::CloseAssetTab(const AssetEditorTab* tab)
         m_assetTabs.Remove(static_cast<int>(index));
         return;
     }
+}
+
+void Editor::SaveFrontmost(IDemoScene& demoScene)
+{
+    if(m_assetTabs.IsLevelActive())
+    {
+        if(dynamic_cast<const FileBackedDemoScene*>(&demoScene))
+        {
+            QueueFileRequest(FileRequest{FileRequestType::Save, {}});
+        }
+
+        return;
+    }
+
+    AssetEditorTab* tab = m_assetTabs.GetActiveTab();
+
+    if(!tab)
+    {
+        return;
+    }
+
+    if(tab->substance)
+    {
+        if(tab->substance->HasUnsavedChanges())
+        {
+            tab->substance->Save();
+        }
+    }
+    else if(tab->material)
+    {
+        if(tab->material->IsLoaded() && tab->material->HasUnsavedChanges())
+        {
+            tab->material->RequestSaveNow();
+        }
+    }
+
+    // A mesh tab saves its slot defaults and Wind/LOD edits as they are made; an Import draft still needs Apply and
+    // Reimport, which Ctrl+S does not start.
 }
 
 void Editor::HandleAssetTabInput()
@@ -324,7 +394,8 @@ void Editor::DrawAssetEditorTabStrip(const DemoSceneManager& sceneManager)
     for(const auto& tab : m_assetTabs.GetTabs())
     {
         tab->unsaved = (tab->material && tab->material->HasUnsavedChanges()) ||
-            (tab->mesh && (tab->mesh->HasUnsavedChanges() || tab->mesh->HasPendingDraft()));
+            (tab->mesh && (tab->mesh->HasUnsavedChanges() || tab->mesh->HasPendingDraft())) ||
+            (tab->substance && tab->substance->HasUnsavedChanges());
     }
 
     const std::string_view sceneName = sceneManager.GetActiveSceneName();
@@ -386,7 +457,8 @@ void Editor::UpdateAssetEditorTabs(const ProjectPaths& paths, const ProjectAsset
     {
         AssetEditorTab& tab = *m_assetTabs.GetTabs()[index];
         const AssetRecord* record = registry.Find(tab.id);
-        const AssetType expected = tab.kind == AssetEditorTabKind::Material ? AssetType::Material : AssetType::Mesh;
+        const AssetType expected = tab.kind == AssetEditorTabKind::Material ? AssetType::Material :
+            tab.kind == AssetEditorTabKind::Substance ? AssetType::Substance : AssetType::Mesh;
 
         if(!record || record->type != expected)
         {
@@ -407,7 +479,30 @@ void Editor::UpdateAssetEditorTabs(const ProjectPaths& paths, const ProjectAsset
             tab.mesh->UpdateRecord(*record);
         }
 
+        if(tab.substance)
+        {
+            tab.substance->UpdateRecord(*record, paths);
+        }
+
         ++index;
+    }
+
+    // Assets in any folder: material sessions outside tabs (the Inspector's) follow a material moved or renamed outside the
+    // Editor too; a missing material keeps its last path.
+    for(const auto& session : m_materialSessions)
+    {
+        if(!session || !session->GetRecord())
+        {
+            continue;
+        }
+
+        const AssetRecord& opened = *session->GetRecord();
+        const AssetRecord* record = registry.Find(opened.id);
+
+        if(record && record->type == AssetType::Material && record->relativePath != opened.relativePath)
+        {
+            session->UpdateRecordPath(record->relativePath);
+        }
     }
 
     if(auto request = m_assetBrowser.TakeAssetTabRequest())
@@ -470,6 +565,35 @@ std::optional<MeshDefaultMaterialsRequest> Editor::TakeMeshDefaultMaterialsReque
     return std::nullopt;
 }
 
+std::optional<MeshDefaultUVTransformsRequest> Editor::TakeMeshDefaultUVTransformsRequest()
+{
+    for(const auto& tab : m_assetTabs.GetTabs())
+    {
+        if(!tab->mesh)
+        {
+            continue;
+        }
+
+        if(auto defaults = tab->mesh->TakeDefaultUVTransformsRequest())
+        {
+            return MeshDefaultUVTransformsRequest{tab->projectRoot, tab->id, std::move(*defaults)};
+        }
+    }
+
+    return std::nullopt;
+}
+
+void Editor::OnMeshDefaultUVTransformsCompleted(const AssetID& mesh, const std::string& error)
+{
+    for(const auto& tab : m_assetTabs.GetTabs())
+    {
+        if(tab->mesh && tab->id == mesh)
+        {
+            tab->mesh->OnDefaultUVTransformsCompleted(error);
+        }
+    }
+}
+
 void Editor::OnMeshDefaultMaterialsCompleted(const AssetID& mesh, const std::string& error)
 {
     for(const auto& tab : m_assetTabs.GetTabs())
@@ -500,7 +624,8 @@ void Editor::RestoreAssetTabs(const ProjectPaths& paths, const ProjectAssetRegis
     {
         const auto id = AssetID::ParseReference(entry.asset);
         const AssetRecord* record = id ? registry.Find(*id) : nullptr;
-        const AssetType expected = entry.type == "mesh" ? AssetType::Mesh : AssetType::Material;
+        const AssetType expected = entry.type == "mesh" ? AssetType::Mesh : entry.type == "substance" ? AssetType::Substance :
+            AssetType::Material;
         std::string error;
 
         if(!record || record->type != expected || !OpenAssetTab(*record, paths, registry, false, error))
@@ -714,6 +839,14 @@ void Editor::DrawActiveAssetTab(const ProjectPaths& paths, const ProjectAssetReg
 
         context.fullView = &fullView;
 
+        // Matter MP3b: a substance tab shows its studio view, with the sprite swatch in the corner.
+        if(tab->substance)
+        {
+            context.substanceTab = true;
+            SubstanceEditorPanel* panel = tab->substance.get();
+            context.drawCorner = [panel](const ImVec2& corner) { panel->DrawSwatch(corner); };
+        }
+
         if(tab->material)
         {
             const auto summary = tab->material->Summarize();
@@ -755,6 +888,13 @@ void Editor::DrawActiveAssetTab(const ProjectPaths& paths, const ProjectAssetReg
             {
                 ImGui::TextWrapped("%s", tab->material->GetStatus().c_str());
             }
+        }
+        else if(tab->substance)
+        {
+            // The Details window itself never scrolls (like the material and mesh panels, which scroll their own child).
+            ImGui::BeginChild("##SubstanceDetails", ImVec2(0.0f, 0.0f), false);
+            tab->substance->Draw(registry);
+            ImGui::EndChild();
         }
         else if(tab->mesh)
         {

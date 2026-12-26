@@ -468,7 +468,7 @@ namespace
         ValidateFloat(material.heightScale, "heightScale");
         ValidateFloat(material.heightBias, "heightBias");
 
-        for(const float tiling : material.uvTiling)
+        for(const float tiling : material.legacyUvTiling)
         {
             ValidateFloat(tiling, "uvTiling");
 
@@ -479,7 +479,7 @@ namespace
             }
         }
 
-        for(const float offset : material.uvOffset)
+        for(const float offset : material.legacyUvOffset)
         {
             ValidateFloat(offset, "uvOffset");
         }
@@ -1242,12 +1242,12 @@ namespace
         // Engine extension, added after schema 2 shipped: absent means the identity.
         if(document.contains("uvTiling"))
         {
-            staged.uvTiling = ReadFloat2(document, "uvTiling");
+            staged.legacyUvTiling = ReadFloat2(document, "uvTiling");
         }
 
         if(document.contains("uvOffset"))
         {
-            staged.uvOffset = ReadFloat2(document, "uvOffset");
+            staged.legacyUvOffset = ReadFloat2(document, "uvOffset");
         }
 
         // Close-range displacement (2026-12-10): absent means the defaults. Out-of-range values clamp.
@@ -1357,14 +1357,14 @@ nlohmann::json MaterialAssetSerializer::Serialize(
         document["wallTexture"] = WallTextureName(material.wallTexture);
     }
 
-    if(material.uvTiling != defaults.uvTiling)
+    if(material.legacyUvTiling != defaults.legacyUvTiling)
     {
-        document["uvTiling"] = material.uvTiling;
+        document["uvTiling"] = material.legacyUvTiling;
     }
 
-    if(material.uvOffset != defaults.uvOffset)
+    if(material.legacyUvOffset != defaults.legacyUvOffset)
     {
-        document["uvOffset"] = material.uvOffset;
+        document["uvOffset"] = material.legacyUvOffset;
     }
 
     if(material.displacementGeometry != defaults.displacementGeometry)

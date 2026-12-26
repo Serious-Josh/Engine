@@ -133,6 +133,14 @@ namespace SceneEcs
             {"Never", static_cast<std::uint32_t>(Physics::MovingSolidParticipation::Never)},
         };
 
+        // AIR humidity H3: a Matter Surface's thermal mass.
+        constexpr EnumName ThermalMassNames[] = {
+            {"ThinMetal", static_cast<std::uint32_t>(MatterThermalMass::ThinMetal)},
+            {"Glass", static_cast<std::uint32_t>(MatterThermalMass::Glass)},
+            {"WoodOrPlaster", static_cast<std::uint32_t>(MatterThermalMass::WoodOrPlaster)},
+            {"StoneOrConcrete", static_cast<std::uint32_t>(MatterThermalMass::StoneOrConcrete)},
+        };
+
         constexpr EnumName LightTypeNames[] = {
             {"Point", static_cast<std::uint32_t>(LightType::Point)},
             {"Spot", static_cast<std::uint32_t>(LightType::Spot)},
@@ -181,6 +189,12 @@ namespace SceneEcs
             {"Legacy", static_cast<std::uint32_t>(MistEmitterMode::Legacy)},
             {"Point", static_cast<std::uint32_t>(MistEmitterMode::Point)},
             {"Volume", static_cast<std::uint32_t>(MistEmitterMode::Volume)},
+        };
+
+        // AIR humidity H2.
+        constexpr EnumName MistWaterNames[] = {
+            {"Vapor", static_cast<std::uint32_t>(MistEmitterWater::Vapor)},
+            {"Liquid", static_cast<std::uint32_t>(MistEmitterWater::Liquid)},
         };
 
         constexpr EnumName VoxelParticipationNames[] = {
@@ -526,6 +540,57 @@ namespace SceneEcs
             {.name = "motionBlur", .type = FieldType::Bool, .offset = offsetof(RenderOptionsComponent, motionBlur)},
         };
 
+        // UV tiling per mesh and object (U2/U3): the per-slot overrides are a variable-size list, persisted through their own
+        // codec as {"<slot>": {"tiling": [u, v], "offset": [u, v]}} (sorted, so the bytes are deterministic).
+        const Ecs::CustomFieldCodec SurfaceUVSlotsCodec{
+            .equal = [](const void* left, const void* right)
+            {
+                using Slots = std::vector<MeshSlotUVTransform>;
+                return *static_cast<const Slots*>(left) == *static_cast<const Slots*>(right);
+            },
+            .copy = [](void* target, const void* source)
+            {
+                using Slots = std::vector<MeshSlotUVTransform>;
+                *static_cast<Slots*>(target) = *static_cast<const Slots*>(source);
+            },
+            .toJson = [](const void* value)
+            {
+                return SurfaceUV::SlotsToJsonText(*static_cast<const std::vector<MeshSlotUVTransform>*>(value));
+            },
+            .fromJson = [](void* value, std::string_view json, std::string& error)
+            {
+                return SurfaceUV::SlotsFromJsonText(json, *static_cast<std::vector<MeshSlotUVTransform>*>(value), error);
+            },
+            .toBytes = [](const void* value)
+            {
+                const std::string text = SurfaceUV::SlotsToJsonText(*static_cast<const std::vector<MeshSlotUVTransform>*>(value));
+                std::vector<std::byte> bytes(text.size());
+                std::transform(text.begin(), text.end(), bytes.begin(), [](char c) { return static_cast<std::byte>(c); });
+                return bytes;
+            },
+            .fromBytes = [](void* value, std::span<const std::byte> bytes, std::string& error)
+            {
+                std::string text(bytes.size(), '\0');
+                std::transform(bytes.begin(), bytes.end(), text.begin(), [](std::byte b) { return static_cast<char>(b); });
+                return SurfaceUV::SlotsFromJsonText(text, *static_cast<std::vector<MeshSlotUVTransform>*>(value), error);
+            },
+        };
+
+        const FieldDescriptor SurfaceUVFields[] = {
+            {.name = "followObjectSize", .type = FieldType::Bool, .offset = offsetof(SurfaceUVComponent, followObjectSize),
+                .persistence = OmittedWhenDefault(), .editorLabel = "UVs Follow Object Size"},
+            {.name = "textureSize", .type = FieldType::Float, .offset = offsetof(SurfaceUVComponent, textureSize), .units = "m",
+                .range = Range(SurfaceUVComponent::MinimumTextureSize, SurfaceUVComponent::MaximumTextureSize),
+                .persistence = OmittedWhenDefault(), .editorLabel = "Texture Size"},
+            {.name = "slots", .type = FieldType::Custom, .offset = offsetof(SurfaceUVComponent, slots),
+                .custom = &SurfaceUVSlotsCodec, .persistence = OmittedWhenDefault()},
+        };
+
+        bool ValidateSurfaceUVValue(const void* value, std::string& error)
+        {
+            return ValidateSurfaceUVComponent(*static_cast<const SurfaceUVComponent*>(value), &error);
+        }
+
         bool ValidatePostVolumeValue(const void* value, std::string& error)
         {
             return PostProcessSettings::ValidateVolume(*static_cast<const PostVolumeComponent*>(value), &error);
@@ -661,6 +726,35 @@ namespace SceneEcs
                 .range = Range(0.0, LightComponent::MaximumBarnDoorLength), .persistence = AreaPersistence("Barn door length")},
             {.name = "areaSourceTexture", .type = FieldType::AssetReference, .offset = offsetof(LightComponent, areaSourceTexture),
                 .persistence = OmittedWhenDefault("Light areaSourceTexture must be a string."), .editorLabel = "Source Texture"},
+            // Celestial body (custom sky SK-1/SK-2, 2026-12-26): written only when not the default, so older scenes are
+            // byte-identical and read the defaults (today's disk, no glow).
+            {.name = "surfaceTexture", .type = FieldType::AssetReference, .offset = offsetof(LightComponent, surfaceTexture),
+                .persistence = OmittedWhenDefault("Light surfaceTexture must be a string."), .editorLabel = "Surface Texture"},
+            {.name = "limbDarkening", .type = FieldType::Float, .offset = offsetof(LightComponent, limbDarkening),
+                .range = Range(0.0, 1.0), .persistence = AreaPersistence("Light limb darkening"), .editorLabel = "Limb Darkening"},
+            {.name = "surfaceRotation", .type = FieldType::Float, .offset = offsetof(LightComponent, surfaceRotation), .units = "rad",
+                .persistence = AreaPersistence("Light surface rotation"), .editorLabel = "Rotation"},
+            {.name = "surfaceSpin", .type = FieldType::Float, .offset = offsetof(LightComponent, surfaceSpin), .units = "rad/s",
+                .range = Range(-LightComponent::MaximumSurfaceSpin, LightComponent::MaximumSurfaceSpin),
+                .persistence = AreaPersistence("Light surface spin"), .editorLabel = "Spin"},
+            {.name = "flipbookColumns", .type = FieldType::UInt32, .offset = offsetof(LightComponent, flipbookColumns),
+                .range = Range(1.0, LightComponent::MaximumFlipbookCells), .persistence = AreaPersistence("Light flipbook columns"),
+                .editorLabel = "Flipbook Columns"},
+            {.name = "flipbookRows", .type = FieldType::UInt32, .offset = offsetof(LightComponent, flipbookRows),
+                .range = Range(1.0, LightComponent::MaximumFlipbookCells), .persistence = AreaPersistence("Light flipbook rows"),
+                .editorLabel = "Flipbook Rows"},
+            {.name = "flipbookFramesPerSecond", .type = FieldType::Float, .offset = offsetof(LightComponent, flipbookFramesPerSecond),
+                .range = Range(0.0, LightComponent::MaximumFlipbookFramesPerSecond),
+                .persistence = AreaPersistence("Light flipbook frames per second"), .editorLabel = "Flipbook FPS"},
+            {.name = "glowIntensity", .type = FieldType::Float, .offset = offsetof(LightComponent, glowIntensity),
+                .range = Range(0.0, 1.0), .persistence = AreaPersistence("Light glow intensity"), .editorLabel = "Glow Intensity"},
+            {.name = "glowRadius", .type = FieldType::Float, .offset = offsetof(LightComponent, glowRadius), .units = "rad",
+                .persistence = AreaPersistence("Light glow radius"), .editorLabel = "Glow Radius"},
+            {.name = "glowFalloff", .type = FieldType::Float, .offset = offsetof(LightComponent, glowFalloff),
+                .range = Range(LightComponent::MinimumGlowFalloff, LightComponent::MaximumGlowFalloff),
+                .persistence = AreaPersistence("Light glow falloff"), .editorLabel = "Glow Falloff"},
+            {.name = "glowTexture", .type = FieldType::AssetReference, .offset = offsetof(LightComponent, glowTexture),
+                .persistence = OmittedWhenDefault("Light glowTexture must be a string."), .editorLabel = "Glow Texture"},
         };
 
         // ---------------------------------------------------------------------------------------------------------------
@@ -875,6 +969,11 @@ namespace SceneEcs
                 .offset = offsetof(MistEmitterComponent, volumeTemperatureRate), .units = "1/s",
                 .range = Range(0.0, MistEmitterComponent::MaximumVolumeTemperatureRate),
                 .persistence = OptionalLabeled("Mist Emitter volumeTemperatureRate")},
+            // AIR humidity H2: omitted at their defaults, so scenes without them save as before.
+            {.name = "substance", .type = FieldType::AssetReference, .offset = offsetof(MistEmitterComponent, substance),
+                .persistence = OmittedWhenDefault("Mist Emitter substance must be a string.")},
+            {.name = "water", .type = FieldType::Enum, .offset = offsetof(MistEmitterComponent, water), .enumNames = MistWaterNames,
+                .enumBytes = sizeof(MistEmitterWater), .persistence = OmittedWhenDefault("Mist Emitter water must be Vapor or Liquid.")},
         };
 
         // ---------------------------------------------------------------------------------------------------------------
@@ -1166,6 +1265,196 @@ namespace SceneEcs
             return ValidateDecal(*static_cast<const DecalComponent*>(value), &error);
         }
 
+        // Matter MP0: the Matter Volume and Matter Emitter (Scene/Matter/MatterComponents.h).
+        constexpr EnumName MatterEdgeNames[] = {
+            {"Kill", static_cast<std::uint32_t>(MatterEdge::Kill)},
+            {"Collide", static_cast<std::uint32_t>(MatterEdge::Collide)},
+            {"Fold", static_cast<std::uint32_t>(MatterEdge::Fold)},
+            {"Wrap", static_cast<std::uint32_t>(MatterEdge::Wrap)},
+        };
+
+        constexpr EnumName MatterTierNames[] = {
+            {"Auto", static_cast<std::uint32_t>(MatterTier::Auto)},
+            {"Full", static_cast<std::uint32_t>(MatterTier::Full)},
+            {"Reduced", static_cast<std::uint32_t>(MatterTier::Reduced)},
+            {"Minimal", static_cast<std::uint32_t>(MatterTier::Minimal)},
+        };
+
+        constexpr FieldPersistence WeatherEnumPersistence()
+        {
+            FieldPersistence persistence = EnumMessages("A Matter Volume's precipitation must be Field, Rain or Snow.");
+            persistence.write = FieldWrite::WhenNotDefault;
+            persistence.read = FieldRead::Optional;
+            return persistence;
+        }
+
+        constexpr EnumName MatterPrecipitationNames[] = {
+            {"Field", static_cast<std::uint32_t>(MatterPrecipitation::Field)},
+            {"Rain", static_cast<std::uint32_t>(MatterPrecipitation::Rain)},
+            {"Snow", static_cast<std::uint32_t>(MatterPrecipitation::Snow)},
+        };
+
+        constexpr EnumName MatterEmitterShapeNames[] = {
+            {"Point", static_cast<std::uint32_t>(MatterEmitterShape::Point)},
+            {"Box", static_cast<std::uint32_t>(MatterEmitterShape::Box)},
+            {"Sphere", static_cast<std::uint32_t>(MatterEmitterShape::Sphere)},
+        };
+
+        const FieldDescriptor MatterVolumeFields[] = {
+            {.name = "enabled", .type = FieldType::Bool, .offset = offsetof(MatterVolumeComponent, enabled)},
+            {.name = "edge", .type = FieldType::Enum, .offset = offsetof(MatterVolumeComponent, edge), .enumNames = MatterEdgeNames,
+                .enumBytes = sizeof(MatterEdge), .persistence = EnumMessages("A Matter Volume's edge must be Kill, Collide, Fold or Wrap.")},
+            {.name = "capacity", .type = FieldType::UInt32, .offset = offsetof(MatterVolumeComponent, capacity),
+                .range = Range(MatterVolumeComponent::MinimumCapacity, MatterVolumeComponent::MaximumCapacity), .editorLabel = "Cap"},
+            {.name = "importanceBias", .type = FieldType::Float, .offset = offsetof(MatterVolumeComponent, importanceBias),
+                .range = Range(-MatterVolumeComponent::MaximumImportanceBias, MatterVolumeComponent::MaximumImportanceBias)},
+            {.name = "tier", .type = FieldType::Enum, .offset = offsetof(MatterVolumeComponent, tier), .enumNames = MatterTierNames,
+                .enumBytes = sizeof(MatterTier),
+                .persistence = EnumMessages("A Matter Volume's tier must be Auto, Full, Reduced or Minimal.")},
+            {.name = "airCoupling", .type = FieldType::Bool, .offset = offsetof(MatterVolumeComponent, airCoupling)},
+            // MP2: optional and written only when on, so scenes saved before it load and stay byte-identical.
+            {.name = "halfResolution", .type = FieldType::Bool, .offset = offsetof(MatterVolumeComponent, halfResolution),
+                .persistence = {.write = FieldWrite::WhenNotDefault, .read = FieldRead::Optional}},
+            {.name = "weather", .type = FieldType::Bool, .offset = offsetof(MatterVolumeComponent, weather)},
+            {.name = "save", .type = FieldType::Bool, .offset = offsetof(MatterVolumeComponent, save)},
+            // MP6 (design §11): optional and written only when set, so older scenes load and stay byte-identical.
+            {.name = "weatherPrecipitation", .type = FieldType::Enum, .offset = offsetof(MatterVolumeComponent, weatherPrecipitation),
+                .enumNames = MatterPrecipitationNames, .enumBytes = sizeof(MatterPrecipitation),
+                .persistence = WeatherEnumPersistence()},
+            {.name = "weatherRate", .type = FieldType::Float, .offset = offsetof(MatterVolumeComponent, weatherRate),
+                .range = Range(0.0, MatterVolumeComponent::MaximumWeatherRate), .persistence = OmittedWhenDefault(),
+                .editorLabel = "Rate (mm/h)"},
+            // MP3 (design 8.2): optional and written only when set, so older scenes load and stay byte-identical.
+            {.name = "unfold", .type = FieldType::Bool, .offset = offsetof(MatterVolumeComponent, unfold),
+                .persistence = OmittedWhenDefault()},
+            {.name = "unfoldSubstance", .type = FieldType::AssetReference, .offset = offsetof(MatterVolumeComponent, unfoldSubstance),
+                .persistence = OmittedWhenDefault()},
+            {.name = "unfoldThreshold", .type = FieldType::Float, .offset = offsetof(MatterVolumeComponent, unfoldThreshold),
+                .range = Range(0.0, MatterVolumeComponent::MaximumUnfoldThreshold), .persistence = OmittedWhenDefault()},
+            // MP4: optional and written only when set, so older scenes load and stay byte-identical.
+            {.name = "mistDeposit", .type = FieldType::Bool, .offset = offsetof(MatterVolumeComponent, mistDeposit),
+                .persistence = OmittedWhenDefault()},
+            {.name = "mistDepositSubstance", .type = FieldType::AssetReference,
+                .offset = offsetof(MatterVolumeComponent, mistDepositSubstance), .persistence = OmittedWhenDefault()},
+        };
+
+        bool ValidateMatterVolumeValue(const void* value, std::string& error)
+        {
+            return ValidateMatterVolume(*static_cast<const MatterVolumeComponent*>(value), &error);
+        }
+
+        // The emitter's module stack: stored now (MP2 runs it), persisted through its own codec.
+        const Ecs::CustomFieldCodec MatterModulesCodec{
+            .equal = [](const void* left, const void* right)
+            {
+                return *static_cast<const std::vector<MatterEmitterModule>*>(left) ==
+                    *static_cast<const std::vector<MatterEmitterModule>*>(right);
+            },
+            .copy = [](void* target, const void* source)
+            {
+                *static_cast<std::vector<MatterEmitterModule>*>(target) = *static_cast<const std::vector<MatterEmitterModule>*>(source);
+            },
+            .toJson = [](const void* value) { return MatterModulesToJson(*static_cast<const std::vector<MatterEmitterModule>*>(value)); },
+            .fromJson = [](void* value, std::string_view json, std::string& error)
+            {
+                return MatterModulesFromJson(json, *static_cast<std::vector<MatterEmitterModule>*>(value), error);
+            },
+            .toBytes = [](const void* value)
+            {
+                return MatterModulesToBytes(*static_cast<const std::vector<MatterEmitterModule>*>(value));
+            },
+            .fromBytes = [](void* value, std::span<const std::byte> bytes, std::string& error)
+            {
+                return MatterModulesFromBytes(bytes, *static_cast<std::vector<MatterEmitterModule>*>(value), error);
+            }};
+
+        const FieldDescriptor MatterEmitterFields[] = {
+            {.name = "enabled", .type = FieldType::Bool, .offset = offsetof(MatterEmitterComponent, enabled)},
+            {.name = "substance", .type = FieldType::AssetReference, .offset = offsetof(MatterEmitterComponent, substance)},
+            {.name = "shape", .type = FieldType::Enum, .offset = offsetof(MatterEmitterComponent, shape),
+                .enumNames = MatterEmitterShapeNames, .enumBytes = sizeof(MatterEmitterShape),
+                .persistence = EnumMessages("A Matter Emitter's shape must be Point, Box or Sphere.")},
+            {.name = "halfExtents", .type = FieldType::Float3, .offset = offsetof(MatterEmitterComponent, halfExtents), .units = "m"},
+            {.name = "radius", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, radius), .units = "m",
+                .range = Range(0.0, MatterEmitterComponent::MaximumExtent)},
+            {.name = "rate", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, rate), .units = "/s",
+                .range = Range(0.0, MatterEmitterComponent::MaximumRate)},
+            {.name = "burstCount", .type = FieldType::UInt32, .offset = offsetof(MatterEmitterComponent, burstCount),
+                .range = Range(0.0, MatterEmitterComponent::MaximumBurst)},
+            {.name = "burstInterval", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, burstInterval), .units = "s",
+                .range = Range(0.0, 3600.0)},
+            {.name = "capacity", .type = FieldType::UInt32, .offset = offsetof(MatterEmitterComponent, capacity),
+                .range = Range(1.0, MatterVolumeComponent::MaximumCapacity), .editorLabel = "Cap"},
+            {.name = "rateCap", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, rateCap), .units = "/s",
+                .range = Range(0.0, MatterEmitterComponent::MaximumRate), .editorLabel = "Spawn Rate Cap"},
+            // MP6 feedback 3: omitted when off, so older files stay unchanged.
+            {.name = "evictOldestAtCap", .type = FieldType::Bool, .offset = offsetof(MatterEmitterComponent, evictOldestAtCap),
+                .persistence = OmittedWhenDefault(), .editorLabel = "Evict Oldest At Cap"},
+            {.name = "direction", .type = FieldType::Float3, .offset = offsetof(MatterEmitterComponent, direction)},
+            {.name = "speedMinimum", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, speedMinimum), .units = "m/s",
+                .range = Range(0.0, MatterEmitterComponent::MaximumSpeed)},
+            {.name = "speedMaximum", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, speedMaximum), .units = "m/s",
+                .range = Range(0.0, MatterEmitterComponent::MaximumSpeed)},
+            {.name = "spreadDegrees", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, spreadDegrees), .units = "deg",
+                .range = Range(0.0, 180.0), .editorLabel = "Spread"},
+            {.name = "temperatureMinimum", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, temperatureMinimum),
+                .units = "K", .range = Range(MatterEmitterComponent::MinimumTemperature, MatterEmitterComponent::MaximumTemperature)},
+            {.name = "temperatureMaximum", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, temperatureMaximum),
+                .units = "K", .range = Range(MatterEmitterComponent::MinimumTemperature, MatterEmitterComponent::MaximumTemperature)},
+            {.name = "radiusMinimum", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, radiusMinimum), .units = "m",
+                .range = Range(MatterEmitterComponent::MinimumRadius, MatterEmitterComponent::MaximumRadius)},
+            {.name = "radiusMaximum", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, radiusMaximum), .units = "m",
+                .range = Range(MatterEmitterComponent::MinimumRadius, MatterEmitterComponent::MaximumRadius)},
+            // MP3c (MD22): omitted at 0, so older files and emitters without it stay unchanged.
+            {.name = "aerosolMassRate", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, aerosolMassRate),
+                .units = "kg/s", .range = Range(0.0, MatterEmitterComponent::MaximumAerosolMassRate), .persistence = OmittedWhenDefault(),
+                .editorLabel = "Aerosol Mass Rate"},
+            // MP6 feedback: omitted at 0 (no limit), so older files stay unchanged.
+            {.name = "aerosolDensityLimit", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, aerosolDensityLimit),
+                .range = Range(0.0, MatterEmitterComponent::MaximumAerosolDensityLimit), .persistence = OmittedWhenDefault(),
+                .editorLabel = "Cloud Density Limit"},
+            // MP3: omitted at their defaults, so older files stay unchanged.
+            {.name = "twoWay", .type = FieldType::Bool, .offset = offsetof(MatterEmitterComponent, twoWay),
+                .persistence = OmittedWhenDefault(), .editorLabel = "Two-Way"},
+            {.name = "airHeating", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, airHeating), .units = "K",
+                .range = Range(0.0, MatterEmitterComponent::MaximumAirHeating), .persistence = OmittedWhenDefault()},
+            {.name = "foldDistance", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, foldDistance), .units = "m",
+                .range = Range(0.0, MatterEmitterComponent::MaximumDistance), .persistence = OmittedWhenDefault()},
+            {.name = "parcelFoldSpeed", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, parcelFoldSpeed),
+                .units = "m/s", .range = Range(0.0, MatterEmitterComponent::MaximumParcelFoldSpeed), .persistence = OmittedWhenDefault()},
+            {.name = "fadeDistance", .type = FieldType::Float, .offset = offsetof(MatterEmitterComponent, fadeDistance), .units = "m",
+                .range = Range(0.0, MatterEmitterComponent::MaximumDistance), .persistence = OmittedWhenDefault()},
+            // MP4.
+            {.name = "liftFromSurfaces", .type = FieldType::Bool, .offset = offsetof(MatterEmitterComponent, liftFromSurfaces),
+                .persistence = OmittedWhenDefault()},
+            {.name = "modules", .type = FieldType::Custom, .offset = offsetof(MatterEmitterComponent, modules),
+                .custom = &MatterModulesCodec, .persistence = OmittedWhenDefault()},
+        };
+
+        // MP4 (MD17): a Matter Surface.
+        const FieldDescriptor MatterSurfaceFields[] = {
+            {.name = "enabled", .type = FieldType::Bool, .offset = offsetof(MatterSurfaceComponent, enabled)},
+            {.name = "temperature", .type = FieldType::Float, .offset = offsetof(MatterSurfaceComponent, temperature), .units = "C",
+                .range = Range(MatterSurfaceComponent::MinimumTemperature, MatterSurfaceComponent::MaximumTemperature),
+                .editorLabel = "Surface temperature"},
+            // AIR humidity H3: written only when not the default (Stone or concrete), so earlier scenes are unchanged.
+            {.name = "thermalMass", .type = FieldType::Enum, .offset = offsetof(MatterSurfaceComponent, thermalMass),
+                .enumNames = ThermalMassNames, .enumBytes = sizeof(MatterThermalMass),
+                .persistence = {.write = FieldWrite::WhenNotDefault, .read = FieldRead::Optional,
+                    .invalidMessage = "Matter Surface thermalMass must be ThinMetal, Glass, WoodOrPlaster or StoneOrConcrete."},
+                .editorLabel = "Thermal mass"},
+        };
+
+        bool ValidateMatterSurfaceValue(const void* value, std::string& error)
+        {
+            return ValidateMatterSurface(*static_cast<const MatterSurfaceComponent*>(value), &error);
+        }
+
+        bool ValidateMatterEmitterValue(const void* value, std::string& error)
+        {
+            return ValidateMatterEmitter(*static_cast<const MatterEmitterComponent*>(value), &error);
+        }
+
         bool ValidateSaveStateValue(const void* value, std::string& error)
         {
             return ValidateSaveState(*static_cast<const SaveStateComponent*>(value), &error);
@@ -1264,6 +1553,18 @@ namespace SceneEcs
             Register<RenderOptionsComponent>(registry,
                 {"render_options", "renderOptions", "Render Options", "Rendering/Render Options", "render_options"}, RenderOptionsFields,
                 {}, nullptr, "Invalid Render Options: {error}");
+            Register<MatterVolumeComponent>(registry,
+                {"matter_volume", "matterVolume", "Matter Volume", "Effects/Matter Volume", "matter_volume"}, MatterVolumeFields, {},
+                ValidateMatterVolumeValue, "Invalid Matter Volume: {error}");
+            Register<MatterEmitterComponent>(registry,
+                {"matter_emitter", "matterEmitter", "Matter Emitter", "Effects/Matter Emitter", "matter_emitter"}, MatterEmitterFields,
+                {}, ValidateMatterEmitterValue, "Invalid Matter Emitter: {error}");
+            Register<SurfaceUVComponent>(registry,
+                {"surface_uv", "surfaceUV", "UV Tiling", "", "surface_uv"}, SurfaceUVFields, {},
+                ValidateSurfaceUVValue, "Invalid Surface UV: {error}");
+            Register<MatterSurfaceComponent>(registry,
+                {"matter_surface", "matterSurface", "Matter Surface", "Effects/Matter Surface", "matter_surface"}, MatterSurfaceFields,
+                {}, ValidateMatterSurfaceValue, "Invalid Matter Surface: {error}");
             return registry;
         }
     }
@@ -1340,6 +1641,10 @@ namespace SceneEcs
             Slot<&SceneObjectDocument::decal>("decal"),
             Slot<&SceneObjectDocument::postVolume>("post_volume"),
             Slot<&SceneObjectDocument::renderOptions>("render_options"),
+            Slot<&SceneObjectDocument::matterVolume>("matter_volume"),
+            Slot<&SceneObjectDocument::matterEmitter>("matter_emitter"),
+            Slot<&SceneObjectDocument::surfaceUV>("surface_uv"),
+            Slot<&SceneObjectDocument::matterSurface>("matter_surface"),
         };
     }
 

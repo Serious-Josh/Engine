@@ -83,6 +83,40 @@ namespace
         {"MipFeedbackReduce.hlsl", "CSMain", Compute, Feature::Core}, // Memory expansion phase E
         // Decal phase P0: DecalResolvePass, created with the first resident decal.
         {"DecalResolve.hlsl", "CSMain", Compute, Feature::Core},
+        // Matter MP0 (MatterSystem): the particle update, light and sort kernels and the sprite draw, created with the first Matter
+        // Volume.
+        {"MatterUpdate.hlsl", "CSMatterReset", Compute, Feature::Core},
+        {"MatterUpdate.hlsl", "CSMatterArgs", Compute, Feature::Core},
+        {"MatterUpdate.hlsl", "CSMatterUpdate", Compute, Feature::Core},
+        {"MatterUpdate.hlsl", "CSMatterEmit", Compute, Feature::Core},
+        {"MatterUpdate.hlsl", "CSMatterPost", Compute, Feature::Core},
+        // MP1: the rays' and splashes' dispatch arguments, the splashes, the hero particles' rays.
+        {"MatterUpdate.hlsl", "CSMatterCounters", Compute, Feature::Core},
+        {"MatterUpdate.hlsl", "CSMatterSplash", Compute, Feature::Core},
+        {"MatterCollide.hlsl", "CSMatterRayCollide", Compute, Feature::Core},
+        // Matter MP6: the weather volume's shelter grid.
+        {"MatterCollide.hlsl", "CSMatterWeatherShelter", Compute, Feature::Core},
+        {"MatterLight.hlsl", "CSMatterClearBins", Compute, Feature::Core},
+        {"MatterLight.hlsl", "CSMatterLight", Compute, Feature::Core},
+        {"MatterLight.hlsl", "CSMatterPrefix", Compute, Feature::Core},
+        {"MatterLight.hlsl", "CSMatterScatter", Compute, Feature::Core},
+        {"MatterDraw.hlsl", "VSMatter", Vertex, Feature::Core},
+        {"MatterDraw.hlsl", "PSMatter", Pixel, Feature::Core},
+        // MP2: the tile Lights, the particles' motion vectors and the half-resolution soft target's composite.
+        {"MatterTileLights.hlsl", "CSMatterTileLights", Compute, Feature::Core},
+        {"MatterDraw.hlsl", "PSMatterMotion", Pixel, Feature::Core},
+        {"MatterDraw.hlsl", "VSMatterComposite", Vertex, Feature::Core},
+        {"MatterDraw.hlsl", "PSMatterComposite", Pixel, Feature::Core},
+        // Matter MP4: the surface buffer's clear and merge (missing from MP4's inventory); MP5: the ember lights and the impact audio
+        // buffer's clear.
+        {"MatterUpdate.hlsl", "CSMatterSurfaceClear", Compute, Feature::Core},
+        {"MatterUpdate.hlsl", "CSMatterSurfaceMerge", Compute, Feature::Core},
+        // AIR humidity H3: AIR's surface skin's deposits.
+        {"MatterUpdate.hlsl", "CSMatterSkinDeposit", Compute, Feature::Core},
+        {"MatterUpdate.hlsl", "CSMatterAudioClear", Compute, Feature::Core},
+        {"MatterEmbers.hlsl", "CSMatterEmberClear", Compute, Feature::Core},
+        {"MatterEmbers.hlsl", "CSMatterEmberBin", Compute, Feature::Core},
+        {"MatterEmbers.hlsl", "CSMatterEmberSelect", Compute, Feature::Core},
         {"DecalResolve.hlsl", "VSWriteBack", Vertex, Feature::Core},
         {"DecalResolve.hlsl", "PSWriteBack", Pixel, Feature::Core},
         // Decal phase P4: the accumulation volume's splat apply pass, created with the first brick.
@@ -335,6 +369,10 @@ namespace
         {"AirMist.hlsl", "CSMistClear", Compute, Feature::Air},
         {"AirMist.hlsl", "CSMistEmit", Compute, Feature::Air},
         {"AirMist.hlsl", "CSMistEmitterStatus", Compute, Feature::Air},
+        {"AirMist.hlsl", "CSMistSource", Compute, Feature::Air},
+        {"AirMist.hlsl", "CSHumidityStep", Compute, Feature::Air},
+        // AIR humidity H3: the surface skin.
+        {"AirSurfaceSkin.hlsl", "CSSurfaceSkin", Compute, Feature::Air},
         {"AirMist.hlsl", "CSMistPointSum", Compute, Feature::Air},
         {"AirMist.hlsl", "CSMistPointDeposit", Compute, Feature::Air},
         {"AirMist.hlsl", "CSMistVolume", Compute, Feature::Air},
@@ -412,7 +450,10 @@ namespace
         {"EditorMist.hlsl", "CSCountFogLights", Compute, Feature::Air},
         // S-18: the per-tile Light lists for the march's per-pixel Light loops (EditorMistPass::EnsureHazeLampPipeline). Volumetrics, not
         // Air (atmosphere follow-up): the haze uses them without AIR, e.g. a weather scene's haze.
-        {"EditorMist.hlsl", "CSHazeLampTiles", Compute, Feature::Volumetrics}};
+        {"EditorMist.hlsl", "CSHazeLampTiles", Compute, Feature::Volumetrics},
+        // AIR humidity H0 GM3: the Lights' visibility in the mist and haze on frames without shadow maps (EditorMistPass::
+        // EnsureLightShadowPipeline). Volumetrics, as the Light lists: the haze uses it without AIR.
+        {"EditorMist.hlsl", "CSMistLightShadows", Compute, Feature::Volumetrics}};
 }
 
 const char* PackagedShaderFeatureName(PackagedShaderFeature feature)

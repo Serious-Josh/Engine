@@ -4,6 +4,7 @@
 // (SceneDocument::airSimulation; a session override while Play or a simulation runs).
 
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/SliderInput.h"
 #include "Editor/ColorInputControls.h"
 #include "Editor/MistAppearanceFields.h"
@@ -11,6 +12,7 @@
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Debug/DebugUI.h"
 #include "Engine/RenderingOverrides.h"
+#include "Renderer/Passes/MistLightingModel.h"
 
 #include <imgui.h>
 
@@ -55,7 +57,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     };
     const auto simulationCheckbox = [&](const char* label, bool& value)
     {
-        if(ImGui::Checkbox(label, &value))
+        if(InspectorLayout::Checkbox(label, &value))
         {
             simulationCommit = true;
         }
@@ -73,28 +75,28 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
 
     if(worldSimulation && !sessionOverrideMode)
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "AIR simulation belongs to World '%s' (edit it in World Membership). "
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "AIR simulation belongs to World '%s' (edit it in World Membership). "
             "Wind is set in Environment (Local Level).", simulationOwner->GetEffectiveEnvironment().worldName.c_str());
     }
 
     if(sessionOverrideMode)
     {
         const bool overridden = simulationOwner && GetAirSimulationOverride(simulationOwner->GetRuntimeIdentity()).has_value();
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "%s", overridden ? "Session override (not saved)" :
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "%s", overridden ? "Session override (not saved)" :
             "Scene settings; changes here are a session override (not saved)");
     }
     else if(!hasSceneDocument)
     {
-        ImGui::TextDisabled("Open a project scene to edit the AIR simulation settings.");
+        InspectorLayout::TextDisabled("Open a project scene to edit the AIR simulation settings.");
     }
     else
     {
-        ImGui::TextDisabled("Scene settings (saved with the scene; undoable)");
+        InspectorLayout::TextDisabled("Scene settings (saved with the scene; undoable)");
     }
 
     if(!m_airSimulationStatus.empty())
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_airSimulationStatus.c_str());
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_airSimulationStatus.c_str());
     }
 
     ImGui::BeginDisabled(!simulationEditable);
@@ -102,27 +104,27 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     ImGui::EndDisabled();
     ImGui::BeginDisabled(!simulation.enabled);
 
-    if(ImGui::Button(air.paused ? "Resume" : "Pause"))
+    if(InspectorLayout::Button(air.paused ? "Resume" : "Pause"))
     {
         air.paused = !air.paused;
     }
 
     ImGui::SameLine();
 
-    if(ImGui::Button("Reset"))
+    if(InspectorLayout::Button("Reset"))
     {
         m_airResetRequested = true;
     }
 
     ImGui::SameLine();
-    ImGui::TextDisabled("%s", !simulation.enabled ? "Off" : (air.paused ? "Paused" : "Running"));
+    InspectorLayout::TextDisabled("%s", !simulation.enabled ? "Off" : (air.paused ? "Paused" : "Running"));
 
     // AIR.4E.5b.1: the most fixed steps a frame may run; the step itself stays 1/60 s.
     static constexpr const char* StepLimitNames[] = {"1", "2"};
     int stepLimit = simulation.maximumStepsPerFrame == 1 ? 0 : 1;
     ImGui::BeginDisabled(!simulationEditable);
 
-    if(ImGui::Combo("Max AIR steps / frame", &stepLimit, StepLimitNames, IM_ARRAYSIZE(StepLimitNames)))
+    if(InspectorLayout::Combo("Max AIR steps / frame", &stepLimit, StepLimitNames, IM_ARRAYSIZE(StepLimitNames)))
     {
         simulation.maximumStepsPerFrame = stepLimit + 1;
         simulationCommit = true;
@@ -135,16 +137,33 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     }
 
     ImGui::EndDisabled();
-    ImGui::TextDisabled("Steps last frame: %u of at most %d; step %.3f ms", simulation.enabled ? m_airStepCount : 0u,
+    InspectorLayout::TextDisabled("Steps last frame: %u of at most %d; step %.3f ms", simulation.enabled ? m_airStepCount : 0u,
         simulation.maximumStepsPerFrame == 1 ? 1 : 2, 1000.0 / 60.0);
 
     // Foliage wind: the wind and its gusts move plants, cloth and Threads with AIR off too, so they stay editable then.
     ImGui::EndDisabled();
-    ImGui::BeginDisabled(!simulationEditable);
+    // AIR fix C: a Local Level without a (valid) World whose wind override is off uses the Engine default wind (W3:
+    // SceneEnvironmentResolution), so its stored wind and gusts are not used; editing them here changed nothing. They are shown
+    // disabled, with where to turn the override on. A session override (Play, simulation) is unchanged.
+    bool windInherited = false;
+
+    if(hasSceneDocument && !sessionOverrideMode && !worldSimulation)
+    {
+        const auto sceneSettings = simulationOwner->GetSceneSettings();
+        windInherited = sceneSettings && sceneSettings->kind != SceneKind::World && !sceneSettings->environmentOverrides.wind;
+    }
+
+    if(windInherited)
+    {
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "Wind override is off: this Local Level uses the Engine default "
+            "wind (no World). Enable Wind in Environment (Local Level) to set its wind and gusts.");
+    }
+
+    ImGui::BeginDisabled(!simulationEditable || windInherited);
     const float ambientLimit = AirSimulationSettings::MaximumAmbientSpeed;
     float ambient[3] = {simulation.ambientVelocity.x, simulation.ambientVelocity.y, simulation.ambientVelocity.z};
 
-    if(ImGui::DragFloat3("Ambient wind (m/s)", ambient, 0.05f, -ambientLimit, ambientLimit, "%.2f"))
+    if(InspectorLayout::DragFloat3("Ambient wind (m/s)", ambient, 0.05f, -ambientLimit, ambientLimit, "%.2f"))
     {
         for(float& component : ambient)
         {
@@ -157,7 +176,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     simulationDrag();
 
     // Foliage wind: gusts for plants, cloth and Threads (the air solver never reads them).
-    if(ImGui::DragFloat("Gust strength", &simulation.gustStrength, 0.01f, 0.0f, AirSimulationSettings::MaximumGustStrength, "%.2f"))
+    if(InspectorLayout::DragFloat("Gust strength", &simulation.gustStrength, 0.01f, 0.0f, AirSimulationSettings::MaximumGustStrength, "%.2f"))
     {
         Clamp(simulation.gustStrength, 0.0f, AirSimulationSettings::MaximumGustStrength);
     }
@@ -170,7 +189,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
             "(0: steady wind). Gusts drift along the wind at its speed. AIR itself is not affected.");
     }
 
-    if(ImGui::DragFloat("Gust size (m)", &simulation.gustSize, 0.5f, AirSimulationSettings::MinimumGustSize,
+    if(InspectorLayout::DragFloat("Gust size (m)", &simulation.gustSize, 0.5f, AirSimulationSettings::MinimumGustSize,
            AirSimulationSettings::MaximumGustSize, "%.1f"))
     {
         Clamp(simulation.gustSize, AirSimulationSettings::MinimumGustSize, AirSimulationSettings::MaximumGustSize);
@@ -183,7 +202,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
         ImGui::SetTooltip("Foliage wind: how far across a gust is, in metres.");
     }
 
-    if(ImGui::DragFloat("Canopy shelter", &simulation.canopyShelter, 0.01f, 0.0f, AirSimulationSettings::MaximumCanopyShelter,
+    if(InspectorLayout::DragFloat("Canopy shelter", &simulation.canopyShelter, 0.01f, 0.0f, AirSimulationSettings::MaximumCanopyShelter,
            "%.2f"))
     {
         Clamp(simulation.canopyShelter, 0.0f, AirSimulationSettings::MaximumCanopyShelter);
@@ -201,7 +220,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     ImGui::BeginDisabled(!simulation.enabled);
     ImGui::BeginDisabled(!simulationEditable);
 
-    if(ImGui::DragFloat("Damping (1/s)", &simulation.dampingRate, 0.01f, 0.0f, AirSimulationSettings::MaximumDampingRate, "%.2f"))
+    if(InspectorLayout::DragFloat("Damping (1/s)", &simulation.dampingRate, 0.01f, 0.0f, AirSimulationSettings::MaximumDampingRate, "%.2f"))
     {
         Clamp(simulation.dampingRate, 0.0f, AirSimulationSettings::MaximumDampingRate);
     }
@@ -214,7 +233,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     }
 
     // AIR.4F.1c: presets for the damping above (they only set it, nothing else).
-    if(ImGui::SmallButton("Low Damping (Convection)"))
+    if(InspectorLayout::SmallButton("Low Damping (Convection)"))
     {
         simulation.dampingRate = AirSimulationSettings::ConvectionDampingRate;
         simulationCommit = true;
@@ -228,7 +247,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
 
     ImGui::SameLine();
 
-    if(ImGui::SmallButton("Default Damping"))
+    if(InspectorLayout::SmallButton("Default Damping"))
     {
         simulation.dampingRate = AirSimulationSettings::DefaultDampingRate;
         simulationCommit = true;
@@ -239,7 +258,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
         ImGui::SetTooltip("Sets damping back to the default, 0.5/s.");
     }
 
-    if(ImGui::DragFloat("Motor speed cap (m/s)", &simulation.maximumMotorSpeed, 0.1f, 0.0f, AirSimulationSettings::MaximumMotorSpeedLimit,
+    if(InspectorLayout::DragFloat("Motor speed cap (m/s)", &simulation.maximumMotorSpeed, 0.1f, 0.0f, AirSimulationSettings::MaximumMotorSpeedLimit,
            "%.1f"))
     {
         Clamp(simulation.maximumMotorSpeed, 0.0f, AirSimulationSettings::MaximumMotorSpeedLimit);
@@ -250,17 +269,17 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
 
     // AIR.4F: the passive mist. It is simulated only while an enabled Mist Emitter feeds it (Add Component -> Mist Emitter).
     ImGui::SeparatorText("Mist");
-    ImGui::Checkbox("Show mist", &air.showMist);
+    InspectorLayout::Checkbox("Show mist", &air.showMist);
     ImGui::SameLine();
 
-    if(ImGui::Button(air.mistPaused ? "Resume mist" : "Pause mist"))
+    if(InspectorLayout::Button(air.mistPaused ? "Resume mist" : "Pause mist"))
     {
         air.mistPaused = !air.mistPaused;
     }
 
     ImGui::SameLine();
 
-    if(ImGui::Button("Clear mist"))
+    if(InspectorLayout::Button("Clear mist"))
     {
         m_mistClearRequested = true;
     }
@@ -269,7 +288,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     // presets for long-lived fog. R1.1: scene simulation configuration; independent of the air's damping and of emission.
     ImGui::BeginDisabled(!simulationEditable);
 
-    if(ImGui::DragFloat("Mist Dissipation (1/s)", &simulation.mistDissipationRate, 0.001f, 0.0f, AirSimulationSettings::MaximumMistDissipationRate,
+    if(InspectorLayout::DragFloat("Mist Dissipation (1/s)", &simulation.mistDissipationRate, 0.001f, 0.0f, AirSimulationSettings::MaximumMistDissipationRate,
            "%.3f"))
     {
         Clamp(simulation.mistDissipationRate, 0.0f, AirSimulationSettings::MaximumMistDissipationRate);
@@ -293,7 +312,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
 
     for(const DissipationPreset& preset : DissipationPresets)
     {
-        if(ImGui::SmallButton(preset.label))
+        if(InspectorLayout::SmallButton(preset.label))
         {
             simulation.mistDissipationRate = preset.rate;
             simulationCommit = true;
@@ -302,7 +321,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
         ImGui::SameLine();
     }
 
-    if(ImGui::SmallButton("Default (0.25)"))
+    if(InspectorLayout::SmallButton("Default (0.25)"))
     {
         simulation.mistDissipationRate = AirSimulationSettings{}.mistDissipationRate;
         simulationCommit = true;
@@ -316,7 +335,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     static constexpr const char* RendererNames[] = {"Original Raymarch", "Integrated Froxels (Experimental)"};
     int volumetricRenderer = std::clamp(air.volumetricRenderer, 0, 1);
 
-    if(ImGui::Combo("Volumetric Renderer", &volumetricRenderer, RendererNames, IM_ARRAYSIZE(RendererNames)))
+    if(InspectorLayout::Combo("Volumetric Renderer", &volumetricRenderer, RendererNames, IM_ARRAYSIZE(RendererNames)))
     {
         air.volumetricRenderer = volumetricRenderer;
     }
@@ -330,7 +349,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
 
     // Fog step 1, session only (never saved): the Original Raymarch's render volume.
     ImGui::BeginDisabled(air.volumetricRenderer != 0);
-    ImGui::Checkbox("Mist Render Volume (Experimental)", &air.mistRenderVolume);
+    InspectorLayout::Checkbox("Mist Render Volume (Experimental)", &air.mistRenderVolume);
 
     if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
     {
@@ -343,7 +362,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     static constexpr const char* FroxelLightModes[] = {"Auto (8+ Lights)", "Off", "On"};
     int froxelLightsMode = std::clamp(air.mistFroxelLightsMode, 0, 2);
 
-    if(ImGui::Combo("Froxel Light Volume", &froxelLightsMode, FroxelLightModes, IM_ARRAYSIZE(FroxelLightModes)))
+    if(InspectorLayout::Combo("Froxel Light Volume", &froxelLightsMode, FroxelLightModes, IM_ARRAYSIZE(FroxelLightModes)))
     {
         air.mistFroxelLightsMode = froxelLightsMode;
     }
@@ -361,12 +380,12 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
 
     // V1d distant banding (temporary): the medium's adaptive depth sampling against the fixed 4 samples per slice.
     ImGui::BeginDisabled(air.volumetricRenderer != 1);
-    ImGui::Checkbox("Adaptive Depth Sampling (Diagnostic)", &air.volumetricAdaptiveSamples);
+    InspectorLayout::Checkbox("Adaptive Depth Sampling (Diagnostic)", &air.volumetricAdaptiveSamples);
     // V1d lateral experiment (temporary).
     static constexpr const char* LateralNames[] = {"Baseline 1x1", "2x2 Lateral", "2x2 Cost Parity"};
     int lateralMode = std::clamp(air.volumetricLateralMode, 0, 2);
 
-    if(ImGui::Combo("Lateral Sampling (Diagnostic)", &lateralMode, LateralNames, IM_ARRAYSIZE(LateralNames)))
+    if(InspectorLayout::Combo("Lateral Sampling (Diagnostic)", &lateralMode, LateralNames, IM_ARRAYSIZE(LateralNames)))
     {
         air.volumetricLateralMode = lateralMode;
     }
@@ -378,7 +397,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
             "filter and Adaptive Depth Sampling off.");
     }
 
-    ImGui::Checkbox("Double XY Resolution (Diagnostic)", &air.volumetricDoubleXY);
+    InspectorLayout::Checkbox("Double XY Resolution (Diagnostic)", &air.volumetricDoubleXY);
 
     if(ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled))
     {
@@ -398,7 +417,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
 
     // AIR.4F F4.5.1b.1: the air's temperature (ΔT from the scene's ambient) as points over the whole window.
     ImGui::SeparatorText("Temperature");
-    ImGui::Checkbox("Show temperature", &air.showTemperature);
+    InspectorLayout::Checkbox("Show temperature", &air.showTemperature);
 
     if(ImGui::IsItemHovered())
     {
@@ -407,10 +426,31 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     }
 
     ImGui::BeginDisabled(!air.showTemperature);
+    // AIR humidity H2: the points can show the air's water instead.
+    // AIR humidity H3: or the surface skin beside the air.
+    static constexpr const char* PointQuantityNames[] = {"Temperature", "Relative humidity", "Dew-point depression", "Liquid water",
+        "Surface temperature", "Condensing surfaces"};
+    int pointQuantity = std::clamp(air.temperatureQuantity, 0, 5);
+
+    if(InspectorLayout::Combo("Points show", &pointQuantity, PointQuantityNames, IM_ARRAYSIZE(PointQuantityNames)))
+    {
+        air.temperatureQuantity = pointQuantity;
+    }
+
+    if(ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("Temperature: red warmer, blue colder than the ambient. Relative humidity: brown dry, cyan saturated, white\n"
+            "supersaturated. Dew-point depression: white at saturation, red at the display range in kelvin. Liquid water: white at a\n"
+            "hundredth of the display range in g/m3 (1 g/m3 at 100). Without humidity the air reads as the ambient.\n"
+            "Surface temperature: the surfaces beside the air, colored as Temperature. Condensing surfaces: cyan where water condenses\n"
+            "on them, orange where they dry (full at a thousandth of the display range in g/m2 per second). Dark grey points have no\n"
+            "surface beside them.");
+    }
+
     static constexpr const char* TemperatureSpacingNames[] = {"1 cell", "2 cells", "4 cells", "8 cells"};
     int temperatureSpacing = std::clamp(air.temperatureSpacingExponent, 0, 3);
 
-    if(ImGui::Combo("Point spacing", &temperatureSpacing, TemperatureSpacingNames, IM_ARRAYSIZE(TemperatureSpacingNames)))
+    if(InspectorLayout::Combo("Point spacing", &temperatureSpacing, TemperatureSpacingNames, IM_ARRAYSIZE(TemperatureSpacingNames)))
     {
         air.temperatureSpacingExponent = temperatureSpacing;
     }
@@ -421,7 +461,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
             "points. Only the view's density changes, never the simulation's.");
     }
 
-    if(ImGui::DragFloat("Temperature display range (K)", &air.temperatureDisplayRange, 1.0f, 1.0f, 1000.0f, "%.0f"))
+    if(InspectorLayout::DragFloat("Temperature display range (K)", &air.temperatureDisplayRange, 1.0f, 1.0f, 1000.0f, "%.0f"))
     {
         Clamp(air.temperatureDisplayRange, 1.0f, 1000.0f);
     }
@@ -432,11 +472,11 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
             "beyond it the color stays saturated.");
     }
 
-    ImGui::TextColored(ImVec4(0.1f, 0.35f, 1.0f, 1.0f), "Cold (-%.0f K)", air.temperatureDisplayRange);
+    InspectorLayout::TextColored(ImVec4(0.1f, 0.35f, 1.0f, 1.0f), "Cold (-%.0f K)", air.temperatureDisplayRange);
     ImGui::SameLine();
-    ImGui::TextColored(ImVec4(0.82f, 0.82f, 0.82f, 1.0f), "  Ambient  ");
+    InspectorLayout::TextColored(ImVec4(0.82f, 0.82f, 0.82f, 1.0f), "  Ambient  ");
     ImGui::SameLine();
-    ImGui::TextColored(ImVec4(1.0f, 0.12f, 0.06f, 1.0f), "Hot (+%.0f K)", air.temperatureDisplayRange);
+    InspectorLayout::TextColored(ImVec4(1.0f, 0.12f, 0.06f, 1.0f), "Hot (+%.0f K)", air.temperatureDisplayRange);
     ImGui::EndDisabled();
 
     // AIR.4E.4: the experimental pressure projection (off by default). R1.1: scene simulation configuration.
@@ -463,7 +503,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
             "as a session override.");
     }
 
-    ImGui::TextDisabled("Moving solids: %s", simulation.movingSolids ? "displace the air" : "off (bodies do not affect the air)");
+    InspectorLayout::TextDisabled("Moving solids: %s", simulation.movingSolids ? "displace the air" : "off (bodies do not affect the air)");
 
     // AIR.4F.1b: temperature-driven buoyancy (off by default). It acts through the projection, which it never turns on.
     simulationCheckbox("Enable buoyancy", simulation.buoyancy);
@@ -478,7 +518,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     ImGui::BeginDisabled(!simulation.buoyancy);
     ImGui::SetNextItemWidth(160.0f);
 
-    if(ImGui::DragFloat("Gravity (m/s^2)", &simulation.buoyancyGravity, 0.05f, 0.0f, AirSimulationSettings::MaximumBuoyancyGravity, "%.2f",
+    if(InspectorLayout::DragFloat("Gravity (m/s^2)", &simulation.buoyancyGravity, 0.05f, 0.0f, AirSimulationSettings::MaximumBuoyancyGravity, "%.2f",
            ImGuiSliderFlags_AlwaysClamp))
     {
         Clamp(simulation.buoyancyGravity, 0.0f, AirSimulationSettings::MaximumBuoyancyGravity);
@@ -498,24 +538,34 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     // The effective state, so a buoyancy that cannot act is never mistaken for one that does.
     if(!simulation.buoyancy)
     {
-        ImGui::TextDisabled("Buoyancy: off");
+        InspectorLayout::TextDisabled("Buoyancy: off");
     }
     else if(!simulation.pressureProjection)
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "Buoyancy: inactive (needs pressure projection)");
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "Buoyancy: inactive (needs pressure projection)");
     }
     else if(simulation.buoyancyGravity <= 0.0f)
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "Buoyancy: inactive (gravity 0)");
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "Buoyancy: inactive (gravity 0)");
+    }
+    else if(!simulation.enabled || m_airStepCount == 0)
+    {
+        InspectorLayout::TextDisabled("Buoyancy: on, %.2f m/s^2 down (air not stepping)", simulation.buoyancyGravity);
+    }
+    // AIR fix A (4): "active" only when the latest projected step applied a non-zero impulse; with no warm air possible the projection
+    // skips it (bit-identical to buoyancy off) and says so.
+    else if(m_airBuoyantLastStep)
+    {
+        InspectorLayout::TextDisabled("Buoyancy: active, %.2f m/s^2 down, from the scene's ambient temperature", simulation.buoyancyGravity);
     }
     else
     {
-        ImGui::TextDisabled("Buoyancy: active, %.2f m/s^2 down, from the scene's ambient temperature", simulation.buoyancyGravity);
+        InspectorLayout::TextDisabled("Buoyancy: idle (no heat source: no air warmer or colder than the ambient)");
     }
 
     // AIR.4E.2: each fluid piece's divergence (net outflow through its open faces) as points over the whole window.
     ImGui::SeparatorText("Divergence");
-    ImGui::Checkbox("Show divergence", &air.showDivergence);
+    InspectorLayout::Checkbox("Show divergence", &air.showDivergence);
 
     if(ImGui::IsItemHovered())
     {
@@ -528,7 +578,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     static constexpr const char* DivergenceSpacingNames[] = {"1 cell", "2 cells", "4 cells", "8 cells"};
     int divergenceSpacing = std::clamp(air.divergenceSpacingExponent, 0, 3);
 
-    if(ImGui::Combo("Divergence point spacing", &divergenceSpacing, DivergenceSpacingNames, IM_ARRAYSIZE(DivergenceSpacingNames)))
+    if(InspectorLayout::Combo("Divergence point spacing", &divergenceSpacing, DivergenceSpacingNames, IM_ARRAYSIZE(DivergenceSpacingNames)))
     {
         air.divergenceSpacingExponent = divergenceSpacing;
     }
@@ -536,7 +586,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     static constexpr const char* MeasureNames[] = {"Face fluxes (after projection)", "Stored velocities (collocated)", "Before projection"};
     int measure = std::clamp(air.divergenceMeasure, 0, 2);
 
-    if(ImGui::Combo("Measure", &measure, MeasureNames, IM_ARRAYSIZE(MeasureNames)))
+    if(InspectorLayout::Combo("Measure", &measure, MeasureNames, IM_ARRAYSIZE(MeasureNames)))
     {
         air.divergenceMeasure = measure;
     }
@@ -550,7 +600,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
             "Before projection: the step's divergence before its correction (projection on; otherwise the stored velocity's).");
     }
 
-    if(ImGui::DragFloat("Divergence display range (1/s)", &air.divergenceDisplayRange, 0.01f, 0.01f, 100.0f, "%.2f"))
+    if(InspectorLayout::DragFloat("Divergence display range (1/s)", &air.divergenceDisplayRange, 0.01f, 0.01f, 100.0f, "%.2f"))
     {
         Clamp(air.divergenceDisplayRange, 0.01f, 100.0f);
     }
@@ -561,21 +611,21 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
             "(air leaving: a source) or fully cyan (air arriving: a sink); beyond it the color stays saturated.");
     }
 
-    ImGui::TextColored(ImVec4(0.0f, 0.75f, 0.85f, 1.0f), "Sink (-%.2f/s)", air.divergenceDisplayRange);
+    InspectorLayout::TextColored(ImVec4(0.0f, 0.75f, 0.85f, 1.0f), "Sink (-%.2f/s)", air.divergenceDisplayRange);
     ImGui::SameLine();
-    ImGui::TextColored(ImVec4(0.82f, 0.82f, 0.82f, 1.0f), "  Zero  ");
+    InspectorLayout::TextColored(ImVec4(0.82f, 0.82f, 0.82f, 1.0f), "  Zero  ");
     ImGui::SameLine();
-    ImGui::TextColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Source (+%.2f/s)", air.divergenceDisplayRange);
+    InspectorLayout::TextColored(ImVec4(1.0f, 0.5f, 0.0f, 1.0f), "Source (+%.2f/s)", air.divergenceDisplayRange);
     ImGui::EndDisabled();
 
     ImGui::SeparatorText("Velocity vectors");
-    ImGui::Checkbox("Show vectors", &air.showVectors);
+    InspectorLayout::Checkbox("Show vectors", &air.showVectors);
     ImGui::BeginDisabled(!air.showVectors);
     // AIR.4D D3: where vectors start.
     static constexpr const char* PlacementNames[] = {"Spread points", "At piece anchors"};
     int placement = air.vectorsAtPieceAnchors ? 1 : 0;
 
-    if(ImGui::Combo("Placement", &placement, PlacementNames, IM_ARRAYSIZE(PlacementNames)))
+    if(InspectorLayout::Combo("Placement", &placement, PlacementNames, IM_ARRAYSIZE(PlacementNames)))
     {
         air.vectorsAtPieceAnchors = placement == 1;
     }
@@ -591,7 +641,7 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
     static constexpr const char* SpacingNames[] = {"1/4 cell (4 per cell)", "1/2 cell (2 per cell)", "1 cell", "2 cells", "4 cells", "8 cells"};
     int spacing = std::clamp(air.vectorSpacingExponent, -2, 3) + 2;
 
-    if(ImGui::Combo("Spacing", &spacing, SpacingNames, IM_ARRAYSIZE(SpacingNames)))
+    if(InspectorLayout::Combo("Spacing", &spacing, SpacingNames, IM_ARRAYSIZE(SpacingNames)))
     {
         air.vectorSpacingExponent = spacing - 2;
     }
@@ -613,48 +663,46 @@ void Editor::DrawAirWindow(IDemoScene& scene, DebugUI& debugUI)
             "only a box of vectors around the camera is drawn.");
     }
 
-    if(ImGui::DragFloat("Length scale (m per m/s)", &air.vectorLengthScale, 0.005f, 0.005f, 2.0f, "%.3f"))
+    if(InspectorLayout::DragFloat("Length scale (m per m/s)", &air.vectorLengthScale, 0.005f, 0.005f, 2.0f, "%.3f"))
     {
         Clamp(air.vectorLengthScale, 0.005f, 2.0f);
     }
 
-    if(ImGui::DragFloat("Maximum length (m)", &air.vectorMaximumLength, 0.05f, 0.05f, 10.0f, "%.2f"))
+    if(InspectorLayout::DragFloat("Maximum length (m)", &air.vectorMaximumLength, 0.05f, 0.05f, 10.0f, "%.2f"))
     {
         Clamp(air.vectorMaximumLength, 0.05f, 10.0f);
     }
 
-    if(ImGui::DragFloat("Red at speed (m/s)", &air.colorMaximumSpeed, 0.1f, 0.1f, 200.0f, "%.1f"))
+    if(InspectorLayout::DragFloat("Red at speed (m/s)", &air.colorMaximumSpeed, 0.1f, 0.1f, 200.0f, "%.1f"))
     {
         Clamp(air.colorMaximumSpeed, 0.1f, 200.0f);
     }
 
-    if(ImGui::DragFloat("Hide below (m/s)", &air.minimumSpeed, 0.005f, 0.0f, 5.0f, "%.3f"))
+    if(InspectorLayout::DragFloat("Hide below (m/s)", &air.minimumSpeed, 0.005f, 0.0f, 5.0f, "%.3f"))
     {
         Clamp(air.minimumSpeed, 0.0f, 5.0f);
     }
 
-    ImGui::TextDisabled("Blue (slow) to cyan, yellow and red (fast); the bright end points downwind.");
+    InspectorLayout::TextDisabled("Blue (slow) to cyan, yellow and red (fast); the bright end points downwind.");
     ImGui::EndDisabled();
 
     // The air field's own obstacle mask, at the cells' exact bounds, to compare with the geometry.
     ImGui::SeparatorText("Obstacle cells");
-    ImGui::Checkbox("Blocked", &air.showBlockedCells);
+    InspectorLayout::Checkbox("Blocked", &air.showBlockedCells);
 
     if(ImGui::IsItemHovered())
     {
         ImGui::SetTooltip("Air cells the simulation treats as solid: any cell a baked voxel obstacle touches. Drawn in a box around the camera.");
     }
 
-    ImGui::SameLine();
-    ImGui::Checkbox("Unknown", &air.showUnknownCells);
+    InspectorLayout::Checkbox("Unknown", &air.showUnknownCells);
 
     if(ImGui::IsItemHovered())
     {
         ImGui::SetTooltip("Air cells with no voxel data (unbaked, or not resident): the simulation treats them as free air.");
     }
 
-    ImGui::SameLine();
-    ImGui::Checkbox("Fluid pieces", &air.showFluidPieces);
+    InspectorLayout::Checkbox("Fluid pieces", &air.showFluidPieces);
 
     if(ImGui::IsItemHovered())
     {
@@ -684,10 +732,10 @@ void Editor::DrawVolumetricQualityControls(DebugUI& debugUI)
             return;
         }
 
-        ImGui::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "Session override (not saved)");
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.75f, 0.2f, 1.0f), "Session override (not saved)");
         ImGui::SameLine();
 
-        if(ImGui::SmallButton(id))
+        if(InspectorLayout::SmallButton(id))
         {
             slot.reset();
         }
@@ -696,7 +744,7 @@ void Editor::DrawVolumetricQualityControls(DebugUI& debugUI)
     static constexpr const char* QualityNames[] = {"Low (1/4 res, 32 steps)", "Medium (1/4 res, 64 steps)", "High (1/2 res, 96 steps)"};
     int quality = std::clamp(static_cast<int>(effective.quality), 0, 2);
 
-    if(ImGui::Combo("Volumetric quality", &quality, QualityNames, IM_ARRAYSIZE(QualityNames)))
+    if(InspectorLayout::Combo("Volumetric quality", &quality, QualityNames, IM_ARRAYSIZE(QualityNames)))
     {
         overrides.volumetricQuality = static_cast<ProjectVolumetricQuality>(quality);
     }
@@ -711,7 +759,7 @@ void Editor::DrawVolumetricQualityControls(DebugUI& debugUI)
     static constexpr const char* BasisNames[] = {"Internal Resolution", "Output Resolution"};
     int basis = std::clamp(static_cast<int>(effective.resolutionBasis), 0, 1);
 
-    if(ImGui::Combo("Volumetric resolution basis", &basis, BasisNames, IM_ARRAYSIZE(BasisNames)))
+    if(InspectorLayout::Combo("Volumetric resolution basis", &basis, BasisNames, IM_ARRAYSIZE(BasisNames)))
     {
         overrides.volumetricResolutionBasis = static_cast<ProjectVolumetricResolutionBasis>(basis);
     }
@@ -964,13 +1012,13 @@ void Editor::DrawAirEnvironmentControls(IDemoScene& scene)
 
     if(document == nullptr)
     {
-        ImGui::TextDisabled("Open a project scene to edit the air environment.");
+        InspectorLayout::TextDisabled("Open a project scene to edit the air environment.");
         return;
     }
 
     if(IsEnvironmentGroupInherited(scene, static_cast<int>(FileBackedDemoScene::EnvironmentGroup::AirEnvironment)))
     {
-        ImGui::TextDisabled("Inherited. Enable the AIR environment override (Environment, Local Level) to edit this Local Level's own.");
+        InspectorLayout::TextDisabled("Inherited. Enable the AIR environment override (Environment, Local Level) to edit this Local Level's own.");
         return;
     }
 
@@ -980,7 +1028,7 @@ void Editor::DrawAirEnvironmentControls(IDemoScene& scene)
     const bool editable = !IsSceneEditingLocked() && m_gameState == GameState::Editing;
     bool commit = false;
     ImGui::BeginDisabled(!editable);
-    ImGui::InputFloat("Ambient temperature (K)", &edited.ambientTemperature, 1.0f, 10.0f, "%.2f");
+    InspectorLayout::InputFloat("Ambient temperature (K)", &edited.ambientTemperature, 1.0f, 10.0f, "%.2f");
     commit = commit || ImGui::IsItemDeactivatedAfterEdit();
 
     if(ImGui::IsItemHovered())
@@ -990,7 +1038,7 @@ void Editor::DrawAirEnvironmentControls(IDemoScene& scene)
             current.ambientTemperature - 273.15f);
     }
 
-    ImGui::InputFloat("Thermal relaxation time (s)", &edited.relaxationTime, 1.0f, 10.0f, "%.1f");
+    InspectorLayout::InputFloat("Thermal relaxation time (s)", &edited.relaxationTime, 1.0f, 10.0f, "%.1f");
     commit = commit || ImGui::IsItemDeactivatedAfterEdit();
 
     if(ImGui::IsItemHovered())
@@ -999,12 +1047,43 @@ void Editor::DrawAirEnvironmentControls(IDemoScene& scene)
             "(an exponential time constant). 0 turns it off; at most 3600 s.");
     }
 
-    ImGui::Text("Ambient: %.2f degrees Celsius", current.ambientTemperature - 273.15f);
+    // AIR humidity H2 (decision HD6 a): the air's water, on wherever its mist is.
+    if(InspectorLayout::Checkbox("Humidity", &edited.humidity))
+    {
+        commit = true;
+    }
+
+    if(ImGui::IsItemHovered())
+    {
+        ImGui::SetTooltip("The air carries water vapor and droplets wherever its mist is on: steam condenses into fog as it cools and\n"
+            "fog evaporates in drier air. Off: no water (and no memory for it).");
+    }
+
+    if(edited.humidity)
+    {
+        InspectorLayout::DragFloat("Relative humidity", &edited.relativeHumidity, 0.01f, 0.0f, 1.0f, "%.2f");
+        commit = commit || ImGui::IsItemDeactivatedAfterEdit();
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("The ambient air's relative humidity (0 to 1), used while the weather is not simulated (a simulated\n"
+                "weather's own humidity replaces it). Inside the air window it is held below 0.99, so the ambient air never fogs by itself.");
+        }
+
+        const AirSimulationSettings* simulation = document->airSimulation ? &*document->airSimulation : nullptr;
+
+        if(simulation && (!simulation->buoyancy || !simulation->pressureProjection))
+        {
+            InspectorLayout::TextColored(ImVec4(1.0f, 0.7f, 0.25f, 1.0f), "Buoyancy or pressure projection is off: warm steam will not rise.");
+        }
+    }
+
+    InspectorLayout::Text("Ambient: %.2f degrees Celsius", current.ambientTemperature - 273.15f);
     ImGui::EndDisabled();
 
     if(!m_airEnvironmentStatus.empty())
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_airEnvironmentStatus.c_str());
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_airEnvironmentStatus.c_str());
     }
 
     if(!editable || !commit)
@@ -1098,20 +1177,20 @@ void Editor::DrawEnvironmentalHazeControls(IDemoScene& scene)
     const auto sceneSettings = owner && owner->m_runtime && !owner->IsArchiveActivation() ? owner->m_runtime->GetSceneSettings() : nullptr;
     const SceneDocument* document = sceneSettings.get();
 
-    if(!ImGui::CollapsingHeader("Environmental Haze"))
+    if(!InspectorLayout::CollapsingHeader("Environmental Haze"))
     {
         return;
     }
 
     if(document == nullptr)
     {
-        ImGui::TextDisabled("Open a project scene to edit its environmental haze.");
+        InspectorLayout::TextDisabled("Open a project scene to edit its environmental haze.");
         return;
     }
 
     if(IsEnvironmentGroupInherited(scene, static_cast<int>(FileBackedDemoScene::EnvironmentGroup::Haze)))
     {
-        ImGui::TextDisabled("Inherited. Enable the Haze override (Environment, Local Level) to edit this Local Level's own.");
+        InspectorLayout::TextDisabled("Inherited. Enable the Haze override (Environment, Local Level) to edit this Local Level's own.");
         return;
     }
 
@@ -1122,7 +1201,7 @@ void Editor::DrawEnvironmentalHazeControls(IDemoScene& scene)
     ImGui::PushID("EnvironmentalHaze");
     ImGui::BeginDisabled(!editable);
 
-    if(ImGui::Checkbox("Enabled", &edited.enabled))
+    if(InspectorLayout::Checkbox("Enabled", &edited.enabled))
     {
         commit = true;
     }
@@ -1135,7 +1214,7 @@ void Editor::DrawEnvironmentalHazeControls(IDemoScene& scene)
     }
 
     ImGui::BeginDisabled(!edited.enabled);
-    ImGui::InputFloat("Fog Attenuation Distance (m)", &edited.attenuationDistance, 1.0f, 10.0f, "%.1f");
+    InspectorLayout::InputFloat("Fog Attenuation Distance (m)", &edited.attenuationDistance, 1.0f, 10.0f, "%.1f");
     commit = commit || ImGui::IsItemDeactivatedAfterEdit();
 
     if(ImGui::IsItemHovered())
@@ -1165,7 +1244,7 @@ void Editor::DrawEnvironmentalHazeControls(IDemoScene& scene)
     }
 
     ImGui::EndDisabled();
-    ImGui::InputFloat("Haze Near Distance (m)", &edited.nearDistance, 0.5f, 5.0f, "%.2f");
+    InspectorLayout::InputFloat("Haze Near Distance (m)", &edited.nearDistance, 0.5f, 5.0f, "%.2f");
     commit = commit || ImGui::IsItemDeactivatedAfterEdit();
 
     if(ImGui::IsItemHovered())
@@ -1176,7 +1255,7 @@ void Editor::DrawEnvironmentalHazeControls(IDemoScene& scene)
     }
 
     ImGui::BeginDisabled(edited.nearDistance <= 0.0f);
-    ImGui::InputFloat("Haze Near Transition (m)", &edited.nearTransition, 0.5f, 5.0f, "%.2f");
+    InspectorLayout::InputFloat("Haze Near Transition (m)", &edited.nearTransition, 0.5f, 5.0f, "%.2f");
     commit = commit || ImGui::IsItemDeactivatedAfterEdit();
 
     if(ImGui::IsItemHovered())
@@ -1188,7 +1267,7 @@ void Editor::DrawEnvironmentalHazeControls(IDemoScene& scene)
     ImGui::EndDisabled();
 
     // AIR.4F.2d.3b: world-space height bounds.
-    if(ImGui::Checkbox("Enable Height Bounds", &edited.heightBounds))
+    if(InspectorLayout::Checkbox("Enable Height Bounds", &edited.heightBounds))
     {
         commit = true;
     }
@@ -1200,9 +1279,9 @@ void Editor::DrawEnvironmentalHazeControls(IDemoScene& scene)
     }
 
     ImGui::BeginDisabled(!edited.heightBounds);
-    ImGui::InputFloat("Base Height (m)", &edited.baseHeight, 0.5f, 5.0f, "%.2f");
+    InspectorLayout::InputFloat("Base Height (m)", &edited.baseHeight, 0.5f, 5.0f, "%.2f");
     commit = commit || ImGui::IsItemDeactivatedAfterEdit();
-    ImGui::InputFloat("Max Height (m)", &edited.maxHeight, 0.5f, 5.0f, "%.2f");
+    InspectorLayout::InputFloat("Max Height (m)", &edited.maxHeight, 0.5f, 5.0f, "%.2f");
     commit = commit || ImGui::IsItemDeactivatedAfterEdit();
 
     if(ImGui::IsItemHovered())
@@ -1211,7 +1290,7 @@ void Editor::DrawEnvironmentalHazeControls(IDemoScene& scene)
             "the base.");
     }
 
-    ImGui::InputFloat("Height Transition (m)", &edited.heightTransition, 0.5f, 5.0f, "%.2f");
+    InspectorLayout::InputFloat("Height Transition (m)", &edited.heightTransition, 0.5f, 5.0f, "%.2f");
     commit = commit || ImGui::IsItemDeactivatedAfterEdit();
 
     if(ImGui::IsItemHovered())
@@ -1225,7 +1304,7 @@ void Editor::DrawEnvironmentalHazeControls(IDemoScene& scene)
 
     if(!m_environmentalHazeStatus.empty())
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_environmentalHazeStatus.c_str());
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_environmentalHazeStatus.c_str());
     }
 
     ImGui::PopID();
@@ -1327,7 +1406,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
     bool commit = false;
     const auto checkbox = [&](const char* label, bool& value)
     {
-        if(ImGui::Checkbox(label, &value))
+        if(InspectorLayout::Checkbox(label, &value))
         {
             changed = true;
             commit = true;
@@ -1339,7 +1418,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
         commit = commit || ImGui::IsItemDeactivatedAfterEdit();
     };
 
-    slider(ImGui::DragFloat("Mist opacity", &settings.opacity, 0.01f, 0.0f, MistRenderSettings::MaximumOpacity, "%.2f"));
+    slider(InspectorLayout::DragFloat("Mist opacity", &settings.opacity, 0.01f, 0.0f, MistRenderSettings::MaximumOpacity, "%.2f"));
 
     if(ImGui::IsItemHovered())
     {
@@ -1382,13 +1461,29 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
             "evenly in every direction.");
     }
 
-    slider(SliderInput::SliderFloat("Ambient contribution", &settings.ambient, 0.0f, 1.0f, "%.2f"));
-
-    if(ImGui::IsItemHovered())
+    // AIR humidity H0: the mean light that arrives (MistRenderSettings::ambientScale); the fraction of the sky before it only with
+    // ENGINE_MIST_AMBIENT_LEGACY=1.
+    if(MistLightingModel::AmbientLegacy())
     {
-        ImGui::SetTooltip("The share of the environment's (sky's) light that reaches the mist. It is not shadowed, so 1 suits open\n"
-            "outdoor mist and indoor mist needs much less; it lights the mist evenly from every side, which flattens it. 0 adds\n"
-            "none: with no Lights the mist is then dark.");
+        slider(SliderInput::SliderFloat("Ambient contribution", &settings.ambient, 0.0f, 1.0f, "%.2f"));
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("The share of the environment's (sky's) light that reaches the mist. It is not shadowed, so 1 suits open\n"
+                "outdoor mist and indoor mist needs much less; it lights the mist evenly from every side, which flattens it. 0 adds\n"
+                "none: with no Lights the mist is then dark.");
+        }
+    }
+    else
+    {
+        slider(SliderInput::SliderFloat("Ambient", &settings.ambientScale, 0.0f, MistRenderSettings::MaximumAmbientScale, "%.2f"));
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("A multiplier on the light that arrives at the mist from every side: the sky where it sees the sky, and the\n"
+                "light walls, floors and ceilings send back, so indoor mist takes the room's light and outdoor mist the sky's. 1 is\n"
+                "physical; lower values darken the mist outside direct light, 0 leaves only the sun and Lights.");
+        }
     }
 
     // AIR.4F.2d.2: the scattering color, and the multiple-scattering approximation (both neutral by default).
@@ -1406,14 +1501,31 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
             "opaque or brighter than white: what a channel does not scatter, the mist absorbs. White changes nothing.");
     }
 
-    slider(SliderInput::SliderFloat("Multiple scattering", &settings.multipleScattering, 0.0f, 1.0f, "%.2f"));
-
-    if(ImGui::IsItemHovered())
+    // AIR humidity H0: the octaves' strength (MistRenderSettings::multipleScatteringOctaves); the phase blend before it only with
+    // ENGINE_MIST_MULTISCATTER=0.
+    if(MistLightingModel::MultipleScatteringOctaves())
     {
-        ImGui::SetTooltip("Deep inside thick, bright mist the sun's light has scattered many times and lost its direction: this\n"
-            "spreads the sun's scattered light more evenly over viewing directions the deeper a ray goes into the mist, so dense mist\n"
-            "away from the sun is less dark (and toward it less glaring). It adds no light: the total scattered is unchanged, shadows\n"
-            "stay, and thin mist is unaffected. Unlike Ambient contribution it follows the sun. 0 is single scattering only.");
+        slider(SliderInput::SliderFloat("Multiple scattering", &settings.multipleScatteringOctaves, 0.0f, 1.0f, "%.2f"));
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("Light inside thick mist has scattered many times: the mist shades its own inside from the sun and the\n"
+                "surroundings, and the light it scatters again returns part of that, spread more evenly over directions. Dense mist\n"
+                "looks soft and bright-edged instead of flat; thin mist brightens a little. 1 is the full approximation (three\n"
+                "scattering orders); 0 is single scattering only, with no self-shading.");
+        }
+    }
+    else
+    {
+        slider(SliderInput::SliderFloat("Multiple scattering", &settings.multipleScattering, 0.0f, 1.0f, "%.2f"));
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("Deep inside thick, bright mist the sun's light has scattered many times and lost its direction: this\n"
+                "spreads the sun's scattered light more evenly over viewing directions the deeper a ray goes into the mist, so dense mist\n"
+                "away from the sun is less dark (and toward it less glaring). It adds no light: the total scattered is unchanged, shadows\n"
+                "stay, and thin mist is unaffected. Unlike Ambient contribution it follows the sun. 0 is single scattering only.");
+        }
     }
 
     // AIR.4F.2d.3e: sunlight carried into shadowed mist by the sunlit mist around it (it needs the sun's shadows).
@@ -1432,7 +1544,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
     ImGui::EndDisabled();
 
     // AIR.4F.2d.3b: the AIR mist's own near clearance (the environmental haze has its own, in the Scene Inspector).
-    slider(ImGui::DragFloat("AIR Near Distance (m)", &settings.nearDistance, 0.05f, 0.0f, MistRenderSettings::MaximumNearDistance, "%.2f"));
+    slider(InspectorLayout::DragFloat("AIR Near Distance (m)", &settings.nearDistance, 0.05f, 0.0f, MistRenderSettings::MaximumNearDistance, "%.2f"));
 
     if(ImGui::IsItemHovered())
     {
@@ -1442,7 +1554,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
     }
 
     ImGui::BeginDisabled(settings.nearDistance <= 0.0f);
-    slider(ImGui::DragFloat("AIR Near Transition (m)", &settings.nearTransition, 0.05f, MistRenderSettings::MinimumNearTransition,
+    slider(InspectorLayout::DragFloat("AIR Near Transition (m)", &settings.nearTransition, 0.05f, MistRenderSettings::MinimumNearTransition,
         MistRenderSettings::MaximumNearTransition, "%.2f"));
 
     if(ImGui::IsItemHovered())
@@ -1453,11 +1565,63 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
 
     ImGui::EndDisabled();
 
+    // AIR humidity H1: the detail's kind (Billows unless ENGINE_MIST_BILLOWS=0, which draws them as the Worley detail).
+    {
+        int mode = settings.detailMode == MistDetailMode::Billows ? 1 : 0;
+        const char* const modes[] = {"Worley", "Billows"};
+
+        if(InspectorLayout::Combo("Detail mode", &mode, modes, 2))
+        {
+            settings.detailMode = mode == 1 ? MistDetailMode::Billows : MistDetailMode::Worley;
+            changed = true;
+            commit = true;
+        }
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip(MistLightingModel::Billows() ?
+                "Billows: the mist's thin edges are eaten into rolling, cauliflower-like lobes, as cloud edges are, more where the air\n"
+                "turns fast (steam jets, vents) and gently in still air. Dense cores keep their density. Worley: the earlier\n"
+                "flow-carried noise (with optional curl noise and wisps)." :
+                "Billows are turned off for this session (ENGINE_MIST_BILLOWS=0): the Worley detail draws instead.");
+        }
+    }
+
+    const bool billowMode = settings.detailMode == MistDetailMode::Billows;
+
+    if(billowMode)
+    {
+        slider(SliderInput::SliderFloat("Billow strength", &settings.billowStrength, 0.0f, 1.0f, "%.2f"));
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("How deeply the billows eat into the mist's edges where the air turns, moves or rises warm, and into dense\n"
+                "clouds you cannot see through (steam). 0 leaves the edges smooth.");
+        }
+
+        slider(SliderInput::SliderFloat("Still-air billows", &settings.billowStill, 0.0f, 1.0f, "%.2f"));
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("How much the billows erode mist in still air (a resting fog bank). Keep it low so still fog stays soft.");
+        }
+
+        slider(InspectorLayout::DragFloat("Billow scale (m)", &settings.billowScale, 0.05f, MistRenderSettings::MinimumBillowScale,
+            MistRenderSettings::MaximumBillowScale, "%.2f"));
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("The size of one repeat of the billow pattern: larger values give bigger lobes. The pattern rides the\n"
+                "simulated wind and rolls as it goes.");
+        }
+    }
+
     // AIR.4F F4.1: cloudy detail carried by the simulated wind; it only modulates where mist already is.
+    ImGui::BeginDisabled(billowMode);
     checkbox("Worley detail", settings.detail);
     ImGui::BeginDisabled(!settings.detail);
     slider(SliderInput::SliderFloat("Detail strength", &settings.detailStrength, 0.0f, 1.0f, "%.2f"));
-    slider(ImGui::DragFloat("Detail scale (m)", &settings.detailScale, 0.05f, MistRenderSettings::MinimumDetailScale,
+    slider(InspectorLayout::DragFloat("Detail scale (m)", &settings.detailScale, 0.05f, MistRenderSettings::MinimumDetailScale,
         MistRenderSettings::MaximumDetailScale, "%.2f"));
 
     if(ImGui::IsItemHovered())
@@ -1485,7 +1649,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
             "detail unchanged; about a tenth of the detail scale gives soft swirls, a quarter or more strong distortion.");
     }
 
-    slider(ImGui::DragFloat("Curl scale (m)", &settings.curlScale, 0.05f, MistRenderSettings::MinimumCurlScale, MistRenderSettings::MaximumCurlScale,
+    slider(InspectorLayout::DragFloat("Curl scale (m)", &settings.curlScale, 0.05f, MistRenderSettings::MinimumCurlScale, MistRenderSettings::MaximumCurlScale,
         "%.2f"));
 
     if(ImGui::IsItemHovered())
@@ -1522,7 +1686,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
             "into the strands and clear the space between them.");
     }
 
-    slider(ImGui::DragFloat("Wisp scale (m)", &settings.wispScale, 0.05f, MistRenderSettings::MinimumWispScale, MistRenderSettings::MaximumWispScale,
+    slider(InspectorLayout::DragFloat("Wisp scale (m)", &settings.wispScale, 0.05f, MistRenderSettings::MinimumWispScale, MistRenderSettings::MaximumWispScale,
         "%.2f"));
 
     if(ImGui::IsItemHovered())
@@ -1551,6 +1715,7 @@ MistFieldEdit DrawMistAppearanceFields(MistRenderSettings& settings)
 
     ImGui::EndDisabled();
     ImGui::EndDisabled();
+    ImGui::EndDisabled();
 
     return {changed, commit};
 }
@@ -1572,13 +1737,13 @@ void Editor::DrawMistRenderingControls(IDemoScene& scene)
 
     if(document == nullptr)
     {
-        ImGui::TextDisabled("Open a project scene to edit the mist's appearance.");
+        InspectorLayout::TextDisabled("Open a project scene to edit the mist's appearance.");
         return;
     }
 
     if(IsEnvironmentGroupInherited(scene, static_cast<int>(FileBackedDemoScene::EnvironmentGroup::Mist)))
     {
-        ImGui::TextDisabled("Inherited. Enable the Mist appearance override (Environment, Local Level) to edit this Local Level's own.");
+        InspectorLayout::TextDisabled("Inherited. Enable the Mist appearance override (Environment, Local Level) to edit this Local Level's own.");
         return;
     }
 
@@ -1593,12 +1758,12 @@ void Editor::DrawMistRenderingControls(IDemoScene& scene)
 
     if(!editable)
     {
-        ImGui::TextDisabled("The mist's appearance is edited in a stopped scene.");
+        InspectorLayout::TextDisabled("The mist's appearance is edited in a stopped scene.");
     }
 
     if(!m_mistRenderingStatus.empty())
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_mistRenderingStatus.c_str());
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_mistRenderingStatus.c_str());
     }
 
     if(!editable || !changed)

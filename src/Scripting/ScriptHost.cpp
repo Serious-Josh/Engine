@@ -45,6 +45,7 @@ constexpr const char* EAScriptSource =
     "    void OnContactEnd(const SceneObject &in other) {}\n"
     "    void OnTriggerEnter(const SceneObject &in other) {}\n"
     "    void OnTriggerExit(const SceneObject &in other) {}\n"
+    "    void OnMatterImpact(const Vector3 &in position, float energy, const string &in kind) {}\n"
     "}\n";
 constexpr const char* OwnerProperty = "eaOwner_";
 
@@ -770,6 +771,7 @@ struct ScriptHost::Impl
     WeatherService* weather = nullptr;
     LevelService* levels = nullptr;
     SaveService* saves = nullptr;
+    MatterService* matter = nullptr;
     std::size_t logCount = 0;
     // Next behaviour module name suffix (BuildClosure).
     std::uint64_t moduleSerial = 0;
@@ -2172,6 +2174,95 @@ struct ScriptHost::Impl
         generic->SetReturnByte(WeatherCall(generic, [](WeatherService& weather) { return weather.Resume(); }) ? 1 : 0);
     }
 
+    // Matter MP6: runs one Matter call; `fallback` without Matter or on any failure.
+    template<typename Value, typename Call>
+    static Value MatterCall(asIScriptGeneric* generic, Value fallback, Call call)
+    {
+        Impl& state = State(generic);
+
+        try
+        {
+            return state.matter && state.executing && state.owner == std::this_thread::get_id() ? call(*state.matter) : fallback;
+        }
+        catch(...)
+        {
+            return fallback;
+        }
+    }
+
+    static void MatterSpawnBurst(asIScriptGeneric* generic)
+    {
+        const ScriptVector3& position = *static_cast<const ScriptVector3*>(generic->GetArgObject(1));
+        MatterBurstRequest request;
+        request.substance = *static_cast<const std::string*>(generic->GetArgObject(0));
+        request.position[0] = position.x;
+        request.position[1] = position.y;
+        request.position[2] = position.z;
+        request.count = generic->GetArgDWord(2);
+        request.speed = generic->GetArgFloat(3);
+        request.spreadDegrees = generic->GetArgFloat(4);
+        generic->SetReturnByte(MatterCall(generic, false, [&](MatterService& matter) { return matter.SpawnBurst(request); }) ? 1 : 0);
+    }
+
+    static void MatterSpawnEmitterBurst(asIScriptGeneric* generic)
+    {
+        const ObjectHandle& emitter = *static_cast<const ObjectHandle*>(generic->GetArgObject(0));
+        const ScriptVector3& position = *static_cast<const ScriptVector3*>(generic->GetArgObject(1));
+        generic->SetReturnByte(MatterCall(generic, false, [&](MatterService& matter)
+        {
+            if(!State(generic).Resolves(emitter))
+            {
+                return false;
+            }
+
+            MatterBurstRequest request;
+            request.emitterKey = State(generic).resolver->GetObjectKey(emitter.slot);
+            request.position[0] = position.x;
+            request.position[1] = position.y;
+            request.position[2] = position.z;
+            request.count = generic->GetArgDWord(2);
+            return matter.SpawnBurst(request);
+        }) ? 1 : 0);
+    }
+
+    static void MatterSetEmitterRate(asIScriptGeneric* generic)
+    {
+        const ObjectHandle& emitter = *static_cast<const ObjectHandle*>(generic->GetArgObject(0));
+        const float rate = generic->GetArgFloat(1);
+        generic->SetReturnByte(MatterCall(generic, false, [&](MatterService& matter)
+        {
+            return State(generic).Resolves(emitter) && matter.SetEmitterRate(State(generic).resolver->GetObjectKey(emitter.slot), rate);
+        }) ? 1 : 0);
+    }
+
+    static void MatterSetVolumeEnabled(asIScriptGeneric* generic)
+    {
+        const ObjectHandle& volume = *static_cast<const ObjectHandle*>(generic->GetArgObject(0));
+        const bool enabled = generic->GetArgByte(1) != 0;
+        generic->SetReturnByte(MatterCall(generic, false, [&](MatterService& matter)
+        {
+            return State(generic).Resolves(volume) && matter.SetVolumeEnabled(State(generic).resolver->GetObjectKey(volume.slot), enabled);
+        }) ? 1 : 0);
+    }
+
+    static void MatterEmitFromImpact(asIScriptGeneric* generic)
+    {
+        const ScriptVector3& position = *static_cast<const ScriptVector3*>(generic->GetArgObject(0));
+        const float place[3] = {position.x, position.y, position.z};
+        const float speed = generic->GetArgFloat(1);
+        const float area = generic->GetArgFloat(2);
+        generic->SetReturnDWord(MatterCall(generic, 0u, [&](MatterService& matter) { return matter.EmitFromImpact(place, speed, area); }));
+    }
+
+    static void MatterGetVolumeCount(asIScriptGeneric* generic)
+    {
+        const ObjectHandle& volume = *static_cast<const ObjectHandle*>(generic->GetArgObject(0));
+        generic->SetReturnDWord(MatterCall(generic, 0u, [&](MatterService& matter)
+        {
+            return State(generic).Resolves(volume) ? matter.GetVolumeCount(State(generic).resolver->GetObjectKey(volume.slot)) : 0u;
+        }));
+    }
+
     static void InputIsKeyDown(asIScriptGeneric* generic)
     {
         InputQuery(generic, false);
@@ -2785,6 +2876,21 @@ Result ScriptHost::InitializeWithLogDeclaration(const char* declaration)
             &state));
         require(candidate->RegisterGlobalFunction("SceneObject Resolve(const string &in)", asFUNCTION(Impl::WorldResolve), asCALL_GENERIC,
             &state));
+
+        // Matter MP6 (design 12.4): bursts, emitter rates, volumes on and off, the water system's impact spray, volume counts.
+        require(candidate->SetDefaultNamespace("Matter"));
+        require(candidate->RegisterGlobalFunction("bool SpawnBurst(const string &in substance, const Vector3 &in position, uint count, "
+            "float speed = 1, float spread = 180)", asFUNCTION(Impl::MatterSpawnBurst), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool SpawnBurst(const SceneObject &in emitter, const Vector3 &in position, uint count)",
+            asFUNCTION(Impl::MatterSpawnEmitterBurst), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool SetEmitterRate(const SceneObject &in emitter, float rate)",
+            asFUNCTION(Impl::MatterSetEmitterRate), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("bool SetVolumeEnabled(const SceneObject &in volume, bool enabled)",
+            asFUNCTION(Impl::MatterSetVolumeEnabled), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("uint EmitFromImpact(const Vector3 &in position, float speed, float area)",
+            asFUNCTION(Impl::MatterEmitFromImpact), asCALL_GENERIC, &state));
+        require(candidate->RegisterGlobalFunction("uint GetVolumeCount(const SceneObject &in volume)",
+            asFUNCTION(Impl::MatterGetVolumeCount), asCALL_GENERIC, &state));
 
         // Decal phase P3: runtime decals and the accumulation amounts.
         require(candidate->SetDefaultNamespace("Decals"));
@@ -3594,6 +3700,18 @@ Result ScriptHost::DeliverLevelEvent(InstanceID instance, LevelEventName event, 
     }, limits);
 }
 
+Result ScriptHost::DeliverMatterImpact(InstanceID instance, const float (&position)[3], float energy, const std::string& kind,
+    ExecutionLimits limits)
+{
+    ScriptVector3 place{position[0], position[1], position[2]};
+    std::string name = kind;
+    return Deliver(instance, "void OnMatterImpact(const Vector3 &in, float, const string &in)", [&](void* opaque)
+    {
+        auto& context = *static_cast<asIScriptContext*>(opaque);
+        return context.SetArgObject(0, &place) >= 0 && context.SetArgFloat(1, energy) >= 0 && context.SetArgObject(2, &name) >= 0;
+    }, limits);
+}
+
 Result ScriptHost::DeliverTouch(InstanceID instance, TouchEventName event, std::optional<std::uint32_t> other, ExecutionLimits limits)
 {
     static constexpr const char* Declarations[] = {"void OnContactBegin(const SceneObject &in)", "void OnContactEnd(const SceneObject &in)",
@@ -3688,5 +3806,10 @@ void ScriptHost::SetSaveService(SaveService* saves) noexcept
 void ScriptHost::SetWeatherService(WeatherService* weather) noexcept
 {
     m_impl->weather = weather;
+}
+
+void ScriptHost::SetMatterService(MatterService* matter) noexcept
+{
+    m_impl->matter = matter;
 }
 }

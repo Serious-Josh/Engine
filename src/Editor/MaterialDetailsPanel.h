@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Editor/AssetPicker.h"
 #include "assets/AssetRecord.h"
 #include "assets/MaterialAssetData.h"
 #include "assets/MaterialSavedRevision.h"
@@ -101,6 +102,12 @@ public:
     void DrawConflictPopup(const ProjectPaths& paths, const ProjectAssetRegistry& registry, bool protectedAction);
 
     bool HasUnsavedChanges() const;
+
+    // Ctrl+S on this material's tab: write pending edits on the next Update without waiting for the autosave idle time.
+    void RequestSaveNow() noexcept
+    {
+        m_saveNowRequested = true;
+    }
     LeaveDecision DrawUnsavedConfirmation(const ProjectPaths& paths, const ProjectAssetRegistry& registry);
     void Revert();
 
@@ -194,23 +201,6 @@ private:
         bool visible = false;
     };
 
-    // The picker's folder contents: the child folders and the registered textures inside the canonical Textures folder.
-    // Scanning canonicalizes every entry (tens of microseconds each), so a scan is kept until the folder, the Textures
-    // directory or the texture choices change, or TexturePickerRescanInterval passes (changes made outside the Editor).
-    struct TexturePickerListing
-    {
-        std::filesystem::path texturesDirectory;
-        std::filesystem::path folder;
-        std::uint64_t choicesGeneration = 0;
-        std::chrono::steady_clock::time_point scannedAt{};
-
-        bool texturesAvailable = false;
-        bool readError = false;
-        std::vector<std::filesystem::path> folders;
-        // Indices into m_textureChoices, in its order.
-        std::vector<std::size_t> textures;
-    };
-
     // Close-range displacement: the material's height texture precision (the Geometry group's 8-bit warning), cached
     // per reference until a switch.
     struct HeightPrecision
@@ -224,8 +214,6 @@ private:
     };
 
     class PropertyRows;
-
-    static constexpr std::chrono::seconds TexturePickerRescanInterval{2};
 
     // Header, search and categories.
     void DrawHeader(const ProjectPaths& paths, const ProjectAssetRegistry& registry);
@@ -255,14 +243,11 @@ private:
         std::string* error = nullptr);
     void DrawTexturePicker(TextureSlot slot);
     void DrawTexturePickerContents(TextureSlot slot);
-    void DrawTextureGrid(TextureSlot slot);
-    bool DrawTextureTile(const AssetRecord& texture, float extent, bool selected);
     bool TexturePickerMatches(TextureSlot slot) const;
     std::optional<std::string>* GetTextureSlot(TextureSlot slot);
     bool ApplyTextureSelection(const AssetRecord* texture);
     void RefreshTextureChoices();
     void PruneTextureThumbnailRequests(std::map<std::string, TextureThumbnailRequest>& requests, bool all);
-    const TexturePickerListing& GetTexturePickerListing();
     AssetAvailability ResolveAvailability(const AssetID& id);
     bool TextureSelectionValid() const;
     HeightPrecision QueryHeightPrecision(const std::string& reference);
@@ -292,6 +277,7 @@ private:
     PersistenceState m_persistenceState = PersistenceState::Saved;
     double m_lastPropertyChangeTime = 0.0;
     bool m_saveScheduled = false;
+    bool m_saveNowRequested = false;
     bool m_leaveFlushAttempted = false;
     bool m_showConflictConfirmation = false;
     bool m_externalConflict = false;
@@ -326,17 +312,16 @@ private:
 
     // Popup identity changes on every material load, including Refresh.
     unsigned int m_texturePickerGeneration = 0;
-    std::array<char, 128> m_textureSearch{};
+    // Assets in any folder (D5): every registered texture, flat, with search and narrow-to-folder.
+    AssetPicker m_textureList;
     std::vector<AssetRecord> m_texturePickerRegistry;
     std::vector<AssetRecord> m_textureChoices;
-    // Incremented whenever m_textureChoices is replaced or cleared, so listing indices never outlive it.
+    // Incremented whenever m_textureChoices is replaced or cleared.
     std::uint64_t m_textureChoicesGeneration = 0;
-    std::optional<TexturePickerListing> m_texturePickerListing;
     std::optional<TexturePickerIdentity> m_texturePicker;
     std::map<std::string, TextureThumbnailRequest> m_texturePickerRequests;
     std::map<std::string, TextureThumbnailRequest> m_inlineTileRequests;
     std::string m_texturePickerError;
-    std::filesystem::path m_texturePickerFolder;
     bool m_refreshTextureChoices = true;
     bool m_texturePickerDrawn = false;
 

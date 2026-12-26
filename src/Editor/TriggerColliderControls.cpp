@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/InspectorNumericDrag.h"
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Math/Math.h"
@@ -232,7 +233,7 @@ void Editor::DrawAddComponentControls(IDemoScene& scene)
     ImGui::SetCursorPosX(contentStart + (availableWidth - buttonWidth) * 0.5f);
     ImGui::BeginDisabled(blocked);
 
-    if(ImGui::Button("Add Component", ImVec2(buttonWidth, 0.0f)))
+    if(InspectorLayout::Button("Add Component", ImVec2(buttonWidth, 0.0f)))
     {
         m_componentSearch.fill(0);
         m_focusComponentSearch = true;
@@ -281,7 +282,7 @@ void Editor::DrawAddComponentControls(IDemoScene& scene)
         }
 
         ImGui::SetNextItemWidth(ImGui::GetFontSize() * 16.0f);
-        const bool searchEnter = ImGui::InputTextWithHint("##ComponentSearch", "Search components...",
+        const bool searchEnter = InspectorLayout::InputTextWithHint("##ComponentSearch", "Search components...",
             m_componentSearch.data(), m_componentSearch.size(), ImGuiInputTextFlags_EnterReturnsTrue);
         std::string query(m_componentSearch.data());
         std::transform(query.begin(), query.end(), query.begin(), [](unsigned char character)
@@ -345,7 +346,7 @@ void Editor::DrawAddComponentControls(IDemoScene& scene)
 
             if(!entry.available)
             {
-                ImGui::TextWrapped("%s", entry.reason.c_str());
+                InspectorLayout::TextLine("%s", entry.reason.c_str());
             }
 
             if(clicked && entry.available && addKey.empty())
@@ -356,11 +357,11 @@ void Editor::DrawAddComponentControls(IDemoScene& scene)
 
         if(!anyAvailable)
         {
-            ImGui::TextDisabled("No components available.");
+            InspectorLayout::TextDisabled("No components available.");
         }
         else if(eligibleMatches == 0)
         {
-            ImGui::TextDisabled("No matching components.");
+            InspectorLayout::TextDisabled("No matching components.");
         }
 
         // Enter adds the only eligible match.
@@ -468,6 +469,24 @@ void Editor::DrawAddComponentControls(IDemoScene& scene)
                 {
                     // A decal without a material; the Inspector then picks or creates one.
                     committed = CommitObjectDecal(scene, *current, std::nullopt, DecalComponent{});
+                }
+                else if(addKey == "matter_volume" && !latest.matterVolume)
+                {
+                    // A volume over the object's unit box; scale the object to size it.
+                    committed = CommitObjectMatter(scene, *current, std::optional<MatterVolumeComponent>(),
+                        std::optional<MatterVolumeComponent>(MatterVolumeComponent{}));
+                }
+                else if(addKey == "matter_surface" && !latest.matterSurface)
+                {
+                    // Matter MP4: a cold surface (5 C) by default.
+                    committed = CommitObjectMatter(scene, *current, std::optional<MatterSurfaceComponent>(),
+                        std::optional<MatterSurfaceComponent>(MatterSurfaceComponent{}));
+                }
+                else if(addKey == "matter_emitter" && !latest.matterEmitter)
+                {
+                    // An emitter without a substance; the Inspector then picks one.
+                    committed = CommitObjectMatter(scene, *current, std::optional<MatterEmitterComponent>(),
+                        std::optional<MatterEmitterComponent>(MatterEmitterComponent{}));
                 }
                 else if(addKey == "post_volume" && !latest.postVolume)
                 {
@@ -669,7 +688,7 @@ void Editor::DrawObjectTriggerColliderControls(IDemoScene& scene)
 
         if(!m_triggerEditStatus.empty())
         {
-            ImGui::TextWrapped("%s", m_triggerEditStatus.c_str());
+            InspectorLayout::TextLine("%s", m_triggerEditStatus.c_str());
         }
 
         return;
@@ -679,11 +698,11 @@ void Editor::DrawObjectTriggerColliderControls(IDemoScene& scene)
     ImGui::PushID(selection->objectID.c_str());
     ImGui::PushID("TriggerCollider");
     ImGui::Separator();
-    ImGui::TextUnformatted("Trigger Collider");
+    InspectorLayout::TextUnformatted("Trigger Collider");
     ImGui::SameLine();
     ImGui::BeginDisabled(!ResolveComponentEditTarget(scene));
 
-    if(ImGui::SmallButton("..."))
+    if(InspectorLayout::SmallButton("..."))
     {
         m_triggerManagementPopup = ComponentPopupTarget{
             *m_historySession, *selection, m_historyEpoch, ImGui::GetID("TriggerManagement")};
@@ -734,7 +753,7 @@ void Editor::DrawObjectTriggerColliderControls(IDemoScene& scene)
     {
         int shape = static_cast<int>(object.triggerCollider->colliderType);
 
-        if(ImGui::Combo("Trigger Shape", &shape, "Box\0Sphere\0Capsule\0"))
+        if(InspectorLayout::Combo("Trigger Shape", &shape, "Box\0Sphere\0Capsule\0"))
         {
             auto edited = *object.triggerCollider;
             edited.colliderType = static_cast<ColliderType>(shape);
@@ -785,7 +804,7 @@ void Editor::DrawObjectTriggerColliderControls(IDemoScene& scene)
 
     if(!m_triggerEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_triggerEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_triggerEditStatus.c_str());
     }
 
     ImGui::PopID();

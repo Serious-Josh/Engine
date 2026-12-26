@@ -385,6 +385,8 @@ class RayTracingSceneResources
     // candidate or retired membership (conservatively: they go within a few frames). The scene catalog frees an asset only
     // when this is false, so no pointer-keyed entry can alias a later asset at the same address.
     bool ReferencesMesh(const Mesh* mesh) const;
+    // What makes ReferencesMesh true (diagnostics); nullptr when nothing references the mesh.
+    const char* DescribeMeshReference(const Mesh* mesh) const;
     bool ReferencesMaterial(const Material* material) const;
     // A registry entry of an evicting mesh holds its BLAS: the next residency candidate compacts the registry.
     void RequestRegistryCompaction() noexcept

@@ -2,6 +2,7 @@
 // entity's owning level, the frame-wide environment and sun (approved decisions A1/B1) and the shared light count. Nothing here
 // edits; World editing arrives in W5.
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 
 #include "DemoContent/FileBackedDemoScene.h"
 #include "Scene/LightComponent.h"
@@ -49,14 +50,14 @@ void Editor::DrawCompositeWorldInspection(FileBackedDemoScene& owner)
 {
     const CompositeWorld* composite = owner.GetCompositeWorld();
 
-    if(!composite || !ImGui::CollapsingHeader("About this World"))
+    if(!composite || !InspectorLayout::CollapsingHeader("About this World"))
     {
         return;
     }
 
     const ImVec4 note(1.0f, 0.75f, 0.3f, 1.0f);
-    ImGui::Text("World: %s", composite->worldName.c_str());
-    ImGui::TextDisabled("%s", composite->worldRelativePath.generic_string().c_str());
+    InspectorLayout::Text("World: %s", composite->worldName.c_str());
+    InspectorLayout::TextDisabled("%s", composite->worldRelativePath.generic_string().c_str());
 
     // Frame-wide policies.
     ImGui::SeparatorText("Frame");
@@ -75,15 +76,15 @@ void Editor::DrawCompositeWorldInspection(FileBackedDemoScene& owner)
 
     if(!composite->suppressedDirectionalLights.empty())
     {
-        ImGui::TextColored(note, "%zu other enabled Directional Light(s) do not illuminate this preview (one sun per frame).",
+        InspectorLayout::TextColored(note, "%zu other enabled Directional Light(s) do not illuminate this preview (one sun per frame).",
             composite->suppressedDirectionalLights.size());
     }
 
-    ImGui::Text("Light components: %zu (shared by all levels)", composite->lightCount);
+    InspectorLayout::Text("Light components: %zu (shared by all levels)", composite->lightCount);
 
     if(!composite->unverifiedScenes.empty())
     {
-        ImGui::TextColored(note, "Membership not verified against %zu unreadable project scene(s); one of them could also list these "
+        InspectorLayout::TextColored(note, "Membership not verified against %zu unreadable project scene(s); one of them could also list these "
             "Local Levels.", composite->unverifiedScenes.size());
 
         if(ImGui::IsItemHovered())
@@ -98,7 +99,7 @@ void Editor::DrawCompositeWorldInspection(FileBackedDemoScene& owner)
             ImGui::SetTooltip("%s", problems.c_str());
         }
     }
-    ImGui::TextDisabled("AIR: World simulation settings only; Local voxel bakes are not combined (no solids).");
+    InspectorLayout::TextDisabled("AIR: World simulation settings only; Local voxel bakes are not combined (no solids).");
 
     // The selected entity's owner.
     ImGui::SeparatorText("Selection");
@@ -108,7 +109,7 @@ void Editor::DrawCompositeWorldInspection(FileBackedDemoScene& owner)
 
     if(!entity)
     {
-        ImGui::TextDisabled("No entity selected.");
+        InspectorLayout::TextDisabled("No entity selected.");
     }
     else if(entity->kind == CompositeWorld::EntityKind::LevelRoot)
     {
@@ -130,17 +131,17 @@ void Editor::DrawCompositeWorldInspection(FileBackedDemoScene& owner)
         const CompositeWorld::Level& level = composite->levels[index];
         ImGui::PushID(level.id.c_str());
 
-        if(ImGui::TreeNode("level", "%s (%zu entities, %zu lights)", level.name.c_str(), level.entityCount, level.lightCount))
+        if(InspectorLayout::TreeNode("level", "%s (%zu entities, %zu lights)", level.name.c_str(), level.entityCount, level.lightCount))
         {
             const auto& placement = level.placement;
-            ImGui::TextDisabled("%s", level.relativePath.generic_string().c_str());
-            ImGui::Text("Position: %.3f, %.3f, %.3f m", placement.position.x, placement.position.y, placement.position.z);
-            ImGui::Text("Rotation: %.2f, %.2f, %.2f deg", placement.rotation.x * degrees, placement.rotation.y * degrees,
+            InspectorLayout::TextDisabled("%s", level.relativePath.generic_string().c_str());
+            InspectorLayout::Text("Position: %.3f, %.3f, %.3f m", placement.position.x, placement.position.y, placement.position.z);
+            InspectorLayout::Text("Rotation: %.2f, %.2f, %.2f deg", placement.rotation.x * degrees, placement.rotation.y * degrees,
                 placement.rotation.z * degrees);
 
             if(level.differencesFromWorld.empty())
             {
-                ImGui::TextDisabled("Environment: same as the World's.");
+                InspectorLayout::TextDisabled("Environment: same as the World's.");
             }
             else
             {
@@ -178,7 +179,7 @@ void Editor::DrawCompositeDocuments(FileBackedDemoScene& owner, const CompositeW
         return index == 0 ? "World '" + composite.worldName + "'" : "Local Level '" + composite.levels[index - 1].name + "'";
     };
 
-    ImGui::TextDisabled("Edits go to each entity's owning document. Select a Local Level node to move or rotate it (no scale).");
+    InspectorLayout::TextDisabled("Edits go to each entity's owning document. Select a Local Level node to move or rotate it (no scale).");
 
     // New entities join the editing context (an entity's duplicate stays in its source's level).
     const std::string& editing = owner.GetEditingLevel();
@@ -192,7 +193,7 @@ void Editor::DrawCompositeDocuments(FileBackedDemoScene& owner, const CompositeW
         }
     }
 
-    if(ImGui::BeginCombo("New entities in", preview.c_str()))
+    if(InspectorLayout::BeginCombo("New entities in", preview.c_str()))
     {
         if(ImGui::Selectable(("World '" + composite.worldName + "'").c_str(), editing == composite.worldID))
         {
@@ -222,10 +223,10 @@ void Editor::DrawCompositeDocuments(FileBackedDemoScene& owner, const CompositeW
 
         anyDirty = true;
         ImGui::PushID(static_cast<int>(index));
-        ImGui::Text("* %s", label(index).c_str());
+        InspectorLayout::Text("* %s", label(index).c_str());
         ImGui::SameLine();
 
-        if(ImGui::SmallButton("Save"))
+        if(InspectorLayout::SmallButton("Save"))
         {
             m_compositeSaveRequest = std::optional<std::size_t>(index);
             m_compositeDirtyCountdown = 0;
@@ -236,12 +237,12 @@ void Editor::DrawCompositeDocuments(FileBackedDemoScene& owner, const CompositeW
 
     if(!anyDirty)
     {
-        ImGui::TextDisabled("All documents saved.");
+        InspectorLayout::TextDisabled("All documents saved.");
     }
 
     ImGui::BeginDisabled(!anyDirty);
 
-    if(ImGui::Button("Save All"))
+    if(InspectorLayout::Button("Save All"))
     {
         m_compositeSaveRequest = std::optional<std::size_t>{};
         m_compositeDirtyCountdown = 0;
@@ -251,6 +252,6 @@ void Editor::DrawCompositeDocuments(FileBackedDemoScene& owner, const CompositeW
 
     if(!m_compositeSaveStatus.empty())
     {
-        ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_compositeSaveStatus.c_str());
+        InspectorLayout::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "%s", m_compositeSaveStatus.c_str());
     }
 }

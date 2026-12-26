@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/InspectorNumericDrag.h"
 #include "Editor/ExposureControls.h"
 #include "Editor/PostProcessControls.h"
@@ -263,7 +264,7 @@ void Editor::DrawObjectCameraControls(IDemoScene& scene)
 
         if(!m_cameraEditStatus.empty())
         {
-            ImGui::TextWrapped("%s", m_cameraEditStatus.c_str());
+            InspectorLayout::TextLine("%s", m_cameraEditStatus.c_str());
         }
 
         return;
@@ -273,11 +274,11 @@ void Editor::DrawObjectCameraControls(IDemoScene& scene)
     ImGui::PushID(selection->objectID.c_str());
     ImGui::PushID("Camera");
     ImGui::Separator();
-    ImGui::TextUnformatted("Camera");
+    InspectorLayout::TextUnformatted("Camera");
     ImGui::SameLine();
     ImGui::BeginDisabled(blocked);
 
-    if(ImGui::SmallButton("..."))
+    if(InspectorLayout::SmallButton("..."))
     {
         m_cameraManagementPopup = ComponentPopupTarget{
             *m_historySession, *selection, m_historyEpoch, ImGui::GetID("CameraManagement")};
@@ -326,14 +327,14 @@ void Editor::DrawObjectCameraControls(IDemoScene& scene)
     const CameraComponent camera = *object.camera;
     bool enabled = camera.enabled;
 
-    if(ImGui::Checkbox("Enabled", &enabled) && !blocked)
+    if(InspectorLayout::Checkbox("Enabled", &enabled) && !blocked)
     {
         auto edited = camera;
         edited.enabled = enabled;
         CommitObjectCamera(scene, *selection, object.camera, edited);
     }
 
-    ImGui::TextUnformatted("Projection: Perspective");
+    InspectorLayout::TextUnformatted("Projection: Perspective");
 
     for(size_t index = 0; index < fields.size(); ++index)
     {
@@ -366,7 +367,7 @@ void Editor::DrawObjectCameraControls(IDemoScene& scene)
     bool main = camera.main;
 
     // Checking transfers Main from any other Camera in one undoable edit; unchecking leaves none.
-    if(ImGui::Checkbox("Main Camera", &main) && !blocked)
+    if(InspectorLayout::Checkbox("Main Camera", &main) && !blocked)
     {
         CommitCameraMainDesignation(scene, *selection, main);
     }
@@ -398,7 +399,7 @@ void Editor::DrawObjectCameraControls(IDemoScene& scene)
 
     if(!m_cameraEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_cameraEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_cameraEditStatus.c_str());
     }
 
     ImGui::PopID();

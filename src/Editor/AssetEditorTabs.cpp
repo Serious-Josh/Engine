@@ -1,4 +1,5 @@
 #include "AssetEditorTabs.h"
+#include "Editor/SubstanceEditorPanel.h"
 
 #include "MaterialDetailsPanel.h"
 #include "MeshDetailsPanel.h"
@@ -48,6 +49,14 @@ namespace
         {
             draw.AddCircle(point(8.0f, 8.0f), 6.0f * scale, color, 16, thickness);
             draw.AddBezierQuadratic(point(3.0f, 6.5f), point(8.0f, 9.5f), point(13.0f, 6.5f), color, thickness, 8);
+        }
+        else if(kind == static_cast<int>(AssetEditorTabKind::Substance))
+        {
+            // Substance: a few particles.
+            draw.AddCircleFilled(point(5.0f, 10.0f), 2.2f * scale, color);
+            draw.AddCircleFilled(point(10.5f, 5.0f), 1.8f * scale, color);
+            draw.AddCircleFilled(point(11.5f, 11.5f), 1.4f * scale, color);
+            draw.AddCircleFilled(point(4.5f, 4.0f), 1.0f * scale, color);
         }
         else
         {
@@ -348,7 +357,8 @@ AssetEditorTabs::StripActions AssetEditorTabs::DrawStrip(const EditorWorkspaceRe
 
                 if(hovered && !closeHovered)
                 {
-                    const std::string kindName = tab.kind == AssetEditorTabKind::Material ? "Material" : "Mesh";
+                    const std::string kindName = tab.kind == AssetEditorTabKind::Material ? "Material" :
+                        tab.kind == AssetEditorTabKind::Substance ? "Substance" : "Mesh";
                     ImGui::SetTooltip("%s: %s%s", kindName.c_str(), tab.name.c_str(),
                         tab.unsaved ? "\nUnsaved changes" : "");
                 }

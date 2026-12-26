@@ -119,6 +119,13 @@ const AreaLightTextures::Entry& AreaLightTextures::Resolve(ID3D12Device* device,
     ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const std::filesystem::path& root,
     const std::string& relativePath)
 {
+    return Resolve(device, descriptorHeap, commandList, upload, root, relativePath, Options{});
+}
+
+const AreaLightTextures::Entry& AreaLightTextures::Resolve(ID3D12Device* device, DescriptorHeap& descriptorHeap,
+    ID3D12GraphicsCommandList* commandList, UploadBuffer& upload, const std::filesystem::path& root,
+    const std::string& relativePath, const Options& options)
+{
     if(relativePath.empty() || !device || !commandList)
     {
         return m_invalid;
@@ -126,9 +133,15 @@ const AreaLightTextures::Entry& AreaLightTextures::Resolve(ID3D12Device* device,
 
     const std::filesystem::path path = root.empty() ? std::filesystem::path(relativePath) :
         root / std::filesystem::path(relativePath);
+    const std::string label = options.label ? options.label : "Area light source texture";
+    const bool defaultOptions = !options.keepLuminance && !options.load && label == "Area light source texture";
+    // Area lights keep their key (the path); other users of the cache are keyed apart.
+    const std::string key = defaultOptions ? relativePath : label + (options.keepLuminance ? "|L|" : "|") + relativePath;
     std::error_code error;
-    const std::filesystem::file_time_type writeTime = std::filesystem::last_write_time(path, error);
-    const auto found = m_slots.find(relativePath);
+    // A cooked texture never changes; a file is read again when its time changes.
+    const std::filesystem::file_time_type writeTime = options.load ? std::filesystem::file_time_type{} :
+        std::filesystem::last_write_time(path, error);
+    const auto found = m_slots.find(key);
 
     // A changed file is read again (the old texture stays alive until the renderer shuts down, so in-flight frames keep it).
     if(found != m_slots.end() && (error || found->second.writeTime == writeTime))
@@ -140,11 +153,12 @@ const AreaLightTextures::Entry& AreaLightTextures::Resolve(ID3D12Device* device,
     slot.writeTime = writeTime;
     HDRImageData image;
 
-    if(error || !ImageLoader::LoadHDR(path, image) || image.width == 0 || image.height == 0 ||
-        image.pixels.size() < std::size_t(image.width) * image.height * 4u)
+    const bool loaded = options.load ? options.load(image) : !error && ImageLoader::LoadHDR(path, image);
+
+    if(!loaded || image.width == 0 || image.height == 0 || image.pixels.size() < std::size_t(image.width) * image.height * 4u)
     {
-        Log::Warning("Area light source texture " + path.string() + " could not be read; the light is untextured.");
-        Slot& stored = m_slots[relativePath];
+        Log::Warning(label + " " + path.string() + " could not be read; the light is untextured.");
+        Slot& stored = m_slots[key];
         stored.entry = Entry{};
         stored.writeTime = writeTime;
         return stored.entry;
@@ -191,8 +205,8 @@ const AreaLightTextures::Entry& AreaLightTextures::Resolve(ID3D12Device* device,
 
     if(!(luminance > 1.0e-8) || !std::isfinite(luminance))
     {
-        Log::Warning("Area light source texture " + path.string() + " is black; the light is untextured.");
-        Slot& stored = m_slots[relativePath];
+        Log::Warning(label + " " + path.string() + " is black; the light is untextured.");
+        Slot& stored = m_slots[key];
         stored.entry = Entry{};
         stored.writeTime = writeTime;
         return stored.entry;
@@ -204,11 +218,11 @@ const AreaLightTextures::Entry& AreaLightTextures::Resolve(ID3D12Device* device,
     if(!texture->InitializeMipmapped(device, levels.front().width, levels.front().height, mipLevels,
         DXGI_FORMAT_R16G16B16A16_FLOAT) || !texture->CreateSRV(device, descriptorHeap))
     {
-        Log::Warning("Area light source texture " + path.string() + " could not be created; the light is untextured.");
+        Log::Warning(label + " " + path.string() + " could not be created; the light is untextured.");
         return m_invalid;
     }
 
-    texture->GetResource()->SetName(L"Area Light Source Texture");
+    texture->GetResource()->SetName(defaultOptions ? L"Area Light Source Texture" : L"Celestial Texture");
 
     for(unsigned int mip = 0; mip < mipLevels; ++mip)
     {
@@ -231,7 +245,7 @@ const AreaLightTextures::Entry& AreaLightTextures::Resolve(ID3D12Device* device,
         if(upload.Allocate(staged.data(), staged.size() * sizeof(std::uint16_t), D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT,
             location) == 0 || !location.resource)
         {
-            Log::Warning("Area light source texture " + path.string() + " could not be uploaded this frame.");
+            Log::Warning(label + " " + path.string() + " could not be uploaded this frame.");
             texture->Shutdown();
             return m_invalid;
         }
@@ -263,6 +277,22 @@ const AreaLightTextures::Entry& AreaLightTextures::Resolve(ID3D12Device* device,
     }
 
     slot.entry.averageLuminance = float(luminance);
+    slot.entry.width = levels.front().width;
+    slot.entry.height = levels.front().height;
+
+    if(options.keepLuminance)
+    {
+        auto texelLuminance = std::make_shared<std::vector<float>>(std::size_t(slot.entry.width) * slot.entry.height);
+
+        for(std::size_t texel = 0; texel < texelLuminance->size(); ++texel)
+        {
+            const float* rgb = &levels.front().pixels[texel * 4u];
+            (*texelLuminance)[texel] = 0.2126f * rgb[0] + 0.7152f * rgb[1] + 0.0722f * rgb[2];
+        }
+
+        slot.entry.luminance = std::move(texelLuminance);
+    }
+
     slot.texture = std::move(texture);
 
     // A replaced texture is kept (frames in flight may read it); only its entry changes.
@@ -271,7 +301,7 @@ const AreaLightTextures::Entry& AreaLightTextures::Resolve(ID3D12Device* device,
         m_retired.push_back(std::move(found->second.texture));
     }
 
-    Slot& stored = m_slots[relativePath];
+    Slot& stored = m_slots[key];
     stored = std::move(slot);
     return stored.entry;
 }

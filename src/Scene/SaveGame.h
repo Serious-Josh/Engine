@@ -147,6 +147,9 @@ namespace SaveGames
         std::optional<std::map<std::string, bool>> heldLevels;
         // WeatherSystem::SaveState; empty without weather.
         std::vector<std::byte> weather;
+        // Matter MP6 (design 12.2): the live particles of the Matter Volumes whose Save option is on (Engine's encoding,
+        // EngineMatterWeather.cpp); empty without them and in a save from before version 4.
+        std::vector<std::byte> matter;
     };
 
     const Ecs::DescriptorRegistry& StateDescriptors();

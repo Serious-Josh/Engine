@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 
 #include "assets/ProjectAssetRegistry.h"
 #include "DemoContent/FileBackedDemoScene.h"
@@ -32,15 +33,15 @@ struct Edit
 
 void DrawSource(StreamingSourceComponent& source, Edit& edit)
 {
-    edit.AddInstant(ImGui::Checkbox("Enabled", &source.enabled));
+    edit.AddInstant(InspectorLayout::Checkbox("Enabled", &source.enabled));
     ImGui::SetItemTooltip("While the game runs, the World's Local Levels load and activate around this object.");
-    edit.Add(ImGui::DragFloat("Distance scale", &source.distanceScale, 0.01f, 0.01f, StreamingSourceComponent::MaximumDistanceScale, "%.2f"));
+    edit.Add(InspectorLayout::DragFloat("Distance scale", &source.distanceScale, 0.01f, 0.01f, StreamingSourceComponent::MaximumDistanceScale, "%.2f"));
     ImGui::SetItemTooltip("Multiplies every level's load and activation distances for this source.");
-    edit.Add(ImGui::DragFloat("Look-ahead (s)", &source.predictSeconds, 0.05f, 0.0f, StreamingSourceComponent::MaximumPredictSeconds, "%.2f"));
+    edit.Add(InspectorLayout::DragFloat("Look-ahead (s)", &source.predictSeconds, 0.05f, 0.0f, StreamingSourceComponent::MaximumPredictSeconds, "%.2f"));
     ImGui::SetItemTooltip("Levels near the place it will reach in this many seconds load too.");
-    edit.Add(ImGui::InputInt("Priority", &source.priority));
-    edit.AddInstant(ImGui::Checkbox("Triggers crossings", &source.drivesCrossings));
-    edit.AddInstant(ImGui::Checkbox("Decides the environment", &source.drivesEnvironment));
+    edit.Add(InspectorLayout::InputInt("Priority", &source.priority));
+    edit.AddInstant(InspectorLayout::Checkbox("Triggers crossings", &source.drivesCrossings));
+    edit.AddInstant(InspectorLayout::Checkbox("Decides the environment", &source.drivesEnvironment));
     ImGui::SetItemTooltip("The sky, fog and exposure follow the level this source is in.");
 }
 
@@ -49,7 +50,7 @@ void DrawSaveState(SaveStateComponent& state, Edit& edit)
     int policy = static_cast<int>(state.policy);
     const char* names[] = {"Save", "Session", "Reset"};
 
-    if(ImGui::Combo("Changes are kept", &policy, names, IM_ARRAYSIZE(names)))
+    if(InspectorLayout::Combo("Changes are kept", &policy, names, IM_ARRAYSIZE(names)))
     {
         state.policy = static_cast<SaveStateComponent::Policy>(policy);
         edit.AddInstant(true);
@@ -63,10 +64,10 @@ void DrawSaveState(SaveStateComponent& state, Edit& edit)
 
 void DrawCrossing(StreamingCrossingComponent& crossing, const LevelChoices& choices, Edit& edit)
 {
-    edit.AddInstant(ImGui::Checkbox("Enabled", &crossing.enabled));
+    edit.AddInstant(InspectorLayout::Checkbox("Enabled", &crossing.enabled));
     ImGui::SetItemTooltip("When a Streaming Source that triggers crossings enters the box, the levels under Load are loaded and those under\n"
         "Unload are unloaded. They stay that way until a source enters another crossing; leaving the box does nothing.");
-    edit.Add(ImGui::DragFloat3("Box size (m)", crossing.size.data(), 0.05f, 0.01f, StreamingCrossingComponent::MaximumSize, "%.2f"));
+    edit.Add(InspectorLayout::DragFloat3("Box size (m)", crossing.size.data(), 0.05f, 0.01f, StreamingCrossingComponent::MaximumSize, "%.2f"));
     int wanted = static_cast<int>(crossing.wanted);
     const char* names[] = {"Loaded", "Active"};
 
@@ -81,7 +82,7 @@ void DrawCrossing(StreamingCrossingComponent& crossing, const LevelChoices& choi
     };
     list("Load", "Entering the box loads these.", crossing.load, crossing.unload);
 
-    if(ImGui::Combo("Loads them as", &wanted, names, IM_ARRAYSIZE(names)))
+    if(InspectorLayout::Combo("Loads them as", &wanted, names, IM_ARRAYSIZE(names)))
     {
         crossing.wanted = static_cast<StreamingCrossingComponent::Wanted>(wanted);
         edit.AddInstant(true);
@@ -167,10 +168,10 @@ void Editor::DrawObjectStreamingControls(IDemoScene& scene, const ProjectAssetRe
         ImGui::PushID(title);
         ImGui::PushID(selection->objectID.c_str());
         ImGui::Separator();
-        ImGui::TextUnformatted(title);
+        InspectorLayout::TextUnformatted(title);
         ImGui::SameLine();
         ImGui::BeginDisabled(blocked);
-        const bool remove = ImGui::SmallButton("Remove");
+        const bool remove = InspectorLayout::SmallButton("Remove");
         const Value* draft = m_streamingDraft ? std::get_if<Value>(&*m_streamingDraft) : nullptr;
         Value edited = draft ? *draft : current;
         Edit edit;
@@ -209,6 +210,6 @@ void Editor::DrawObjectStreamingControls(IDemoScene& scene, const ProjectAssetRe
 
     if(!m_streamingEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_streamingEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_streamingEditStatus.c_str());
     }
 }

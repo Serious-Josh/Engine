@@ -72,8 +72,26 @@ struct AirCellRequest
 // AIR.4F F4.5.1b.1: the Editor's temperature points (EditorAirTemperature.hlsl): one round point per fluid piece of the cell holding each
 // block's point (the vectors' anchor placement), colored by the piece's ΔT. Always the whole window: at one-cell spacing, at most
 // 2 x 1,048,576 instances at the default size.
+// AIR humidity H2: what the temperature points show (EditorAirTemperature.hlsl).
+enum class AirPointQuantity : std::uint32_t
+{
+    // ΔT from the ambient (as before).
+    Temperature = 0,
+    // The air's relative humidity: brown when dry, cyan at saturation, white where supersaturated.
+    RelativeHumidity = 1,
+    // How far the air is above its dew point (K): white at saturation, red at the display range.
+    DewPointDepression = 2,
+    // Liquid water (g/m^3): grey without, white at a hundredth of the display range (1 g/m^3 at the default 100).
+    LiquidWater = 3,
+    // AIR humidity H3: the surface skin beside each piece: its temperature against the ambient (the temperature colors), or its water
+    // flux (cyan condensing, orange drying, full at a thousandth of the display range in g/m^2 s). Dark grey: no face.
+    SurfaceTemperature = 4,
+    CondensingFaces = 5
+};
+
 struct AirTemperatureRequest
 {
+    AirPointQuantity quantity = AirPointQuantity::Temperature;
     // One block per world-aligned 2^spacingExponent cells on a side (0 to 3: 1 to 8 cells).
     int spacingExponent = 1;
     // Kelvin from the ambient at which the color saturates (red above, blue below).
@@ -185,10 +203,11 @@ public:
     // AIR.4F F4.5.1b.1: the temperature points over the whole window, depth-tested without writing depth, in one instanced draw.
     // Returns the number of instances recorded (two per block; absent pieces draw nothing).
     std::uint32_t ExecuteTemperature(ID3D12GraphicsCommandList* commandList, DescriptorHeap& descriptorHeap, RenderTarget& viewportColor,
-        DepthBuffer& viewportDepth, const Matrix4& viewProjection, const AirFieldBinding& field, const AirTemperatureRequest& request) const;
+        DepthBuffer& viewportDepth, const Matrix4& viewProjection, const AirFieldBinding& field, const AirTemperatureRequest& request,
+        const AirMistBinding* mist = nullptr) const;
 
-    // viewProjection (16), AirFieldBinding (16), AirVectorParameters (16), range and point size (4).
-    static constexpr unsigned int TemperatureConstantCount = 52;
+    // viewProjection (16), AirFieldBinding (16), AirVectorParameters (16), range and point size (4), H2's quantity and humidity (8).
+    static constexpr unsigned int TemperatureConstantCount = 60;
 
     // AIR.4E.2: each fluid piece's divergence over the window (CSDivergence, one dispatch, then a transition for the draw), shown as
     // points like the temperature's in one instanced draw. `apertureIndex` is AirField::GetApertureIndex(). The divergence buffer (16 bytes

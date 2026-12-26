@@ -1,4 +1,5 @@
 #include "assets/ProjectAssetRename.h"
+#include "Editor/InspectorLayout.h"
 #include "assets/ProjectAssetDeletion.h"
 #include "assets/ProjectAssetResolver.h"
 #include "assets/ProjectTextureImportService.h"
@@ -10,6 +11,8 @@
 #include "SceneViewportLayout.h"
 #include "GroupTransform.h"
 #include "ScenePrimitiveCreation.h"
+#include "SceneCreateMenu.h"
+
 #include "ViewportPicking.h"
 #include "InspectorNumericDrag.h"
 #include "Debug/DebugUI.h"
@@ -500,6 +503,14 @@ void Editor::DrawMainMenu(
         ImGui::MenuItem("Threads", nullptr, &m_threads.windowOpen);
         ImGui::MenuItem("Accumulation Paint", nullptr, &m_accumulationBrush.windowOpen);
         ImGui::MenuItem("World Map", nullptr, &m_worldMap.open);
+        ImGui::Separator();
+
+        if(ImGui::MenuItem("Migrate Material UV Tiling..."))
+        {
+            m_uvMigration.open = true;
+            m_uvMigration.scanned = false;
+        }
+
         ImGui::EndMenu();
     }
 
@@ -653,6 +664,7 @@ void Editor::DrawSceneViewportToolbar(const EditorWorkspaceRect& toolbarRectangl
             ImGui::Checkbox("Camera Icons", &m_showCameraIcons);
             ImGui::Checkbox("Light Icons", &m_showLightIcons);
             ImGui::Checkbox("Audio Icons", &m_showAudioIcons);
+            ImGui::Checkbox("Matter Icons", &m_showMatterIcons);
             ImGui::Checkbox("Grid", &m_showViewportGrid);
             ImGui::Checkbox("Resolution Info", &m_showResolutionInfo);
             ImGui::Checkbox("Post Processing", &m_showViewportPostProcessing);
@@ -1002,12 +1014,11 @@ const EditorWorkspaceRect& Editor::PrepareWorkspace(
     m_backgroundTasksUI.Draw(m_backgroundTasks, BackgroundTasksUI::Clock::now());
     DrawLifecycleWindows(demoScene, debugUI);
 
-    // Save is application-wide even when an input owns keyboard focus. The Engine applies
-    // the same eligibility and persistence path as File -> Save Scene.
-    if(ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false) &&
-        dynamic_cast<const FileBackedDemoScene*>(&demoScene))
+    // Ctrl+S is application-wide even when an input owns keyboard focus, and saves whatever is in front: the level (the
+    // same eligibility and persistence path as File -> Save Scene) only on the level tab; on an asset tab, that asset.
+    if(ImGui::GetIO().KeyCtrl && ImGui::IsKeyPressed(ImGuiKey_S, false))
     {
-        QueueFileRequest(FileRequest{FileRequestType::Save, {}});
+        SaveFrontmost(demoScene);
     }
 
     HandleAssetTabInput();
@@ -1478,11 +1489,14 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
         SetLevelEditMode(demoScene, *toggled, !IsLevelEditMode(*toggled));
     }
 
+    // A Ctrl+right-click Create pick carries the surface hit; it applies to the request that pick made, this frame only.
+    const auto placement = std::exchange(m_pendingCreatePlacement, std::nullopt);
+
     if(auto primitive=m_hierarchyPanel.TakePrimitiveRequest())
     {
         if(!IsSceneEditingLocked() && !blocked && fileScene && !fileScene->IsArchiveActivation() &&
             m_historySession && RenameSessionMatches(demoScene,*m_historySession) && !HasBlockingObjectCreation())
-            m_primitiveCreationRequest=PrimitiveCreationRequest{*primitive,fileScene->GetRuntimeIdentity(),m_historyEpoch};
+            m_primitiveCreationRequest=PrimitiveCreationRequest{*primitive,fileScene->GetRuntimeIdentity(),m_historyEpoch,placement};
     }
 
     // Same eligibility as primitive creation; Engine re-checks everything before staging.
@@ -1493,7 +1507,7 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
 
         if(canCreate)
         {
-            m_emptyObjectCreationRequest = EmptyObjectCreationRequest{fileScene->GetRuntimeIdentity(), m_historyEpoch};
+            m_emptyObjectCreationRequest = EmptyObjectCreationRequest{fileScene->GetRuntimeIdentity(), m_historyEpoch, placement};
         }
     }
 
@@ -1504,7 +1518,7 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
 
         if(canCreate)
         {
-            m_cameraObjectCreationRequest = CameraObjectCreationRequest{fileScene->GetRuntimeIdentity(), m_historyEpoch};
+            m_cameraObjectCreationRequest = CameraObjectCreationRequest{fileScene->GetRuntimeIdentity(), m_historyEpoch, placement};
         }
     }
 
@@ -1516,7 +1530,7 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
         if(canCreate)
         {
             m_lightObjectCreationRequest =
-                LightObjectCreationRequest{*lightType, fileScene->GetRuntimeIdentity(), m_historyEpoch};
+                LightObjectCreationRequest{*lightType, fileScene->GetRuntimeIdentity(), m_historyEpoch, placement};
         }
     }
 
@@ -1540,7 +1554,7 @@ void Editor::DrawHierarchy(IDemoScene& demoScene, const std::string& activeScene
         if(canCreate)
         {
             m_probeVolumeObjectCreationRequest =
-                ProbeVolumeObjectCreationRequest{fileScene->GetRuntimeIdentity(), m_historyEpoch};
+                ProbeVolumeObjectCreationRequest{fileScene->GetRuntimeIdentity(), m_historyEpoch, placement};
         }
     }
 
@@ -1735,6 +1749,13 @@ std::optional<SceneObjectInspectorView> Editor::ResolveObjectInspection(
 
         // The view is rebuilt every frame; the cache keeps the file checks to one per asset per interval.
         const auto path = record->relativePath.generic_string();
+
+        if(record->missing)
+        {
+            // Assets in any folder (D4): the reference is kept; it reconnects when the file comes back.
+            return "Missing: " + path;
+        }
+
         return m_assetAvailability.Find(paths, registry, *id) == AssetAvailability::Available ?
             record->relativePath.stem().generic_string() : "Unavailable: " + path;
     };
@@ -2000,7 +2021,7 @@ void Editor::Draw(
                 EditorPhaseTiming::Scope transformPhase(PhaseTiming(), EditorPhaseTiming::Phase::InspectorTransform);
                 DrawSelectedObjectTransformControls(demoScene);
             }, projectPaths, assetRegistry, m_materialAssignmentPending, m_materialAssignmentStatus,
-            [this, &demoScene, &projectPaths, &assetRegistry]()
+            [this, &demoScene, &projectPaths, &assetRegistry, &objectView]()
             {
                 EditorPhaseTiming::Scope componentsPhase(PhaseTiming(), EditorPhaseTiming::Phase::InspectorComponents);
                 {
@@ -2024,7 +2045,7 @@ void Editor::Draw(
                     DrawObjectLightControls(demoScene);
                 }
                 DrawObjectAirMotorControls(demoScene);
-                DrawObjectMistEmitterControls(demoScene);
+                DrawObjectMistEmitterControls(demoScene, assetRegistry);
                 DrawObjectScriptControls(demoScene, projectPaths, assetRegistry);
                 DrawObjectAudioControls(demoScene);
                 DrawObjectAcousticControls(demoScene, projectPaths, assetRegistry);
@@ -2033,8 +2054,10 @@ void Editor::Draw(
                 DrawObjectThreadSetControls(demoScene);
                 DrawObjectStreamingControls(demoScene, assetRegistry);
                 DrawObjectDecalControls(demoScene, projectPaths, assetRegistry);
+                DrawObjectMatterControls(demoScene, assetRegistry);
                 DrawObjectPostVolumeControls(demoScene);
                 DrawObjectRenderOptionsControls(demoScene);
+                DrawObjectSurfaceUVControls(demoScene, assetRegistry, *objectView);
                 DrawSelectedLevelStreaming(demoScene);
                 {
                     EditorPhaseTiming::Scope phase(PhaseTiming(), EditorPhaseTiming::Phase::ComponentAdd);
@@ -2135,11 +2158,14 @@ void Editor::Draw(
 
     m_assetBrowser.DrawDeletionConfirmation(IsSceneEditingLocked() || HasUnsavedAssetEdits() ||
         m_materialLeaveAction != MaterialLeaveAction::None || m_sceneOperationPending);
+    m_assetBrowser.DrawMissingCleanupDialog(IsSceneEditingLocked() || HasUnsavedAssetEdits() ||
+        m_materialLeaveAction != MaterialLeaveAction::None || m_sceneOperationPending);
 
     DrawBuildGame(demoScene);
     DrawVoxelWindow(demoScene);
     PollThreadSettle(demoScene, projectPaths);
     DrawThreadsWindow(demoScene);
+    DrawUVTilingMigrationWindow(demoScene, projectPaths, assetRegistry);
     DrawAccumulationBrushWindow(demoScene, projectPaths, assetRegistry);
     DrawWorldMap(demoScene);
     DrawAirWindow(demoScene, debugUI);
@@ -2391,12 +2417,12 @@ void Editor::DrawSelectedObjectTransformControls(IDemoScene& demoScene)
 
     bool fieldDeactivated = false;
 
-    ImGui::TextUnformatted("Transform");
+    InspectorLayout::TextUnformatted("Transform");
     ImGui::PushID(&scene);
     ImGui::PushID(static_cast<int>(m_selectedObject));
     ImGui::PushID("SelectedObjectTransform");
 
-    transformChanged |= ImGui::DragFloat3("Position", &transform.position.x, 0.05f);
+    transformChanged |= InspectorLayout::DragFloat3("Position", &transform.position.x, 0.05f);
 
     fieldActivated |= ImGui::IsItemActivated();
     fieldDeactivated |= ImGui::IsItemDeactivatedAfterEdit();
@@ -2404,7 +2430,7 @@ void Editor::DrawSelectedObjectTransformControls(IDemoScene& demoScene)
     float rotationDegrees[3] = {ToDegrees(transform.rotation.x), ToDegrees(transform.rotation.y),
                                 ToDegrees(transform.rotation.z)};
 
-    if(ImGui::DragFloat3("Rotation", rotationDegrees, 0.05))
+    if(InspectorLayout::DragFloat3("Rotation", rotationDegrees, 0.05))
     {
         transform.rotation =
             Vector3{ToRadians(rotationDegrees[0]), ToRadians(rotationDegrees[1]), ToRadians(rotationDegrees[2])};
@@ -2418,7 +2444,7 @@ void Editor::DrawSelectedObjectTransformControls(IDemoScene& demoScene)
     // W5: a Local Level node is a placement (translation and rotation); it never scales.
     const bool levelRootSelected = SelectionIncludesLevelRoot(demoScene);
     ImGui::BeginDisabled(levelRootSelected);
-    const bool scaleEdited = ImGui::DragFloat3("Scale", &transform.scale.x, 0.01f, 0.01f, 100.0f);
+    const bool scaleEdited = InspectorLayout::DragFloat3("Scale", &transform.scale.x, 0.01f, 0.01f, 100.0f);
     ImGui::EndDisabled();
 
     if(scaleEdited && !levelRootSelected)
@@ -4032,6 +4058,77 @@ void Editor::ProcessAssetMove(const ProjectPaths& paths, ProjectAssetRegistry& r
     }
 }
 
+void Editor::ProcessMissingAssetCleanup(const ProjectPaths& paths, ProjectAssetRegistry& registry,
+    const FileBackedDemoScene* activeScene)
+{
+    if(IsSceneEditingLocked())
+    {
+        return;
+    }
+
+    const auto request = m_assetBrowser.TakeMissingCleanupRequest();
+
+    if(!request)
+    {
+        return;
+    }
+
+    if(HasUnsavedAssetEdits() || m_materialLeaveAction != MaterialLeaveAction::None || m_sceneOperationPending)
+    {
+        m_assetBrowser.OnMissingCleanupCompleted("Clean-up refused while editor changes or a scene operation are pending.");
+        return;
+    }
+
+    // Documents held in memory: the open scene, and an open World with its Local Levels.
+    std::vector<std::filesystem::path> open;
+
+    if(activeScene)
+    {
+        open.push_back(activeScene->GetScenePath());
+
+        if(const CompositeWorld* composite = activeScene->GetCompositeWorld())
+        {
+            open.push_back(paths.GetRoot() / composite->worldRelativePath);
+
+            for(const auto& level : composite->levels)
+            {
+                open.push_back(paths.GetRoot() / level.relativePath);
+            }
+        }
+    }
+
+    ProjectMissingAssetCleanup::Report report;
+    std::string error;
+    const bool cleaned = ProjectMissingAssetCleanup::Run(paths, registry, *request, open, report, error);
+
+    if(!cleaned)
+    {
+        Log::Error("Clean up missing assets failed: " + error);
+        m_assetBrowser.OnMissingCleanupCompleted("Clean-up failed: " + error);
+        return;
+    }
+
+    const std::string summary = "Cleaned up: " + std::to_string(report.registrationsRemoved) + " Missing asset(s) unregistered, " +
+        std::to_string(report.materialReferencesCleared) + " material and " + std::to_string(report.sceneReferencesCleared) +
+        " scene reference(s) cleared, " + std::to_string(report.metaDeleted) + " .meta file(s) deleted. Backup: " +
+        report.backupDirectory.string();
+    Log::Info(summary);
+
+    for(const auto& file : report.filesModified)
+    {
+        Log::Info("  rewrote " + file);
+    }
+
+    for(const auto& line : report.skipped)
+    {
+        Log::Warning("  kept " + line);
+    }
+
+    m_assetBrowser.OnMissingCleanupCompleted(report.skipped.empty() ? std::string{} :
+        std::to_string(report.skipped.size()) + " item(s) kept; see the log and " +
+        (report.backupDirectory / "cleanup.log").string() + ".");
+}
+
 std::optional<Editor::MaterialAssignmentRequest> Editor::TakeMaterialAssignmentRequest()
 {
     auto request = std::move(m_materialAssignmentRequest);
@@ -4350,6 +4447,29 @@ void Editor::FinishViewportRightClick(const IDemoScene& scene)
     const bool dragged = m_viewportRightDragged ||
         io.MouseDragMaxDistanceSqr[ImGuiMouseButton_Right] >= io.MouseDragThreshold * io.MouseDragThreshold;
 
+    // Ctrl+right-click (no drag): the Create menu, placing the new object on the first surface under the cursor.
+    if(io.KeyCtrl)
+    {
+        if(dragged || !m_viewportHovered || IsSceneEditingLocked() || ImGuizmo::IsUsing() || ImGui::IsAnyItemActive() ||
+            io.WantTextInput || ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
+        {
+            return;
+        }
+
+        const ImVec2 mouse(io.MousePos.x - m_viewportImage.position.x, io.MousePos.y - m_viewportImage.position.y);
+        Vector3 point;
+        Vector3 normal;
+        m_sceneCreateHit.reset();
+
+        if(RaycastViewportSurface(scene, mouse, point, normal))
+        {
+            m_sceneCreateHit = SurfacePlacement{point, normal};
+        }
+
+        m_openSceneCreate = true;
+        return;
+    }
+
     if(!selected || dragged || !m_viewportHovered || SceneObjectDeletionBlocked() ||
         ImGuizmo::IsUsing() || ImGuizmo::IsOver() || ImGui::IsAnyItemActive() || io.WantTextInput ||
         ImGui::IsPopupOpen(nullptr, ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel))
@@ -4538,6 +4658,27 @@ void Editor::DrawSceneObjectContextMenu(IDemoScene& scene)
     if(!m_openSceneContext && !ImGui::IsPopupOpen("SceneObjectContext"))
     {
         m_sceneContextObject.reset();
+    }
+
+    if(m_openSceneCreate && m_materialLeaveAction == MaterialLeaveAction::None)
+    {
+        ImGui::OpenPopup("SceneCreateContext");
+    }
+
+    m_openSceneCreate = false;
+
+    if(ImGui::BeginPopup("SceneCreateContext"))
+    {
+        ImGui::TextDisabled("%s", m_sceneCreateHit ? "Create on surface" : "Create (no surface under the cursor)");
+        ImGui::Separator();
+
+        if(const auto choice = DrawSceneCreateMenuItems())
+        {
+            m_pendingCreatePlacement = m_sceneCreateHit;
+            m_hierarchyPanel.QueueCreate(*choice);
+        }
+
+        ImGui::EndPopup();
     }
 
     ImGui::End();
@@ -5907,7 +6048,7 @@ void Editor::DrawObjectPhysicsControls(IDemoScene& scene)
     const bool controllerConflict = object.characterController.has_value() && !object.physics;
     ImGui::BeginDisabled(controllerConflict);
 
-    if(ImGui::Checkbox("Physics", &enabled))
+    if(InspectorLayout::Checkbox("Physics", &enabled))
     {
         CommitObjectPhysics(scene, *selection, object.physics,
             enabled ? std::optional<PhysicsComponent>{PhysicsComponent{}} : std::nullopt);
@@ -5925,7 +6066,7 @@ void Editor::DrawObjectPhysicsControls(IDemoScene& scene)
         auto candidate = *object.physics;
         int bodyType = static_cast<int>(candidate.bodyType);
 
-        if(ImGui::Combo("Body Type", &bodyType, "Static\0Dynamic\0Kinematic\0"))
+        if(InspectorLayout::Combo("Body Type", &bodyType, "Static\0Dynamic\0Kinematic\0"))
         {
             // A moving body cannot collide as triangles; its hull can.
             if(static_cast<Physics::BodyType>(bodyType) != Physics::BodyType::Static &&
@@ -5941,7 +6082,7 @@ void Editor::DrawObjectPhysicsControls(IDemoScene& scene)
         // Combo indices equal the ColliderType values.
         int colliderType = static_cast<int>(object.physics->colliderType);
 
-        if(ImGui::Combo("Collider Type", &colliderType, object.meshReference.empty() ? "Box\0Sphere\0Capsule\0" :
+        if(InspectorLayout::Combo("Collider Type", &colliderType, object.meshReference.empty() ? "Box\0Sphere\0Capsule\0" :
             "Box\0Sphere\0Capsule\0Convex Hull\0Mesh\0"))
         {
             CommitObjectPhysics(scene, *selection, object.physics,
@@ -6007,7 +6148,7 @@ void Editor::DrawObjectPhysicsControls(IDemoScene& scene)
         // Notification opt-in only: the collider stays solid either way.
         bool generateContactEvents = object.physics->generateContactEvents;
 
-        if(ImGui::Checkbox("Generate Contact Events", &generateContactEvents))
+        if(InspectorLayout::Checkbox("Generate Contact Events", &generateContactEvents))
         {
             auto edited = *object.physics;
             edited.generateContactEvents = generateContactEvents;
@@ -6020,7 +6161,7 @@ void Editor::DrawObjectPhysicsControls(IDemoScene& scene)
         int participation = static_cast<int>(object.physics->airParticipation);
         ImGui::BeginDisabled(!movable);
 
-        if(ImGui::Combo("AIR Participation", &participation, "Automatic\0Always\0Never\0"))
+        if(InspectorLayout::Combo("AIR Participation", &participation, "Automatic\0Always\0Never\0"))
         {
             auto edited = *object.physics;
             edited.airParticipation = static_cast<Physics::MovingSolidParticipation>(participation);
@@ -6038,13 +6179,13 @@ void Editor::DrawObjectPhysicsControls(IDemoScene& scene)
 
         if(!movable)
         {
-            ImGui::TextDisabled("AIR participation: Static bodies do not move the air.");
+            InspectorLayout::TextDisabled("AIR participation: Static bodies do not move the air.");
         }
         else if(object.physics->airParticipation == Physics::MovingSolidParticipation::Automatic)
         {
             const Physics::MovingSolidParticipationDecision automatic =
                 Physics::ResolveMovingSolidParticipation(true, *object.physics, object.transform.scale);
-            ImGui::TextDisabled("Automatic: %s (longest dimension %.2f m)", automatic.participates ? "participates" : "too small",
+            InspectorLayout::TextDisabled("Automatic: %s (longest dimension %.2f m)", automatic.participates ? "participates" : "too small",
                 automatic.extent);
         }
     }

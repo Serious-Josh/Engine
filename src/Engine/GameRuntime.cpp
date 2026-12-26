@@ -1398,6 +1398,7 @@ bool GameRuntime::ResolveScriptModule(const ScriptComponent& script, const std::
         m_scripts->SetWeatherService(m_weatherService);
         m_scripts->SetLevelService(m_levelService);
         m_scripts->SetSaveService(m_saveService);
+        m_scripts->SetMatterService(m_matterService);
         const auto initialized = m_scripts->Initialize();
 
         if(initialized.status != Scripting::Status::Ready)
@@ -1834,6 +1835,37 @@ void GameRuntime::DeliverLevelEvent(FileSceneRuntime& runtime, Scripting::LevelE
             script.updating = false;
             m_objects.requests[script.slot] = {};
             ReportScriptFault(ReportScriptResult(result, "Script " + script.label + " OnLevelEvent failed"));
+        }
+    }
+
+    m_dispatching = false;
+    m_objects.runtime = nullptr;
+}
+
+void GameRuntime::DeliverMatterImpact(FileSceneRuntime& runtime, const float (&position)[3], float energy, const std::string& kind)
+{
+    if(!m_scripts || m_dispatching)
+    {
+        return;
+    }
+
+    m_objects.runtime = &runtime;
+    m_dispatching = true;
+
+    for(auto& script : m_scriptInstances)
+    {
+        if(!script.started || !script.updating || !runtime.GetLevelTable().IsActive(script.level))
+        {
+            continue;
+        }
+
+        const auto result = m_scripts->DeliverMatterImpact(script.instance, position, energy, kind);
+
+        if(!Succeeded(result))
+        {
+            script.updating = false;
+            m_objects.requests[script.slot] = {};
+            ReportScriptFault(ReportScriptResult(result, "Script " + script.label + " OnMatterImpact failed"));
         }
     }
 

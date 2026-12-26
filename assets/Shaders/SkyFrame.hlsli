@@ -59,6 +59,40 @@ struct SkyFrameInfoData
     float cloudShadowBottomY;
     float cloudShadowTopY;
     uint2 skyFramePadding2;
+
+    // Custom sky SK-1 (CK1): the sun's and the moon's disk look, read while SKY_FRAME_SUN_STYLED / SKY_FRAME_MOON_STYLED is set
+    // (SkyFrameStyledDisk). Texture index 0xFFFFFFFF: no surface texture. cells: flipbook columns | rows << 8 | frame << 16.
+    // normalization makes texture x limb profile average 1 over the disk; peak is that product's largest value (the display maximum's
+    // reference). The rotation (authored rotation + spin x the sky clock) is given as its cosine and sine.
+    uint sunTextureIndex;
+    uint sunCells;
+    float sunLimbDarkening;
+    float sunNormalization;
+
+    float sunPeak;
+    float sunRotationCos;
+    float sunRotationSin;
+    uint sunPadding;
+
+    uint moonTextureIndex;
+    uint moonCells;
+    float moonLimbDarkening;
+    float moonNormalization;
+
+    float moonPeak;
+    float moonRotationCos;
+    float moonRotationSin;
+    uint moonPadding;
+
+    // Custom sky SK-2 (CK2): the sun's glow drawn per pixel (SKY_FRAME_SUN_GLOW): its radiance above the atmosphere (render units),
+    // reach beyond the disk's edge and exponent, the sun's angular radius (radians) and the optional glow texture.
+    float3 glowRadiance;
+    float glowRadius;
+
+    float glowFalloff;
+    uint glowTextureIndex;
+    float glowTextureNormalization;
+    float sunAngularRadius;
 };
 
 static const uint SKY_FRAME_STARS = 1u;
@@ -67,6 +101,11 @@ static const uint SKY_FRAME_CLOUD_SHADOW = 4u;
 static const uint SKY_FRAME_CLOUD_ENVIRONMENT = 8u;
 static const uint SKY_FRAME_MOON_CLOUD_SHADOW = 16u;
 static const uint SKY_FRAME_FAR_CLOUD_SHADOW = 32u;
+static const uint SKY_FRAME_SUN_STYLED = 64u;
+static const uint SKY_FRAME_MOON_STYLED = 128u;
+static const uint SKY_FRAME_SUN_GLOW = 256u;
+// Custom sky: the planet hides the disks below the horizon (SkyFrameDiskAboveGround).
+static const uint SKY_FRAME_DISK_GROUND = 512u;
 // The far plane's size (SkyAtmosphere::CloudShadowFarSize).
 static const uint SKY_FRAME_FAR_SHADOW_SIZE = 256u;
 
@@ -194,14 +233,170 @@ float3 SkyFrameStars(SkyFrameInfoData info, float3 direction, float footprint)
     return radiance * info.starRadiance * SkyFrameViewTransmittance(info, direction);
 }
 
-// The moon's disk along a direction (render units), or 0. Sun disk edge (2026-11-25): its edge covered over the pixel's footprint
-// (radians; 0 the hard edge), as the sun's, so jitter does not switch edge pixels on and off. No limb darkening (the moon has none
-// worth modelling).
-float3 SkyFrameMoonDisk(SkyFrameInfoData info, float3 direction, float footprint)
+// Custom sky SK-1: a celestial texture at a point of the unit disk p (x right, y toward the zenith as the viewer sees the disk), in
+// the flipbook frame `cells` names. One bilinear read (manual, inside the frame's cell) at the mip whose texels match the pixel:
+// pixelOverRadius is the pixel's footprint over the disk's angular radius. The texture's linear values are asset colors (sRGB
+// primaries, as every texture), converted to the working space; luminance, and so the CPU's normalization, is unchanged.
+float3 SkyFrameCelestialTexture(uint textureIndex, uint cells, float2 p, float pixelOverRadius)
 {
-    if((info.flags & SKY_FRAME_MOON) == 0u || !(info.moonCosRadius < 1.0f))
+    Texture2D<float4> surface = ResourceDescriptorHeap[textureIndex];
+    uint width;
+    uint height;
+    uint levels;
+    surface.GetDimensions(0u, width, height, levels);
+    const uint columns = max(cells & 0xFFu, 1u);
+    const uint rows = max((cells >> 8) & 0xFFu, 1u);
+    const uint frame = cells >> 16;
+    const uint column = frame % columns;
+    const uint row = min(frame / columns, rows - 1u);
+    // The disk's diameter (2 in p) spans a cell.
+    const float texelsPerPixel = 0.5f * pixelOverRadius * max(float(width) / float(columns), float(height) / float(rows));
+    const uint mip = min(uint(max(log2(max(texelsPerPixel, 1.0f)) + 0.5f, 0.0f)), max(levels, 1u) - 1u);
+    const uint levelWidth = max(width >> mip, 1u);
+    const uint levelHeight = max(height >> mip, 1u);
+    const float2 cellSize = float2(float(levelWidth) / float(columns), float(levelHeight) / float(rows));
+    const float2 uv = float2(0.5f + 0.5f * p.x, 0.5f - 0.5f * p.y);
+    const float2 texel = (float2(float(column), float(row)) + uv) * cellSize - 0.5f;
+    const int2 first = int2(floor(float2(float(column), float(row)) * cellSize));
+    const int2 last = max(int2(ceil(float2(float(column + 1u), float(row + 1u)) * cellSize)) - 1, first);
+    const int2 base = int2(floor(texel));
+    const float2 weight = texel - float2(base);
+    const int2 p00 = clamp(base, first, last);
+    const int2 p11 = clamp(base + 1, first, last);
+    const float3 top = lerp(surface.Load(int3(p00, mip)).rgb, surface.Load(int3(int2(p11.x, p00.y), mip)).rgb, weight.x);
+    const float3 bottom = lerp(surface.Load(int3(int2(p00.x, p11.y), mip)).rgb, surface.Load(int3(p11, mip)).rgb, weight.x);
+    return WorkingFromAsset(max(lerp(top, bottom, weight.y), 0.0f));
+}
+
+// Custom sky SK-1 (CK1): a styled celestial disk toward `direction`: uniformRadiance (the disk's mean radiance) x the surface texture
+// x Eddington's limb profile 1 - u (1 - mu) x normalization (their product averages 1 over the disk, so the irradiance is unchanged)
+// x the pixel's edge coverage. The disk's frame is SkyCelestialFrame's (e1 right, e2 toward the zenith), so the texture's top faces
+// the zenith. With clampDisplay the display maximum applies to
+// the brightest point (peak); the moon's radiance comes clamped from the CPU.
+float3 SkyFrameStyledDisk(float3 uniformRadiance, float3 toLight, float3 direction, float cosRadius, float footprint,
+    uint textureIndex, uint cells, float limbDarkening, float normalization, float peak, float rotationCos, float rotationSin,
+    bool clampDisplay)
+{
+    if(!(cosRadius < 1.0f))
     {
         return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    const float3 view = normalize(direction);
+    const float angle = atan2(length(cross(view, toLight)), dot(view, toLight));
+    const float sinRadius = sqrt(saturate((1.0f - cosRadius) * (1.0f + cosRadius)));
+    const float radius = asin(sinRadius);
+    const float coverage = DiskEdgeCoverage(angle, radius, footprint);
+
+    if(coverage <= 0.0f)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    float3 e1;
+    float3 e2;
+    SkyCelestialFrame(toLight, e1, e2);
+    float2 p = float2(dot(view, e1), dot(view, e2)) / max(sinRadius, 1.0e-12f);
+    const float r = length(p);
+    p = r > 1.0f ? p / r : p;
+    const float onDisk = min(r, 1.0f);
+    const float mu = sqrt(saturate(1.0f - onDisk * onDisk));
+    const float profile = (1.0f - limbDarkening * (1.0f - mu)) * normalization;
+    float3 surface = float3(1.0f, 1.0f, 1.0f);
+
+    if(textureIndex != 0xFFFFFFFFu)
+    {
+        const float2 turned = float2(rotationCos * p.x - rotationSin * p.y, rotationSin * p.x + rotationCos * p.y);
+        surface = SkyFrameCelestialTexture(textureIndex, cells, turned, footprint / max(radius, 1.0e-9f));
+    }
+
+    float scale = 1.0f;
+
+    if(clampDisplay)
+    {
+        const float brightest = dot(uniformRadiance, WorkingLuminanceWeights) * peak;
+        scale = brightest > SUN_DISK_DISPLAY_MAXIMUM ? SUN_DISK_DISPLAY_MAXIMUM / brightest : 1.0f;
+    }
+
+    return uniformRadiance * surface * (scale * profile * coverage);
+}
+
+// Custom sky: false where the planet hides the direction from the camera (SKY_FRAME_DISK_GROUND set), so a disk near the horizon
+// is cut by it rather than drawn over the ground.
+bool SkyFrameDiskAboveGround(SkyFrameInfoData info, float3 direction)
+{
+    if((info.flags & SKY_FRAME_DISK_GROUND) == 0u)
+    {
+        return true;
+    }
+
+    SkyAtmosphereParameters atmosphere = (SkyAtmosphereParameters)0;
+    atmosphere.bottomRadius = info.bottomRadius;
+    atmosphere.topRadius = info.topRadius;
+    return SkyDistanceToGround(MakeSkyRay(atmosphere, info.cameraAltitude, normalize(direction))) < 0.0f;
+}
+
+// The visible sun disk (camera rays, delta-mirror chains, the Legacy background): Common.hlsli's SunDiskDisplayRadiance unchanged,
+// or with the physical sky and a styled sun (SK-1: a surface texture or limb darkening other than 0.6), SkyFrameStyledDisk.
+float3 SkyFrameSunDisk(uint infoIndex, float3 uniformRadiance, float3 directionToSun, float3 direction, float cosRadius,
+    float footprint)
+{
+    if(infoIndex != 0xFFFFFFFFu)
+    {
+        const SkyFrameInfoData info = LoadSkyFrameInfo(infoIndex);
+
+        if(!SkyFrameDiskAboveGround(info, direction))
+        {
+            return float3(0.0f, 0.0f, 0.0f);
+        }
+
+        if((info.flags & SKY_FRAME_SUN_STYLED) != 0u)
+        {
+            return SkyFrameStyledDisk(uniformRadiance, directionToSun, direction, cosRadius, footprint, info.sunTextureIndex,
+                info.sunCells, info.sunLimbDarkening, info.sunNormalization, info.sunPeak, info.sunRotationCos, info.sunRotationSin,
+                true);
+        }
+    }
+
+    return SunDiskDisplayRadiance(uniformRadiance, directionToSun, direction, cosRadius, footprint);
+}
+
+// Custom sky SK-2: the sun's glow on camera rays and delta misses that show the sky-view map (which leaves it out, so it stays sharp
+// at any size): above-atmosphere glow through the air toward `direction` (render units), or 0 without a glow.
+float3 SkyFrameSunGlow(uint infoIndex, float3 directionToSun, float3 direction)
+{
+    if(infoIndex == 0xFFFFFFFFu)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    const SkyFrameInfoData info = LoadSkyFrameInfo(infoIndex);
+
+    if((info.flags & SKY_FRAME_SUN_GLOW) == 0u)
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    const float3 glow = SkyGlowRadiance(info.glowRadiance, info.glowRadius, info.glowFalloff, info.glowTextureIndex,
+        info.glowTextureNormalization, info.sunAngularRadius, directionToSun, direction);
+    return any(glow > 0.0f) ? glow * SkyFrameViewTransmittance(info, direction) : glow;
+}
+
+// The moon's disk along a direction (render units), or 0. Sun disk edge (2026-11-25): its edge covered over the pixel's footprint
+// (radians; 0 the hard edge), as the sun's, so jitter does not switch edge pixels on and off. No limb darkening (the moon has none
+// worth modelling), unless the moon has a surface texture (SK-1: SKY_FRAME_MOON_STYLED, its own limb darkening).
+float3 SkyFrameMoonDisk(SkyFrameInfoData info, float3 direction, float footprint)
+{
+    if((info.flags & SKY_FRAME_MOON) == 0u || !(info.moonCosRadius < 1.0f) || !SkyFrameDiskAboveGround(info, direction))
+    {
+        return float3(0.0f, 0.0f, 0.0f);
+    }
+
+    if((info.flags & SKY_FRAME_MOON_STYLED) != 0u)
+    {
+        return SkyFrameStyledDisk(info.moonDiskRadiance, info.directionToMoon, direction, info.moonCosRadius, footprint,
+            info.moonTextureIndex, info.moonCells, info.moonLimbDarkening, info.moonNormalization, info.moonPeak,
+            info.moonRotationCos, info.moonRotationSin, false);
     }
 
     const float3 view = normalize(direction);

@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstring>
 #include <unordered_map>
+#include "Editor/InspectorLayout.h"
 
 // Editor sliders: ImGui's SliderFloat / SliderInt / SliderScalar with the same signatures, plus double-click to type a value
 // (Ctrl+click still works). ImGui sliders take a value on the first click, so a double-click first puts back the value from
@@ -93,12 +94,12 @@ namespace SliderInput
     inline bool SliderFloat(const char* label, float* v, float v_min, float v_max, const char* format = "%.3f",
         ImGuiSliderFlags flags = 0)
     {
-        return Detail::WithTyping(v, sizeof(float), [&]() { return ImGui::SliderFloat(label, v, v_min, v_max, format, flags); });
+        return Detail::WithTyping(v, sizeof(float), [&]() { return InspectorLayout::SliderFloat(label, v, v_min, v_max, format, flags); });
     }
 
     inline bool SliderInt(const char* label, int* v, int v_min, int v_max, const char* format = "%d", ImGuiSliderFlags flags = 0)
     {
-        return Detail::WithTyping(v, sizeof(int), [&]() { return ImGui::SliderInt(label, v, v_min, v_max, format, flags); });
+        return Detail::WithTyping(v, sizeof(int), [&]() { return InspectorLayout::SliderInt(label, v, v_min, v_max, format, flags); });
     }
 
     inline bool SliderScalar(const char* label, ImGuiDataType data_type, void* p_data, const void* p_min, const void* p_max,
@@ -106,6 +107,6 @@ namespace SliderInput
     {
         const std::size_t size = ImGui::DataTypeGetInfo(data_type)->Size;
         return Detail::WithTyping(p_data, size, [&]()
-            { return ImGui::SliderScalar(label, data_type, p_data, p_min, p_max, format, flags); });
+            { return InspectorLayout::SliderScalar(label, data_type, p_data, p_min, p_max, format, flags); });
     }
 }

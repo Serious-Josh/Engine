@@ -158,6 +158,8 @@ SceneMembershipPublication::Result SceneMembershipPublication::Prepare(Renderer&
                     if(original.meshReference==authored.meshReference)
                     {
                         binding.mesh=source.GetScene().GetSlots().GetMesh(source.GetObjectMapping().idToRuntimeIndex.at(original.id));
+                        // UV tiling per object: another object's derived copy carries its tiling, not this one's.
+                        if(binding.mesh && catalog.FindDerivedMeshBase(binding.mesh)) binding.mesh=nullptr;
                         if(binding.mesh) break;
                     }
                 if(!binding.mesh)

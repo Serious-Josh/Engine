@@ -73,6 +73,10 @@ class ImageLoader
     static bool LoadHDR(
         const std::filesystem::path& path,
         HDRImageData& image);
+    // LoadHDR from a file's bytes held in memory (custom sky: celestial textures cooked into packaged games).
+    static bool LoadHDRFromMemory(
+        const std::vector<std::uint8_t>& bytes,
+        HDRImageData& image);
     // The red (grey) channel at 16 bits.
     static bool LoadGray16(
         const std::filesystem::path& path,

@@ -30,6 +30,7 @@
 #include "Voxel/VoxelManifest.h"
 #include "Scene/RenderView.h"
 #include "Scene/ThreadStrands.h"
+#include "Scene/SurfaceUVDocument.h"
 #include "assets/CookedEnvironment.h"
 #include "assets/CookedSurface.h"
 #include "assets/ModelImporter.h"
@@ -438,6 +439,10 @@ struct BuildAssets
 
     // Threads (T5): the cooked meshes BakeThreadSets made from Thread Set cells, by asset ID (not registered assets).
     std::set<std::string> bakedThreadMeshes;
+
+    // UV tiling per mesh and object (U1-U3): the cooked copies BakeSurfaceUV made of tiled objects' meshes, by asset ID (not
+    // registered assets), with their baked geometry for the mesh cook's micromap, voxel and collision inputs.
+    std::map<std::string, std::shared_ptr<const ImportedMesh>> bakedSurfaceMeshes;
 
     // M6 (opacity micromap pruning): what CookOpacityMicromaps needs to form the content key of every masked instance, so
     // only the cache files the cooked scenes look up are shipped. Kept from the mesh and surface cooks, for masked use only.
@@ -1138,6 +1143,175 @@ void BakeThreadSets(Request& request, BuildAssets& build, const BuildProgress& p
     }
 }
 
+// UV tiling per mesh and object (decisions U1-U3, Josh 2026-12-24): an object whose effective UV transform is not the identity
+// (its Inspector override, its mesh's slot default, an engine primitive's real size) draws a cooked copy of its mesh with the
+// transform baked into its texture coordinates, levels of detail included: the editor's derived copies (SurfaceUVPresenter),
+// resolved from the documents (SurfaceUV::ResolveDocumentObject). Objects with the same mesh and the same bake share one copy.
+// The Surface UV component itself is not packaged. Runs before mesh cooking; the documents it changes are this build's copies.
+void BakeSurfaceUV(Request& request, BuildAssets& build, const BuildProgress& progress)
+{
+    const ProjectPaths paths(request.project);
+    const CookedMesh::Policy meshPolicy;
+    std::map<std::string, std::shared_ptr<const ImportedMesh>> bases;
+    std::map<std::string, UVTransform> legacies;
+    std::size_t tiledObjects = 0;
+
+    const SurfaceUV::LegacyLookup legacy = [&](const std::string& reference) -> UVTransform
+    {
+        const auto id = AssetID::ParseReference(reference);
+
+        if(!id)
+        {
+            return {};
+        }
+
+        const auto [found, inserted] = legacies.try_emplace(id->ToString(), UVTransform{});
+
+        if(!inserted)
+        {
+            return found->second;
+        }
+
+        try
+        {
+            const auto* record = request.registry.Find(*id);
+            const auto resolved = ProjectAssetResolver::Resolve(paths, request.registry, *id);
+
+            if(record && record->type == AssetType::Material && resolved.status == AssetAvailability::Available)
+            {
+                std::ifstream stream(resolved.resolvedPath, std::ios::binary);
+                const std::string source((std::istreambuf_iterator<char>(stream)), std::istreambuf_iterator<char>());
+                const MaterialAssetData material = CookedSurface::ReadSourceMaterial(source, RecordName(*record));
+                found->second.tiling = material.legacyUvTiling;
+                found->second.offset = material.legacyUvOffset;
+
+                if(!SurfaceUV::IsValid(found->second))
+                {
+                    found->second = {};
+                }
+            }
+        }
+        catch(const std::exception&)
+        {
+            // The surface cook reports a material that cannot be read; here it only means no legacy tiling.
+        }
+
+        return found->second;
+    };
+
+    const auto bake = [&](SceneDocument& document)
+    {
+        for(SceneObjectDocument& object : document.objects)
+        {
+            const auto baseID = AssetID::ParseReference(object.meshReference);
+            const AssetRecord* record = baseID ? request.registry.Find(*baseID) : nullptr;
+            record = record && record->type == AssetType::Mesh ? record : nullptr;
+
+            if(!record || !SurfaceUV::MayNeedCopy(object, record))
+            {
+                object.surfaceUV.reset();
+                continue;
+            }
+
+            auto& base = bases[baseID->ToString()];
+
+            if(!base)
+            {
+                const auto resolved = ProjectAssetResolver::Resolve(paths, request.registry, *baseID);
+                Require(resolved.status == AssetAvailability::Available,
+                    "Referenced mesh " + RecordName(*record) + " is missing or invalid; restore it or remove it from the scene.");
+                progress.Report(.05f, "Baking the UV tiling of " + RecordName(*record) + "...");
+
+                try
+                {
+                    base = std::make_shared<const ImportedMesh>(ModelImporter::LoadFlattened(resolved.resolvedPath,
+                        MeshUVOrientation::FlipV, meshPolicy.maxDecodedBytes, record->meshImportUnits));
+                }
+                catch(const std::exception& exception)
+                {
+                    throw std::runtime_error("Mesh " + RecordName(*record) + " cannot be packaged: " + exception.what());
+                }
+            }
+
+            const SurfaceUV::BakeSpec spec = SurfaceUV::ResolveDocumentObject(document, object, record, *base, legacy);
+            object.surfaceUV.reset();
+
+            if(spec.Empty())
+            {
+                continue;
+            }
+
+            const AssetID copyID = *AssetID::Parse(HashedUUID("surface-uv-mesh:" + baseID->ToString() + "\n" + spec.Key()));
+            const std::string copyText = copyID.ToString();
+
+            if(!build.bakedSurfaceMeshes.contains(copyText))
+            {
+                auto geometry = std::make_shared<ImportedMesh>(*base);
+                std::string error;
+                Require(SurfaceUV::Bake(*geometry, spec, &error),
+                    "The UV tiling of " + object.name + " cannot be packaged: " + error);
+                auto encoded = CookedMesh::Encode(*geometry, meshPolicy);
+                Require(encoded.status == CookedMesh::Status::Success,
+                    "The UV tiled copy of mesh " + RecordName(*record) + " cannot be packaged: " + std::string(encoded.message));
+                build.Append({copyID, EngineAssetPak::Type::Mesh, 1, std::move(encoded.payload)});
+                build.bakedSurfaceMeshes.emplace(copyText, std::move(geometry));
+            }
+
+            object.meshReference = copyID.ToReference();
+            ++tiledObjects;
+        }
+    };
+
+    bake(request.document);
+
+    for(LevelSource& local : request.locals)
+    {
+        bake(local.document);
+    }
+
+    if(request.composite)
+    {
+        bake(*request.composite);
+    }
+
+    if(tiledObjects > 0)
+    {
+        Log::Info("Build Game: " + std::to_string(tiledObjects) + " objects draw " + std::to_string(build.bakedSurfaceMeshes.size()) +
+            " UV tiled mesh copies.");
+    }
+}
+
+// UV tiling: a mesh's texture coordinates and indices for the opacity micromap keys (as the mesh cook keeps them).
+std::shared_ptr<const BuildAssets::MicromapMesh> MicromapMeshFrom(const ImportedMesh& geometry)
+{
+    const auto copy = [](const auto& source, BuildAssets::MicromapMesh& target)
+    {
+        target.vertexCount = static_cast<std::uint32_t>(source.vertices.size());
+        target.uvs.reserve(source.vertices.size() * 2);
+
+        for (const Vertex& vertex : source.vertices)
+        {
+            target.uvs.push_back(vertex.uv[0]);
+            target.uvs.push_back(vertex.uv[1]);
+        }
+
+        target.indices = source.indices;
+    };
+
+    auto micromaps = std::make_shared<BuildAssets::MicromapMesh>();
+    copy(geometry, *micromaps);
+    micromaps->metadata = geometry.metadata;
+
+    for (const ImportedMeshLevel& level : geometry.coarserLevels)
+    {
+        BuildAssets::MicromapMesh& target = micromaps->coarserLevels.emplace_back();
+        copy(level, target);
+        target.metadata.submeshes = level.submeshes;
+    }
+
+    return micromaps;
+}
+
 // M6 (opacity micromap pruning): before the mesh cook, which meshes have masked use and which opacity textures those
 // materials read, from the source materials (the surface cook reads the same files later and reports any that fail; here a
 // material that cannot be read only means no micromap key for it). Over-inclusion is harmless: the keys are formed from the
@@ -1241,8 +1415,8 @@ void NoteMicromapSurface(const CookedSurface::Asset& asset, BuildAssets& build)
                 const auto texture = MaterialOpacityTexture(material.parameters);
                 const auto textureID = texture ? AssetID::ParseReference(*texture) : std::nullopt;
                 entry.texture = textureID ? textureID->ToString() : std::string();
-                entry.uvTransformed = material.parameters.uvTiling != std::array<float, 2>{1.0f, 1.0f} ||
-                    material.parameters.uvOffset != std::array<float, 2>{0.0f, 0.0f};
+                entry.uvTransformed = material.parameters.legacyUvTiling != std::array<float, 2>{1.0f, 1.0f} ||
+                    material.parameters.legacyUvOffset != std::array<float, 2>{0.0f, 0.0f};
             }
         }
         else if(build.micromapTextureIDs.contains(id))
@@ -1345,8 +1519,11 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
 
     for (const auto& object : request.Content().objects)
     {
-        if (!object.meshReference.empty() && !build.bakedThreadMeshes.contains(object.meshReference.substr(
-            (std::min)(object.meshReference.size(), std::string_view("asset:").size()))))
+        const std::string meshIDText = object.meshReference.substr(
+            (std::min)(object.meshReference.size(), std::string_view("asset:").size()));
+
+        if (!object.meshReference.empty() && !build.bakedThreadMeshes.contains(meshIDText) &&
+            !build.bakedSurfaceMeshes.contains(meshIDText))
         {
             auto assetID = AssetID::ParseReference(object.meshReference);
             Require(bool(assetID),
@@ -1637,6 +1814,38 @@ void CookMeshAssets(const Request& request, BuildAssets& build, const BuildProgr
     }
     Log::Info("Build Game meshes: " + std::to_string(items.size()) + " cooked, " + std::to_string(cacheHits) +
         " from the project's mesh cache, " + std::to_string(items.size() - cacheHits) + " imported.");
+
+    // UV tiling: the cooked copies (already in the archive) give the same inputs as a cooked mesh from their baked geometry.
+    for (const auto& [copyID, geometry] : build.bakedSurfaceMeshes)
+    {
+        if (voxelMeshIDs.contains(copyID))
+        {
+            build.voxelMeshes[copyID] = geometry;
+        }
+
+        if (build.micromapMeshIDs.contains(copyID))
+        {
+            build.micromapMeshes[copyID] = MicromapMeshFrom(*geometry);
+        }
+
+        if (const auto uses = collisionUses.find(copyID); uses != collisionUses.end())
+        {
+            for (const auto& [type, level] : uses->second)
+            {
+                const MeshCollisionLibrary::Cooked cooked = MeshCollisionLibrary::Prepare(*geometry, type, level,
+                    projectRoot / "Cache" / "Collision");
+
+                if (cooked.geometry)
+                {
+                    build.collisions.emplace_back(PackagedCollision::ID(*AssetID::Parse(copyID), type, level), cooked.geometry->Payload());
+                }
+                else
+                {
+                    Log::Warning("Build Game: a UV tiled mesh copy has no collision: " + cooked.error);
+                }
+            }
+        }
+    }
 }
 
 void AppendMeshCollisions(BuildAssets& build)
@@ -1775,6 +1984,64 @@ void CookWeatherData(const Request& request, BuildAssets& build, const BuildProg
         {
             build.Append({PackagedWeather::ID(PackagedWeather::Files.back()), EngineAssetPak::Type::Resource, PackagedWeather::PayloadVersion,
                 std::move(start)}, "weather start");
+        }
+    }
+}
+
+// Custom sky SK-1 (2026-12-26): the surface and glow textures the cooked scenes' Directional Lights name, their project files'
+// bytes unchanged under PackagedBootstrap::CelestialTextureID. A missing or unreadable file is left out with a warning: the game then
+// draws the plain disk (or the glow without its texture), as the Editor does.
+void CookCelestialTextures(const Request& request, BuildAssets& build)
+{
+    std::set<std::string> paths;
+    const auto collect = [&paths](const SceneDocument& document)
+    {
+        for (const SceneObjectDocument& object : document.objects)
+        {
+            if (object.light && object.light->type == LightType::Directional)
+            {
+                for (const std::string* path : {&object.light->surfaceTexture, &object.light->glowTexture})
+                {
+                    if (!path->empty())
+                    {
+                        paths.insert(*path);
+                    }
+                }
+            }
+        }
+    };
+    collect(request.document);
+
+    for (const LevelSource& local : request.locals)
+    {
+        collect(local.document);
+    }
+
+    const fs::path root = ProjectPaths(request.project).GetRoot();
+
+    for (const std::string& path : paths)
+    {
+        const AssetID id = PackagedBootstrap::CelestialTextureID(path);
+
+        if (build.Contains(id))
+        {
+            continue;
+        }
+
+        const fs::path source = root / fs::u8path(path);
+
+        try
+        {
+            Require(fs::is_regular_file(source), "the file does not exist");
+            Pin pin(source);
+            auto bytes = ReadPinned(pin, source, PackagedBootstrap::MaximumCelestialTextureBytes, "the celestial texture " + path);
+            build.Append({id, EngineAssetPak::Type::Resource, PackagedBootstrap::CelestialTexturePayloadVersion, std::move(bytes)},
+                "celestial texture " + path);
+        }
+        catch (const std::exception& exception)
+        {
+            Log::Warning("Build Game: the celestial texture " + path + " was not packaged (" + exception.what() +
+                "); the game draws the plain disk.");
         }
     }
 }
@@ -2894,6 +3161,7 @@ bool Service::Start(Request request, std::string& error)
                 }
 
                 BakeThreadSets(request, build, progress);
+                BakeSurfaceUV(request, build, progress);
                 const double threadsMilliseconds = stage();
                 CookMeshAssets(request, build, progress);
                 const double meshMilliseconds = stage();
@@ -2910,6 +3178,7 @@ bool Service::Start(Request request, std::string& error)
                 CookVoxelBake(request, build, progress);
                 CookOpacityMicromaps(request, build, progress);
                 CookWeatherData(request, build, progress);
+                CookCelestialTextures(request, build);
                 CookReferencedDecalMaterials(request, build, progress);
                 const double otherMilliseconds = stage();
                 CompilePackagedShaders(request, build, progress);

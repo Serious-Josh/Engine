@@ -94,6 +94,8 @@ cbuffer HazeVisibilityConstants : register(b0)
 
 static const uint HAZE_LIGHT_SHARC = 1u;
 static const uint HAZE_LIGHT_HIT_SHADING = 2u;
+// AIR humidity H0 (MistLightingModel.h; off with ENGINE_MIST_AMBIENT_LEGACY=1): R over HazeLightReference (HazeVisibility.hlsli), uncapped.
+static const uint HAZE_LIGHT_REFERENCE = 4u;
 
 RaytracingAccelerationStructure scene : register(t0);
 SamplerState linearClamp : register(s0);
@@ -280,6 +282,10 @@ void CSIntegrate(uint3 thread : SV_DispatchThreadID)
 
 // R is stored up to this, and a single ray counts up to twice as much (a ray that happens to find a lamp would flicker).
 static const float HAZE_LIGHT_MAXIMUM = 4.0f;
+// HAZE_LIGHT_REFERENCE: R is stored up to this (within half precision), and once a froxel has a history a single ray counts up to twice
+// HAZE_LIGHT_MAXIMUM times the larger of 1 and that history, per channel (a room lit far above the sky's light keeps its lamps' light,
+// and a ray that happens to find a lamp still does not flicker).
+static const float HAZE_LIGHT_STORED_MAXIMUM = 60000.0f;
 // The sky is read from the mip about this many texels wide: few rays meet a smooth sky.
 static const float HAZE_SKY_TEXELS = 32.0f;
 
@@ -477,8 +483,8 @@ float3 HazeIncomingRadiance(float3 origin, float3 direction, float3 previousAmbi
     return albedo * INV_PI * (PI * previousAmbient + HazeSunIrradiance(position, normal)) + emission;
 }
 
-// The traced volume: rgb R, the froxel's mean incoming radiance over the unoccluded sky's, a the sun's visibility; beside it the history's
-// length over historyFrames.
+// The traced volume: rgb R, the froxel's mean incoming radiance over the unoccluded sky's (HAZE_LIGHT_REFERENCE: over HazeLightReference),
+// a the sun's visibility; beside it the history's length over historyFrames.
 [numthreads(4, 4, 4)]
 void CSTraceLight(uint3 froxel : SV_DispatchThreadID)
 {
@@ -555,8 +561,17 @@ void CSTraceLight(uint3 froxel : SV_DispatchThreadID)
     }
 
     environment = WaveReadLaneFirst(environment);
+    const bool reference = (lightFlags & HAZE_LIGHT_REFERENCE) != 0u;
+
+    if(reference)
+    {
+        environment = HazeLightReference(environment);
+    }
+
     const float3 previousAmbient = history.rgb * environment;
     const uint rays = frames < 4.0f ? max(ambientRays, NEW_FROXEL_RAYS) : ambientRays;
+    // HAZE_LIGHT_REFERENCE: a new froxel (few frames, several rays) takes its rays as they are.
+    const float3 rayMaximum = frames < 4.0f ? HAZE_LIGHT_STORED_MAXIMUM : 2.0f * HAZE_LIGHT_MAXIMUM * max(history.rgb, 1.0f);
     float3 light = 0.0f;
     float open = 0.0f;
 
@@ -570,11 +585,19 @@ void CSTraceLight(uint3 froxel : SV_DispatchThreadID)
         const float angle = 2.0f * PI * sequence.y;
         bool missed;
         const float3 radiance = HazeIncomingRadiance(origin, float3(sine * cos(angle), cosine, sine * sin(angle)), previousAmbient, missed);
-        light += clamp(radiance / max(environment, 1.0e-6f), 0.0f, 2.0f * HAZE_LIGHT_MAXIMUM);
+        if(reference)
+        {
+            light += clamp(radiance / environment, 0.0f, rayMaximum);
+        }
+        else
+        {
+            light += clamp(radiance / max(environment, 1.0e-6f), 0.0f, 2.0f * HAZE_LIGHT_MAXIMUM);
+        }
+
         open += missed ? 1.0f : 0.0f;
     }
 
-    light = min(light / float(rays), HAZE_LIGHT_MAXIMUM);
+    light = min(light / float(rays), reference ? HAZE_LIGHT_STORED_MAXIMUM : HAZE_LIGHT_MAXIMUM);
     light = all(isfinite(light)) ? light : history.rgb;
     // The sun below the horizon still lights high air: that light takes the air's openness (open ground sees half the sphere).
     const float sun = directionToLight.y > 0.0f ? (Open(origin, directionToLight, SUN_RAY_LENGTH) ? 1.0f : 0.0f) : 2.0f * open / float(rays);

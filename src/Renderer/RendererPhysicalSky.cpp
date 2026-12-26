@@ -2,11 +2,111 @@
 
 #include "Core/Log.h"
 #include "Renderer/FrameLighting.h"
+#include "Renderer/ImageLoader.h"
 #include "Renderer/SkyAtmosphereModel.h"
 #include "Scene/PhotometricUnits.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
+#include <cstring>
+
+namespace
+{
+    // A revert switch set to 0 (custom sky: ENGINE_SUN_TEXTURE, ENGINE_SUN_GLOW, ENGINE_SKY_DISK_AVERAGE).
+    bool SwitchedOff(const char* name)
+    {
+        const char* value = std::getenv(name);
+        return value && std::strcmp(value, "0") == 0;
+    }
+}
+
+const AreaLightTextures::Entry& Renderer::ResolveCelestialTexture(ID3D12GraphicsCommandList* commandList,
+    const RendererOptions& options, const std::string& relativePath)
+{
+    AreaLightTextures::Options textureOptions;
+    textureOptions.label = "Celestial texture";
+    textureOptions.keepLuminance = true;
+
+    if(options.celestialTextureReader)
+    {
+        textureOptions.load = [reader = options.celestialTextureReader, relativePath](HDRImageData& image)
+        {
+            std::vector<std::uint8_t> bytes;
+            return reader(relativePath, bytes) && ImageLoader::LoadHDRFromMemory(bytes, image);
+        };
+    }
+
+    return m_areaLightTextures.Resolve(m_graphicsDevice.GetDevice(), m_resourceDescriptorHeap, commandList, m_uploadBuffer,
+        options.areaLightTextureRoot, relativePath, textureOptions);
+}
+
+SkyAtmosphere::FrameParameters::DiskStyle Renderer::ResolveCelestialStyle(ID3D12GraphicsCommandList* commandList,
+    const RendererOptions& options, const ResolvedCelestialBody& body, bool sun)
+{
+    // Custom sky SK-1 revert switch: ENGINE_SUN_TEXTURE=0 draws today's disks.
+    static const bool disabled = SwitchedOff("ENGINE_SUN_TEXTURE");
+    SkyAtmosphere::FrameParameters::DiskStyle style;
+
+    if(disabled)
+    {
+        return style;
+    }
+
+    style.limbDarkening = body.limbDarkening;
+    const AreaLightTextures::Entry* texture = body.surfaceTexture.empty() ? nullptr :
+        &ResolveCelestialTexture(commandList, options, body.surfaceTexture);
+    const bool defaultLimb = body.limbDarkening == LightComponent::DefaultLimbDarkening;
+    std::vector<CelestialDisk::FrameStatistics>* frames = nullptr;
+
+    if(texture && texture->valid && texture->luminance)
+    {
+        const std::uint32_t columns = std::clamp(body.flipbookColumns, 1u, CelestialDisk::MaximumFlipbookCells);
+        const std::uint32_t rows = std::clamp(body.flipbookRows, 1u, CelestialDisk::MaximumFlipbookCells);
+        std::uint32_t limbBits = 0;
+        std::memcpy(&limbBits, &body.limbDarkening, sizeof(limbBits));
+        CelestialStatistics& cached = m_celestialStatistics[body.surfaceTexture + "|" + std::to_string(columns) + "x" +
+            std::to_string(rows) + "|" + std::to_string(limbBits)];
+
+        if(cached.luminance != texture->luminance)
+        {
+            cached.luminance = texture->luminance;
+            cached.frames = CelestialDisk::ComputeDiskStatistics(*texture->luminance, texture->width, texture->height, columns, rows,
+                body.limbDarkening);
+
+            if(cached.frames.empty())
+            {
+                Log::Warning("Celestial texture " + body.surfaceTexture + " is black over a disk; the disk is untextured.");
+            }
+        }
+
+        if(!cached.frames.empty())
+        {
+            const std::uint32_t frame = (std::min)(CelestialDisk::FlipbookFrame(m_skyTimeSeconds,
+                double(body.flipbookFramesPerSecond), columns, rows), std::uint32_t(cached.frames.size() - 1u));
+            style.styled = true;
+            style.textureIndex = texture->descriptorIndex;
+            style.cells = columns | (rows << 8) | (frame << 16);
+            style.normalization = cached.frames[frame].normalization;
+            style.peak = cached.frames[frame].peak;
+            // The sky clock (SkyAtmosphere's: frozen by ENGINE_DIAG_SKY_TIME_FROZEN) turns it.
+            style.rotation = std::fmod(double(body.surfaceRotation) + double(body.surfaceSpin) * m_skyTimeSeconds,
+                6.283185307179586);
+            frames = &cached.frames;
+        }
+    }
+
+    // Untextured: the sun styled only for a limb darkening other than the default (the moon stays flat, as before).
+    if(!frames && sun && !defaultLimb)
+    {
+        const CelestialDisk::FrameStatistics statistics = CelestialDisk::UntexturedStatistics(body.limbDarkening);
+        style.styled = true;
+        style.normalization = statistics.normalization;
+        style.peak = statistics.peak;
+    }
+
+    return style;
+}
 
 // Physical sky S1 (Documentation/Rendering/Physical_Sky_Design_Proposal.md §4.1-4.5): the renderer's side of SkyAtmosphere. Which
 // environment a frame reads, and when the sky re-bakes. Ownership and publication are described in SkyAtmosphere.h.
@@ -265,6 +365,69 @@ void Renderer::ApplyLightingCut(const char* cause, double before, double after)
     ++m_lightingCutCount;
 }
 
+SkyAtmosphere::BakeInputs::Glow Renderer::ResolveSunGlow(ID3D12GraphicsCommandList* commandList, const RendererOptions& options,
+    const FrameLighting& frameLighting)
+{
+    static const bool disabled = SwitchedOff("ENGINE_SUN_GLOW");
+    SkyAtmosphere::BakeInputs::Glow glow;
+    const ResolvedCelestialBody& body = frameLighting.sunCelestial;
+    const Vector3 irradiance = frameLighting.atmosphereSun.irradiance;
+
+    if(disabled || !(body.glowIntensity > 0.0f) || !(body.glowRadius > 0.0f) ||
+        !(irradiance.x > 0.0f || irradiance.y > 0.0f || irradiance.z > 0.0f))
+    {
+        return glow;
+    }
+
+    // CK2: the glow's irradiance at normal incidence is glowIntensity times the sun's above the atmosphere (extra light).
+    const double diskRadius = double(frameLighting.sun.angularRadius);
+    const double weight = CelestialDisk::GlowSolidAngleWeight(diskRadius, double(body.glowRadius), double(body.glowFalloff));
+
+    if(!(weight > 0.0))
+    {
+        return glow;
+    }
+
+    const double scale = double(body.glowIntensity) / weight;
+    glow.radiance = {float(irradiance.x * scale), float(irradiance.y * scale), float(irradiance.z * scale)};
+    glow.radius = body.glowRadius;
+    glow.falloff = body.glowFalloff;
+
+    if(!body.glowTexture.empty())
+    {
+        const AreaLightTextures::Entry& texture = ResolveCelestialTexture(commandList, options, body.glowTexture);
+
+        if(texture.valid && texture.luminance)
+        {
+            const float shape[3] = {frameLighting.sun.angularRadius, body.glowRadius, body.glowFalloff};
+            std::uint32_t bits[3] = {};
+            std::memcpy(bits, shape, sizeof(bits));
+            CelestialStatistics& cached = m_celestialStatistics["glow|" + body.glowTexture + "|" + std::to_string(bits[0]) + "|" +
+                std::to_string(bits[1]) + "|" + std::to_string(bits[2])];
+
+            if(cached.luminance != texture.luminance)
+            {
+                cached.luminance = texture.luminance;
+                cached.glowMean = CelestialDisk::GlowTextureMean(*texture.luminance, texture.width, texture.height, diskRadius,
+                    double(body.glowRadius), double(body.glowFalloff));
+
+                if(!(cached.glowMean > 0.0))
+                {
+                    Log::Warning("Glow texture " + body.glowTexture + " is black over the glow; the glow is untextured.");
+                }
+            }
+
+            if(cached.glowMean > 0.0)
+            {
+                glow.textureIndex = texture.descriptorIndex;
+                glow.textureNormalization = float(1.0 / cached.glowMean);
+            }
+        }
+    }
+
+    return glow;
+}
+
 void Renderer::RecordPhysicalSkyBake(ID3D12GraphicsCommandList* commandList, const RendererOptions& options,
     const FrameLighting& frameLighting, const Vector3& cameraPosition, unsigned int frameIndex)
 {
@@ -285,6 +448,23 @@ void Renderer::RecordPhysicalSkyBake(ID3D12GraphicsCommandList* commandList, con
         frame.moonAngularRadius = frameLighting.moonAngularRadius;
         frame.sunAngularRadius = frameLighting.sun.angularRadius;
         frame.renderScale = Photometry::RenderScale(double(frameLighting.atmosphereSun.referenceEV100));
+        // Custom sky SK-1: the disks' look (surface texture, limb darkening, spin, flipbook).
+        if(frame.active)
+        {
+            // SK-2: the glow drawn per pixel where camera rays show the sky-view map.
+            const SkyAtmosphere::BakeInputs::Glow glow = ResolveSunGlow(commandList, options, frameLighting);
+            frame.glow.active = glow.Active();
+            frame.glow.radiance = glow.radiance;
+            frame.glow.radius = glow.radius;
+            frame.glow.falloff = glow.falloff;
+            frame.glow.textureIndex = glow.textureIndex;
+            frame.glow.textureNormalization = glow.textureNormalization;
+            frame.sunStyle = ResolveCelestialStyle(commandList, options, frameLighting.sunCelestial, true);
+            frame.moonStyle = frameLighting.moonPresent ?
+                ResolveCelestialStyle(commandList, options, frameLighting.moonCelestial, false) :
+                SkyAtmosphere::FrameParameters::DiskStyle{};
+        }
+
         // Atmosphere S-20: the weather's frame, for this frame's cloud passes (and its field's upload in RecordFrame).
         m_skyAtmosphere.SetWeatherFrame(options.physicalSky ? options.weather : nullptr);
         m_skyAtmosphere.RecordFrame(commandList, m_resourceDescriptorHeap, m_uploadBuffer, frame);
@@ -329,6 +509,9 @@ void Renderer::RecordPhysicalSkyBake(ID3D12GraphicsCommandList* commandList, con
     inputs.cameraWorldX = cameraPosition.x;
     inputs.cameraWorldZ = cameraPosition.z;
     inputs.cameraAltitudeMeters = SkyAtmosphereModel::CameraAltitudeMeters(inputs.settings, double(cameraPosition.y));
+    // Custom sky: the sun's size (CK6 disk averaging) and its glow (SK-2) in the bake.
+    inputs.sunAngularRadius = frameLighting.sun.angularRadius;
+    inputs.glow = ResolveSunGlow(commandList, options, frameLighting);
 
     if(!m_skyAtmosphere.NeedsBake(inputs))
     {

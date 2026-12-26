@@ -46,6 +46,15 @@ enum class MistEmitterMode : std::uint32_t
     Volume = 2
 };
 
+// AIR humidity H2: the phase a water substance's emitter releases its water in (persisted as a name; keep values stable).
+enum class MistEmitterWater : std::uint32_t
+{
+    // Vapour (steam): invisible until it cools to saturation and condenses.
+    Vapor = 0,
+    // Liquid droplets (a fog machine's): visible at once, evaporating in air that is not saturated.
+    Liquid = 1
+};
+
 const char* MistEmitterModeName(MistEmitterMode mode) noexcept;
 bool TryParseMistEmitterMode(std::string_view text, MistEmitterMode& mode) noexcept;
 
@@ -131,10 +140,16 @@ struct MistEmitterComponent
     float edgeSoftness = 0.25f;
     // AIR.4F.2c, Volume: how fast the air inside approaches `temperature`, per second (scaled by the profile); 0 temperature leaves it.
     float volumeTemperatureRate = DefaultVolumeTemperatureRate;
+    // AIR humidity H2 (decision HD5 a): an optional Matter Substance (asset:<uuid>). Empty: the emitter's white (or colored) mist as
+    // before. A water substance (Matter's droplets: phase change, liquid) emits water into the air's humidity in `water`'s phase, its
+    // rates read as water (Legacy rate in g/s over the shape, Point emission rate in g/s, Volume target in g/m^3); any other substance
+    // emits mist in the substance's color.
+    std::string substance;
+    MistEmitterWater water = MistEmitterWater::Vapor;
 
     bool operator==(const MistEmitterComponent& other) const
     {
-        return enabled == other.enabled && mode == other.mode && emissionRate == other.emissionRate && jetSpeed == other.jetSpeed &&
+        return enabled == other.enabled && mode == other.mode && substance == other.substance && water == other.water && emissionRate == other.emissionRate && jetSpeed == other.jetSpeed &&
             temperatureResponseRate == other.temperatureResponseRate && targetDensity == other.targetDensity &&
             replenishmentRate == other.replenishmentRate && fillHeight == other.fillHeight && edgeSoftness == other.edgeSoftness &&
             volumeTemperatureRate == other.volumeTemperatureRate &&

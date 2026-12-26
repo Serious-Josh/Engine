@@ -128,6 +128,9 @@ MistRenderSettings BlendMist(const MistRenderSettings& from, const MistRenderSet
     for(float MistRenderSettings::* field : {&MistRenderSettings::opacity, &MistRenderSettings::detailScale, &MistRenderSettings::curlScale,
         &MistRenderSettings::curlFlow, &MistRenderSettings::wispScale, &MistRenderSettings::scattering, &MistRenderSettings::anisotropy,
         &MistRenderSettings::ambient, &MistRenderSettings::multipleScattering, &MistRenderSettings::indirectScattering,
+        &MistRenderSettings::ambientScale, &MistRenderSettings::multipleScatteringOctaves,
+        &MistRenderSettings::billowStrength, &MistRenderSettings::billowStill, &MistRenderSettings::billowScale,
+        &MistRenderSettings::dropletSize,
         &MistRenderSettings::nearDistance, &MistRenderSettings::nearTransition})
     {
         result.*field = blend(field);

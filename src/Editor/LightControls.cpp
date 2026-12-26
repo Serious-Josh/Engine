@@ -1,4 +1,5 @@
 #include "Editor/Editor.h"
+#include "Editor/InspectorLayout.h"
 #include "Editor/ColorInputControls.h"
 #include "Editor/InspectorNumericDrag.h"
 #include "DemoContent/FileBackedDemoScene.h"
@@ -72,6 +73,92 @@ namespace
             s_areaLightDrafts[index] = DisplayedAreaLightValue(light, index);
         }
     }
+
+    // Custom sky SK-1/SK-2 (2026-12-26): the Directional Light's Celestial Body section (the disk's size and look, the glow).
+    // Displayed values: the angular diameter is twice the stored radius; angles in degrees.
+    struct CelestialNumericField
+    {
+        const char* label;
+        float speed;
+        // Glow fields come after the disk's (the section draws a "Glow" label before them).
+        bool glow;
+        const char* tooltip;
+    };
+
+    constexpr std::array<CelestialNumericField, 9> kCelestialFields{{
+        {"Angular Diameter (deg)", 0.01f, false, "The disk's apparent size, 0-40 degrees (the Sun is about 0.53). A larger disk "
+            "softens shadows and, above 2 degrees, spreads the sky's light over the disk. The illuminance is unchanged."},
+        {"Limb Darkening", 0.01f, false, "How much darker the disk's edge is than its centre (0 flat, 0.6 the Sun, 1 dark edge). "
+            "Normalized, so the disk's light is unchanged."},
+        {"Rotation (deg)", 0.5f, false, "Turns the surface texture about the disk's centre."},
+        {"Spin (deg/s)", 0.1f, false, "Keeps turning the surface texture (the sky clock: frozen while sky time is frozen)."},
+        {"Flipbook Columns", 0.05f, false, "The surface texture as a grid of animation frames, read left to right, top to bottom "
+            "(1 x 1: a single image)."},
+        {"Flipbook Rows", 0.05f, false, "The surface texture as a grid of animation frames, read left to right, top to bottom "
+            "(1 x 1: a single image)."},
+        {"Flipbook FPS", 0.1f, false, "Frames per second of the flipbook (0: the first frame only)."},
+        {"Glow Intensity", 0.005f, true, nullptr},
+        {"Glow Radius (deg)", 0.1f, true, "How far the glow reaches beyond the disk's edge (up to 45 degrees)."},
+    }};
+
+    constexpr size_t kGlowIntensityField = 7;
+
+    std::array<float, kCelestialFields.size() + 1> s_celestialDrafts{};
+    constexpr size_t kGlowFalloffDraft = kCelestialFields.size();
+
+    float DisplayedCelestialValue(const LightComponent& light, size_t index)
+    {
+        switch(index)
+        {
+        case 0: return ToDegrees(2.0f * light.angularRadius);
+        case 1: return light.limbDarkening;
+        case 2: return ToDegrees(light.surfaceRotation);
+        case 3: return ToDegrees(light.surfaceSpin);
+        case 4: return float(light.flipbookColumns);
+        case 5: return float(light.flipbookRows);
+        case 6: return light.flipbookFramesPerSecond;
+        case 7: return light.glowIntensity;
+        case 8: return ToDegrees(light.glowRadius);
+        default: return light.glowFalloff;
+        }
+    }
+
+    // Writes a displayed value back; false when it cannot be stored (a grid size that is not a whole number in range).
+    bool StoreCelestialValue(LightComponent& light, size_t index, float value)
+    {
+        switch(index)
+        {
+        case 0: light.angularRadius = ToRadians(0.5f * value); return true;
+        case 1: light.limbDarkening = value; return true;
+        case 2: light.surfaceRotation = ToRadians(value); return true;
+        case 3: light.surfaceSpin = ToRadians(value); return true;
+        case 4:
+        case 5:
+        {
+            const float rounded = std::round(value);
+
+            if(!(rounded >= 1.0f && rounded <= float(LightComponent::MaximumFlipbookCells)))
+            {
+                return false;
+            }
+
+            (index == 4 ? light.flipbookColumns : light.flipbookRows) = static_cast<std::uint32_t>(rounded);
+            return true;
+        }
+        case 6: light.flipbookFramesPerSecond = value; return true;
+        case 7: light.glowIntensity = value; return true;
+        case 8: light.glowRadius = ToRadians(value); return true;
+        default: light.glowFalloff = value; return true;
+        }
+    }
+
+    void RefreshCelestialDrafts(const LightComponent& light)
+    {
+        for(size_t index = 0; index < s_celestialDrafts.size(); ++index)
+        {
+            s_celestialDrafts[index] = DisplayedCelestialValue(light, index);
+        }
+    }
 }
 
 namespace
@@ -124,7 +211,8 @@ namespace
             return type != LightType::Directional;
         }
 
-        if(fieldIndex == kAngularRadiusField) return type == LightType::Directional;
+        // Custom sky: a Directional Light's angular size is in its Celestial Body section (as a diameter).
+        if(fieldIndex == kAngularRadiusField) return false;
         // Area lights: the panel's own size replaces the source radius.
         if(fieldIndex == kSourceRadiusField) return type != LightType::Directional && type != LightType::Area;
         return type == LightType::Spot;
@@ -276,6 +364,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
             m_lightColorDraft = object.light->color;
             s_lightColorInputDraft = object.light->colorInput;
             RefreshAreaLightDrafts(*object.light);
+            RefreshCelestialDrafts(*object.light);
         }
     }
 
@@ -285,7 +374,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
 
         if(!m_lightEditStatus.empty())
         {
-            ImGui::TextWrapped("%s", m_lightEditStatus.c_str());
+            InspectorLayout::TextLine("%s", m_lightEditStatus.c_str());
         }
 
         return;
@@ -295,11 +384,11 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
     ImGui::PushID(selection->objectID.c_str());
     ImGui::PushID("Light");
     ImGui::Separator();
-    ImGui::TextUnformatted("Light");
+    InspectorLayout::TextUnformatted("Light");
     ImGui::SameLine();
     ImGui::BeginDisabled(blocked);
 
-    if(ImGui::SmallButton("..."))
+    if(InspectorLayout::SmallButton("..."))
     {
         m_lightManagementPopup = ComponentPopupTarget{
             *m_historySession, *selection, m_historyEpoch, ImGui::GetID("LightManagement")};
@@ -349,7 +438,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
     bool enabled = light.enabled;
 
     // A disabled Light stays authored and editable; it only stops contributing illumination.
-    if(ImGui::Checkbox("Enabled", &enabled) && !blocked)
+    if(InspectorLayout::Checkbox("Enabled", &enabled) && !blocked)
     {
         auto edited = light;
         edited.enabled = enabled;
@@ -360,7 +449,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
     const char* typeNames[] = {"Point", "Spot", "Directional", "Area"};
     int typeIndex = static_cast<int>(light.type);
 
-    if(ImGui::Combo("Type", &typeIndex, typeNames, IM_ARRAYSIZE(typeNames)) && !blocked &&
+    if(InspectorLayout::Combo("Type", &typeIndex, typeNames, IM_ARRAYSIZE(typeNames)) && !blocked &&
         typeIndex != static_cast<int>(light.type))
     {
         auto edited = light;
@@ -408,7 +497,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
     {
         bool rangeAttenuation = light.rangeAttenuation;
 
-        if(ImGui::Checkbox("Range Attenuation", &rangeAttenuation) && !blocked)
+        if(InspectorLayout::Checkbox("Range Attenuation", &rangeAttenuation) && !blocked)
         {
             auto edited = light;
             edited.rangeAttenuation = rangeAttenuation;
@@ -419,25 +508,6 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
         {
             ImGui::SetTooltip("On: fade smoothly to zero approaching the range. Off: full inverse-square light up to a "
                 "hard cutoff at the range.");
-        }
-    }
-
-    if(light.type == LightType::Directional)
-    {
-        bool affectsAtmosphere = light.affectsAtmosphere;
-
-        if(ImGui::Checkbox("Affect Physically Based Sky", &affectsAtmosphere) && !blocked)
-        {
-            auto edited = light;
-            edited.affectsAtmosphere = affectsAtmosphere;
-            CommitObjectLight(scene, *selection, object.light, edited);
-        }
-
-        if(ImGui::IsItemHovered())
-        {
-            ImGui::SetTooltip("With a physically based sky: on, the illuminance is above the atmosphere, which attenuates and "
-                "tints the sun on its way down and is lit by it (the scene sun only). Off: the illuminance is at the ground "
-                "and the sky is not lit by this light.");
         }
     }
 
@@ -480,7 +550,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
         const char* shapeNames[] = {"Rectangle", "Disk"};
         int shapeIndex = static_cast<int>(light.areaShape);
 
-        if(ImGui::Combo("Shape", &shapeIndex, shapeNames, IM_ARRAYSIZE(shapeNames)) && !blocked &&
+        if(InspectorLayout::Combo("Shape", &shapeIndex, shapeNames, IM_ARRAYSIZE(shapeNames)) && !blocked &&
             shapeIndex != static_cast<int>(light.areaShape))
         {
             auto edited = light;
@@ -490,7 +560,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
 
         bool twoSided = light.areaTwoSided;
 
-        if(ImGui::Checkbox("Two Sided", &twoSided) && !blocked)
+        if(InspectorLayout::Checkbox("Two Sided", &twoSided) && !blocked)
         {
             auto edited = light;
             edited.areaTwoSided = twoSided;
@@ -515,7 +585,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
 
             if(index == 4)
             {
-                ImGui::TextDisabled("Barn Doors");
+                InspectorLayout::TextDisabled("Barn Doors");
             }
 
             float& draft = s_areaLightDrafts[index];
@@ -550,7 +620,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
         // AL6: a project-relative image (Radiance .hdr, PNG, JPEG, TGA or BMP), as the lens dirt texture.
         char textureBuffer[1024] = {};
         std::snprintf(textureBuffer, sizeof(textureBuffer), "%s", light.areaSourceTexture.c_str());
-        ImGui::InputText("Source Texture", textureBuffer, sizeof(textureBuffer));
+        InspectorLayout::InputText("Source Texture", textureBuffer, sizeof(textureBuffer));
 
         if(ImGui::IsItemHovered())
         {
@@ -569,7 +639,7 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
         {
             ImGui::SameLine();
 
-            if(ImGui::SmallButton("X##AreaTextureClear") && !blocked)
+            if(InspectorLayout::SmallButton("X##AreaTextureClear") && !blocked)
             {
                 auto edited = light;
                 edited.areaSourceTexture.clear();
@@ -580,7 +650,137 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
         // AL3: the luminance the flux gives this panel, read-only.
         const float faces = light.areaTwoSided ? 2.0f : 1.0f;
         const double luminance = double(light.intensity) / (3.14159265358979 * double((std::max)(light.AreaFaceArea(), 1.0e-12f)) * faces);
-        ImGui::TextDisabled("Luminance: %.4g nits", luminance);
+        InspectorLayout::TextDisabled("Luminance: %.4g nits", luminance);
+    }
+
+    // Custom sky SK-1/SK-2 (2026-12-26): the sun's or moon's disk and the sun's glow.
+    if(light.type == LightType::Directional)
+    {
+        ImGui::Separator();
+        InspectorLayout::TextDisabled("Celestial Body");
+        bool affectsAtmosphere = light.affectsAtmosphere;
+
+        if(InspectorLayout::Checkbox("Affects Atmosphere", &affectsAtmosphere) && !blocked)
+        {
+            auto edited = light;
+            edited.affectsAtmosphere = affectsAtmosphere;
+            CommitObjectLight(scene, *selection, object.light, edited);
+        }
+
+        if(ImGui::IsItemHovered())
+        {
+            ImGui::SetTooltip("With a physically based sky: on, the illuminance is above the atmosphere, which attenuates and "
+                "tints the sun on its way down and is lit by it (the scene sun only). Off: the illuminance is at the ground "
+                "and the sky is not lit by this light.");
+        }
+
+        // A project-relative image path with a clear button; committed when the edit ends.
+        const auto texturePath = [&](const char* label, const char* clearLabel, std::string LightComponent::* member,
+            const char* tooltip)
+        {
+            char buffer[1024] = {};
+            std::snprintf(buffer, sizeof(buffer), "%s", (light.*member).c_str());
+            InspectorLayout::InputText(label, buffer, sizeof(buffer));
+
+            if(ImGui::IsItemHovered())
+            {
+                ImGui::SetTooltip("%s", tooltip);
+            }
+
+            if(ImGui::IsItemDeactivatedAfterEdit() && !blocked && light.*member != buffer)
+            {
+                auto edited = light;
+                edited.*member = buffer;
+                CommitObjectLight(scene, *selection, object.light, edited);
+            }
+
+            if(!(light.*member).empty())
+            {
+                ImGui::SameLine();
+
+                if(InspectorLayout::SmallButton(clearLabel) && !blocked)
+                {
+                    auto edited = light;
+                    (edited.*member).clear();
+                    CommitObjectLight(scene, *selection, object.light, edited);
+                }
+            }
+        };
+
+        const auto numeric = [&](size_t index, const char* label, float speed, const char* tooltip)
+        {
+            float& draft = s_celestialDrafts[index];
+            const InspectorDragSpec drag{speed};
+            const auto result = InspectorDragFloatTransformWidth(label, draft, drag);
+
+            if(ImGui::IsItemHovered() && tooltip)
+            {
+                ImGui::SetTooltip("%s", tooltip);
+            }
+
+            if(result == InspectorDragResult::Committed && !blocked)
+            {
+                auto edited = light;
+
+                if(!std::isfinite(draft))
+                {
+                    m_lightEditStatus = "Enter a complete finite number; authored value was preserved.";
+                }
+                else if(!StoreCelestialValue(edited, index, draft))
+                {
+                    m_lightEditStatus = "Flipbook rows and columns must be whole numbers from 1 to 16.";
+                }
+                else
+                {
+                    CommitObjectLight(scene, *selection, object.light, edited);
+                }
+            }
+
+            if(result == InspectorDragResult::Committed || result == InspectorDragResult::Cancelled)
+            {
+                draft = DisplayedCelestialValue(light, index);
+            }
+        };
+
+        for(size_t index = 0; index < kCelestialFields.size(); ++index)
+        {
+            const CelestialNumericField& field = kCelestialFields[index];
+
+            if(index == 1)
+            {
+                texturePath("Surface Texture", "X##SurfaceTextureClear", &LightComponent::surfaceTexture,
+                    "An image of the disk, relative to the project folder (Radiance .hdr, PNG, JPEG, TGA or BMP). Its square is the "
+                    "disk;\noutside the inscribed circle is ignored. Its color multiplies the light's color and it is divided by its "
+                    "mean, so the\ndisk's light is unchanged (lighting keeps the plain disk). Shown with a physically based sky.");
+            }
+
+            if(field.glow)
+            {
+                if(index == kGlowIntensityField)
+                {
+                    InspectorLayout::TextDisabled("Glow");
+                }
+            }
+
+            char tooltip[512] = {};
+
+            if(index == kGlowIntensityField)
+            {
+                // The glow is extra light: the share of the light's illuminance it adds, as a number.
+                std::snprintf(tooltip, sizeof(tooltip), "Light the glow adds around the disk, as a share of the illuminance "
+                    "(0: none). It lights the scene through the sky and is extra light: now %.4g lux on top of the light's "
+                    "%.4g lux. The scene sun with a physically based sky only.", double(light.glowIntensity) *
+                    double(light.intensity), double(light.intensity));
+            }
+
+            numeric(index, field.label, field.speed, index == kGlowIntensityField ? tooltip : field.tooltip);
+        }
+
+        numeric(kGlowFalloffDraft, "Glow Falloff", 0.05f, "The glow's profile: (1 - distance / radius) raised to this power "
+            "(1 linear, 3 soft, higher hugs the disk).");
+        texturePath("Glow Texture", "X##GlowTextureClear", &LightComponent::glowTexture,
+            "An optional image over the glow (streaks, a corona), relative to the project folder. Its square spans the glow's "
+            "outer\ncircle; it is divided by its mean, so it shapes the glow without changing its light.");
     }
 
     ImGui::EndDisabled();
@@ -592,29 +792,29 @@ void Editor::DrawObjectLightControls(IDemoScene& scene)
 
         if(!light.enabled)
         {
-            ImGui::TextDisabled("Disabled: contributes no light.");
+            InspectorLayout::TextDisabled("Disabled: contributes no light.");
         }
         else if(shadowOwner && shadowOwner->id == selection->objectID)
         {
-            ImGui::TextDisabled("Scene sun: ray-traced shadows and RTGI bounce.");
+            InspectorLayout::TextDisabled("Scene sun: ray-traced shadows and RTGI bounce.");
         }
         else
         {
-            ImGui::TextDisabled("Unshadowed: an earlier Directional Light owns shadows.");
+            InspectorLayout::TextDisabled("Unshadowed: an earlier Directional Light owns shadows.");
         }
     }
     else if(light.type == LightType::Area)
     {
-        ImGui::TextDisabled("Ray-traced soft shadows; seen by the camera, mirrors and glass.");
+        InspectorLayout::TextDisabled("Ray-traced soft shadows; seen by the camera, mirrors and glass.");
     }
     else
     {
-        ImGui::TextDisabled("Unshadowed direct light; visibility-tested RTGI bounce.");
+        InspectorLayout::TextDisabled("Unshadowed direct light; visibility-tested RTGI bounce.");
     }
 
     if(!m_lightEditStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_lightEditStatus.c_str());
+        InspectorLayout::TextLine("%s", m_lightEditStatus.c_str());
     }
 
     ImGui::PopID();

@@ -62,7 +62,8 @@ namespace
     }
 
     constexpr char Magic[8] = {'E', 'N', 'G', 'S', 'A', 'V', 'E', '1'};
-    constexpr std::uint32_t FormatVersion = 3;
+    // 4: Matter MP6's particle section after the weather.
+    constexpr std::uint32_t FormatVersion = 4;
     constexpr std::uint32_t NoObject = 0xFFFFFFFFu;
     constexpr std::size_t MaximumFileBytes = std::size_t{1} << 30;
 
@@ -492,6 +493,8 @@ std::vector<std::byte> Encode(const Data& data)
     content.Append(body.Bytes());
     content.U64(data.weather.size());
     content.Append(data.weather);
+    content.U64(data.matter.size());
+    content.Append(data.matter);
 
     DescriptorBinary::ByteWriter file;
     file.Append(std::as_bytes(std::span(Magic)));
@@ -564,13 +567,26 @@ bool Decode(std::span<const std::byte> bytes, Data& data, std::string& error, st
 
         const std::uint64_t weather = reader.U64();
 
-        if(weather != reader.Remaining())
+        if(version >= 4 ? weather > reader.Remaining() : weather != reader.Remaining())
         {
             throw std::runtime_error("the file is damaged");
         }
 
         const std::span<const std::byte> state = reader.Take(static_cast<std::size_t>(weather));
         read.weather.assign(state.begin(), state.end());
+
+        if(version >= 4)
+        {
+            const std::uint64_t matter = reader.U64();
+
+            if(matter != reader.Remaining())
+            {
+                throw std::runtime_error("the file is damaged");
+            }
+
+            const std::span<const std::byte> particles = reader.Take(static_cast<std::size_t>(matter));
+            read.matter.assign(particles.begin(), particles.end());
+        }
     }
     catch(const std::exception& exception)
     {

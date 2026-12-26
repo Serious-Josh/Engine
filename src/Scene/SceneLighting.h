@@ -16,6 +16,25 @@
 struct SceneDocument;
 struct SceneObjectDocument;
 
+// A Directional Light's celestial-body look (custom sky SK-1/SK-2): LightComponent's surface texture, limb darkening,
+// rotation, spin, flipbook and glow fields, unchanged. Defaults are today's disk with no glow.
+struct ResolvedCelestialBody
+{
+    std::string surfaceTexture;
+    float limbDarkening = LightComponent::DefaultLimbDarkening;
+    float surfaceRotation = 0.0f;
+    float surfaceSpin = 0.0f;
+    std::uint32_t flipbookColumns = 1;
+    std::uint32_t flipbookRows = 1;
+    float flipbookFramesPerSecond = 0.0f;
+    float glowIntensity = 0.0f;
+    float glowRadius = LightComponent::DefaultGlowRadius;
+    float glowFalloff = LightComponent::DefaultGlowFalloff;
+    std::string glowTexture;
+
+    bool operator==(const ResolvedCelestialBody&) const = default;
+};
+
 // One enabled Light resolved at an accepted world transform. Values only: no scene object,
 // component pointer or GPU resource. Direction is the direction light travels (world +Z of the
 // object), matching the legacy DirectionalLight::direction convention.
@@ -50,6 +69,8 @@ struct ResolvedSceneLight
     std::array<float, AreaLightFlapCount> barnDoorLengths{};
     // Project-relative path of the panel's source texture (empty: none).
     std::string areaSourceTexture;
+    // Directional only: the disk's look and the sun's glow (custom sky SK-1/SK-2).
+    ResolvedCelestialBody celestial;
 
     // The owning scene object's stable ID. Identity only: no lighting path reads it (RTXPT.3 RTXDI only).
     std::string objectID;

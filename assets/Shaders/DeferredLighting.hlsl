@@ -618,7 +618,9 @@ float4 PSMain(VSOutput input) : SV_Target0
 
         if(skyViewIndex != 0xFFFFFFFFu)
         {
-            environmentColor = SampleSkyView(skyViewIndex, worldDirection);
+            // Custom sky SK-2: the sky-view map leaves the sun's glow out; it is drawn per pixel.
+            environmentColor = SampleSkyView(skyViewIndex, worldDirection) +
+                SkyFrameSunGlow(skyFrameInfoIndex, -lightDirection, worldDirection);
         }
         else if(backgroundEquirectIndex != 0xFFFFFFFFu)
         {
@@ -642,12 +644,13 @@ float4 PSMain(VSOutput input) : SV_Target0
         environmentColor += SkyFrameNightBackground(skyFrameInfoIndex, worldDirection, footprint);
 
         // Physical sky S2: the sun disk (never baked into the sky), E / (pi sin^2 alpha) clamped to the display maximum. Sun disk edge
-        // (2026-11-25): limb-darkened and covered over the pixel's footprint (Common.hlsli), so the edge does not alias.
+        // (2026-11-25): limb-darkened and covered over the pixel's footprint (Common.hlsli), so the edge does not alias. Custom sky
+        // SK-1: a styled sun (surface texture, limb darkening) through SkyFrameSunDisk.
         if(lightDiskCosine < 1.0f)
         {
             float sinSquared = (1.0f - lightDiskCosine) * (1.0f + lightDiskCosine);
-            environmentColor += SunDiskDisplayRadiance(lightColor * lightIntensity / (PI * max(sinSquared, 1.0e-12f)), -lightDirection,
-                worldDirection, lightDiskCosine, footprint);
+            environmentColor += SkyFrameSunDisk(skyFrameInfoIndex, lightColor * lightIntensity / (PI * max(sinSquared, 1.0e-12f)),
+                -lightDirection, worldDirection, lightDiskCosine, footprint);
         }
 
         return float4(

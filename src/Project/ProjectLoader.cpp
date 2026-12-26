@@ -24,15 +24,22 @@ namespace
         std::error_code error;
         const auto status = std::filesystem::status(directory, error);
 
+        // Assets in any folder: the manifest's content folders are only the default folders a new project gets; a project
+        // without one still opens. One that exists must still be an ordinary folder inside the project.
+        if(status.type() == std::filesystem::file_type::not_found)
+        {
+            return true;
+        }
+
         if(!std::filesystem::exists(status))
         {
-            errorMessage = "Required project directory is missing or inaccessible: " + PathText(directory);
+            errorMessage = "Project directory is inaccessible: " + PathText(directory);
             return false;
         }
 
         if(!std::filesystem::is_directory(status))
         {
-            errorMessage = "Required project path is not a directory: " + PathText(directory);
+            errorMessage = "Project content path is not a directory: " + PathText(directory);
             return false;
         }
 

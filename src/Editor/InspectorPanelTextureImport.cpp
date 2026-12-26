@@ -3,6 +3,7 @@
 // CPU, so nothing applies while editing). Save re-publishes every material in the open scene that uses the textures
 // through the saved-material-revision path, which prepares the textures again with the new settings and swaps them in.
 #include "InspectorPanel.h"
+#include "Editor/InspectorLayout.h"
 
 #include "Project/ProjectPaths.h"
 #include "assets/CookedSurface.h"
@@ -268,19 +269,19 @@ void InspectorPanel::DrawTextureImport(const ProjectPaths& paths, const ProjectA
     if(m_textureImportTargets.size() == 1)
     {
         const auto& target = m_textureImportTargets.front();
-        ImGui::TextWrapped("Texture: %s", target.record.relativePath.filename().string().c_str());
-        ImGui::TextWrapped("Path: %s", target.record.relativePath.generic_string().c_str());
+        InspectorLayout::TextLine("Texture: %s", target.record.relativePath.filename().string().c_str());
+        InspectorLayout::TextLine("Path: %s", target.record.relativePath.generic_string().c_str());
 
         if(target.sourceWidth > 0)
         {
-            ImGui::Text("Source: %d x %d, %d channel%s", target.sourceWidth, target.sourceHeight, target.sourceChannels,
+            InspectorLayout::Text("Source: %d x %d, %d channel%s", target.sourceWidth, target.sourceHeight, target.sourceChannels,
                 target.sourceChannels == 1 ? "" : "s");
         }
     }
     else
     {
-        ImGui::Text("%zu textures selected", m_textureImportTargets.size());
-        ImGui::TextDisabled("Ctrl-click textures in the Asset Browser to add or remove them.");
+        InspectorLayout::Text("%zu textures selected", m_textureImportTargets.size());
+        InspectorLayout::TextDisabled("Ctrl-click textures in the Asset Browser to add or remove them.");
     }
 
     ImGui::SeparatorText("Texture Import");
@@ -288,7 +289,7 @@ void InspectorPanel::DrawTextureImport(const ProjectPaths& paths, const ProjectA
     if(editable.empty())
     {
         ImGui::TextWrapped("DDS and HDR textures load as authored; they have no import settings.");
-        ImGui::TextWrapped("%s", m_textureImportStatus.c_str());
+        InspectorLayout::TextLine("%s", m_textureImportStatus.c_str());
         return;
     }
 
@@ -302,7 +303,7 @@ void InspectorPanel::DrawTextureImport(const ProjectPaths& paths, const ProjectA
     {
         if(!target->settingsError.empty())
         {
-            ImGui::TextColored(ImVec4(1.0f, 0.65f, 0.3f, 1.0f), "%s", target->settingsError.c_str());
+            InspectorLayout::TextColored(ImVec4(1.0f, 0.65f, 0.3f, 1.0f), "%s", target->settingsError.c_str());
         }
     }
 
@@ -357,7 +358,7 @@ void InspectorPanel::DrawTextureImport(const ProjectPaths& paths, const ProjectA
     // Compression (T3, T6).
     const char* compressionPreview = compressionMixed ? "(mixed)" : TextureImport::Name(m_textureImportEdit.compression);
 
-    if(ImGui::BeginCombo("Compression", compressionPreview))
+    if(InspectorLayout::BeginCombo("Compression", compressionPreview))
     {
         for(size_t index = 0; index < CompressionChoices.size(); ++index)
         {
@@ -380,11 +381,11 @@ void InspectorPanel::DrawTextureImport(const ProjectPaths& paths, const ProjectA
 
     if(m_textureImportTargets.size() == 1 && !first.compressionAssigned && !m_textureImportTouched[CompressionField])
     {
-        ImGui::TextDisabled("Chosen automatically the first time a material slot uses this texture.");
+        InspectorLayout::TextDisabled("Chosen automatically the first time a material slot uses this texture.");
     }
 
     // sRGB.
-    if(ImGui::BeginCombo("sRGB", srgbMixed ? "(mixed)" : SRGBName(m_textureImportEdit.srgb)))
+    if(InspectorLayout::BeginCombo("sRGB", srgbMixed ? "(mixed)" : SRGBName(m_textureImportEdit.srgb)))
     {
         for(auto mode : {TextureSRGBMode::Auto, TextureSRGBMode::On, TextureSRGBMode::Off})
         {
@@ -406,7 +407,7 @@ void InspectorPanel::DrawTextureImport(const ProjectPaths& paths, const ProjectA
     // Max size.
     const std::string maxSizePreview = maxSizeMixed ? "(mixed)" : MaxSizeName(m_textureImportEdit.maxSize);
 
-    if(ImGui::BeginCombo("Max size", maxSizePreview.c_str()))
+    if(InspectorLayout::BeginCombo("Max size", maxSizePreview.c_str()))
     {
         for(const unsigned size : MaxSizeChoices)
         {
@@ -428,7 +429,7 @@ void InspectorPanel::DrawTextureImport(const ProjectPaths& paths, const ProjectA
             ImGui::PushItemFlag(ImGuiItemFlags_MixedValue, true);
         }
 
-        if(ImGui::Checkbox(label, &value))
+        if(InspectorLayout::Checkbox(label, &value))
         {
             m_textureImportTouched[field] = true;
         }
@@ -472,11 +473,11 @@ void InspectorPanel::DrawTextureImport(const ProjectPaths& paths, const ProjectA
 
     if(HasUnsavedTextureImport())
     {
-        ImGui::Text("GPU memory: %s now, %s after Save", FormatMiB(savedBytes).c_str(), FormatMiB(pendingBytes).c_str());
+        InspectorLayout::Text("GPU memory: %s now, %s after Save", FormatMiB(savedBytes).c_str(), FormatMiB(pendingBytes).c_str());
     }
     else
     {
-        ImGui::Text("GPU memory: %s", FormatMiB(savedBytes).c_str());
+        InspectorLayout::Text("GPU memory: %s", FormatMiB(savedBytes).c_str());
     }
 
     if(pendingFallsBack)
@@ -491,9 +492,9 @@ void InspectorPanel::DrawTextureImport(const ProjectPaths& paths, const ProjectA
 
         if(uses.empty())
         {
-            ImGui::TextDisabled("Not used by any material.");
+            InspectorLayout::TextDisabled("Not used by any material.");
         }
-        else if(ImGui::TreeNodeEx("Used by", ImGuiTreeNodeFlags_DefaultOpen, "Used by %zu material slot%s", uses.size(),
+        else if(InspectorLayout::TreeNodeEx("Used by", ImGuiTreeNodeFlags_DefaultOpen, "Used by %zu material slot%s", uses.size(),
             uses.size() == 1 ? "" : "s"))
         {
             for(const auto& use : uses)
@@ -508,14 +509,14 @@ void InspectorPanel::DrawTextureImport(const ProjectPaths& paths, const ProjectA
     // Save and Revert.
     ImGui::BeginDisabled(protectedAction || !HasUnsavedTextureImport());
 
-    if(ImGui::Button("Save"))
+    if(InspectorLayout::Button("Save"))
     {
         SaveTextureImport(paths, registry);
     }
 
     ImGui::SameLine();
 
-    if(ImGui::Button("Revert"))
+    if(InspectorLayout::Button("Revert"))
     {
         RevertTextureImport();
     }
@@ -524,12 +525,12 @@ void InspectorPanel::DrawTextureImport(const ProjectPaths& paths, const ProjectA
 
     if(HasUnsavedTextureImport())
     {
-        ImGui::TextDisabled("Unsaved changes are discarded when the selection changes.");
+        InspectorLayout::TextDisabled("Unsaved changes are discarded when the selection changes.");
     }
 
     if(!m_textureImportStatus.empty())
     {
-        ImGui::TextWrapped("%s", m_textureImportStatus.c_str());
+        InspectorLayout::TextLine("%s", m_textureImportStatus.c_str());
     }
 }
 

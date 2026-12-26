@@ -49,6 +49,7 @@
 #define AIR_PATH_WRITABLE 1
 #include "AirPath.hlsli"
 #include "AirMistSample.hlsli"
+#include "AirHumidity.hlsli"
 
 cbuffer AirMistConstants : register(b0)
 {
@@ -86,6 +87,31 @@ cbuffer AirMistConstants : register(b0)
     uint3 emitBoxSize;
     // Atmosphere follow-up item 6: the ambient vapour mixing ratio (kg/kg) from the weather, for a later condensation pass (unused).
     float ambientVapor;
+    // Matter MP3a: the Matter source buffer CSMistSource applies (Matter.hlsli MATTER_SOURCE_*).
+    uint sourceIndex;
+    // AIR fix A (3): the field's activity word (AirSolver.hlsl NoteActivity), which CSMistSource marks warm where it heats the air, so
+    // the readback sees Matter's heat even while a resting field takes mist-only steps (no solver step notes it); ~0u: none.
+    uint sourceActivityIndex;
+    uint2 sourcePadding;
+    // AIR humidity H2 (AirHumidity.hlsli): the humidity pairs as the mist's (read the current, write the other; after a conservative
+    // transport both name the current), CSMistClear's four, and whether humidity is on (0: none of these is read). CSHumidityStep: the
+    // ambient vapour density (g/m^3, its relative humidity capped at 0.99) and temperature (K), exp(-dt / relaxation time) for the
+    // excess vapour, and the condensation and evaporation shares of a step (1 - exp(-dt / tau)).
+    uint humidityRead0;
+    uint humidityRead1;
+    uint humidityWrite0;
+    uint humidityWrite1;
+    uint humidityClear0;
+    uint humidityClear1;
+    uint humidityClear2;
+    uint humidityClear3;
+    float ambientVaporDensity;
+    float ambientTemperature;
+    float vaporRelaxation;
+    uint humidityEnabled;
+    float condensationShare;
+    float evaporationRate;
+    uint2 humidityPadding;
 };
 
 // Matches GpuMistEmitter (AirField.cpp) and MistEmitterShape (MistEmitterComponent.h).
@@ -115,7 +141,16 @@ struct MistEmitter
     float replenishment;
     float edgeSoftness;
     float fillHeight;
+    // AIR humidity H2: what it emits (EmitterTarget*): mist (densityPerStep a density, or Point a quantity, as above) or, from a water
+    // substance, vapour or liquid water (g/m^3, or Point grams per step).
+    uint target;
+    float3 targetPadding;
 };
+
+// Matches MistEmitterTarget (AirField.h).
+static const uint EmitterTargetMist = 0;
+static const uint EmitterTargetVapor = 1;
+static const uint EmitterTargetLiquid = 2;
 
 // AIR.4F F4.5.1b: per second, the rate at which air wholly inside an emitter's shape approaches its temperature (time constant 1 s).
 static const float HeatingRate = 1.0;
@@ -159,8 +194,17 @@ AirMistField ReadMist()
     return mist;
 }
 
-// Steps 1 to 3 for one piece, the full path.
-float4 StepPiece(int3 cell, uint64_t mask, uint piece)
+// AIR humidity H2: the humidity read by the advective step (sampled by the mist's rules, as (v, w, 0, 0)).
+AirHumidityField ReadHumidity()
+{
+    AirHumidityField humidity;
+    humidity.piece0Index = humidityRead0;
+    humidity.piece1Index = humidityRead1;
+    return humidity;
+}
+
+// Steps 1 to 3 for one piece, the full path. AIR humidity H2: `water`, the piece's humidity carried the same way (never dissipated).
+float4 StepPiece(int3 cell, uint64_t mask, uint piece, out float2 water)
 {
     const float3 anchor = AirPieceAnchor(mask);
     const float3 start = float3(cell - field.minimum) + anchor;
@@ -169,6 +213,14 @@ float4 StepPiece(int3 cell, uint64_t mask, uint piece)
 
     const AirPathEnd from = AirBacktrace(Path(), cell, mask, piece, start, displacement);
     const float4 own = AirPieceMist(Path(), ReadMist(), cell, piece);
+    water = float2(0.0, 0.0);
+
+    if(humidityEnabled != 0)
+    {
+        const float4 ownWater = AirPieceMist(Path(), ReadHumidity(), cell, piece);
+        water = AirSampleMist(Path(), ReadHumidity(), from, anchor - 0.5, ownWater).xy;
+    }
+
     return AirSampleMist(Path(), ReadMist(), from, anchor - 0.5, own) * dissipationFactor;
 }
 
@@ -179,6 +231,30 @@ void StoreMist(uint3 slot, float4 mist0, float4 mist1)
     const uint address = AirVelocityAddress(field, slot);
     output0.Store4(address, asuint(mist0));
     output1.Store4(address, asuint(mist1));
+}
+
+void StoreHumidity(uint3 slot, float2 water0, float2 water1)
+{
+    RWByteAddressBuffer output0 = ResourceDescriptorHeap[NonUniformResourceIndex(humidityWrite0)];
+    RWByteAddressBuffer output1 = ResourceDescriptorHeap[NonUniformResourceIndex(humidityWrite1)];
+    const uint address = AirHumidityAddress(AirVelocityAddress(field, slot));
+    output0.Store(address, AirHumidityPack(water0));
+    output1.Store(address, AirHumidityPack(water1));
+}
+
+// AIR humidity H2: `amount` g/m^3 of vapour or liquid water (EmitterTarget*) into a piece's step humidity (liquid never below zero).
+void AddWater(uint piece, uint velocityAddress, uint target, float amount)
+{
+    RWByteAddressBuffer humidity = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? humidityWrite0 : humidityWrite1)];
+    const uint address = AirHumidityAddress(velocityAddress);
+    float2 water = AirHumidityUnpack(humidity.Load(address));
+    water += target == EmitterTargetVapor ? float2(amount, 0.0) : float2(0.0, amount);
+    water.y = max(water.y, 0.0);
+
+    if(all(isfinite(water)))
+    {
+        humidity.Store(address, AirHumidityPack(water));
+    }
 }
 
 [numthreads(8, 8, 8)]
@@ -204,6 +280,13 @@ void CSMistOpen(uint3 slot : SV_DispatchThreadID)
             const float4 own = AirPieceMist(Path(), ReadMist(), cell, 0);
             const float4 mist = AirSampleMistOpen(Path(), ReadMist(), base, shifted - float3(base), own) * dissipationFactor;
             StoreMist(slot, mist, float4(0.0, 0.0, 0.0, 0.0));
+
+            if(humidityEnabled != 0)
+            {
+                const float4 ownWater = AirPieceMist(Path(), ReadHumidity(), cell, 0);
+                StoreHumidity(slot, AirSampleMistOpen(Path(), ReadHumidity(), base, shifted - float3(base), ownWater).xy, float2(0.0, 0.0));
+            }
+
             return;
         }
     }
@@ -248,9 +331,16 @@ void CSMistSplit(uint3 group : SV_GroupID, uint3 thread : SV_GroupThreadID)
     const int3 cell = AirCellOfSlot(field, slot);
     const AirCell own = AirLoadCell(Path(), cell);
 
-    const float4 mist0 = own.piece0 != 0 ? StepPiece(cell, own.piece0, 0) : float4(0.0, 0.0, 0.0, 0.0);
-    const float4 mist1 = own.piece1 != 0 ? StepPiece(cell, own.piece1, 1) : float4(0.0, 0.0, 0.0, 0.0);
+    float2 water0 = float2(0.0, 0.0);
+    float2 water1 = float2(0.0, 0.0);
+    const float4 mist0 = own.piece0 != 0 ? StepPiece(cell, own.piece0, 0, water0) : float4(0.0, 0.0, 0.0, 0.0);
+    const float4 mist1 = own.piece1 != 0 ? StepPiece(cell, own.piece1, 1, water1) : float4(0.0, 0.0, 0.0, 0.0);
     StoreMist(slot, mist0, mist1);
+
+    if(humidityEnabled != 0)
+    {
+        StoreHumidity(slot, water0, water1);
+    }
 }
 
 // AIR.4F F2: where an emitter's origin lies: its state, and in fluid its position (cell units from the window minimum), cell, piece
@@ -404,9 +494,21 @@ void CSMistEmit(uint3 thread : SV_DispatchThreadID)
 
         const float share = float(inside) / float(AirSubcellCount(mask));
         const float added = emitter.densityPerStep * share;
-        RWByteAddressBuffer mist = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? mistWrite0 : mistWrite1)];
-        const float4 value = asfloat(mist.Load4(address)) + float4(emitter.color * added, added);
-        mist.Store4(address, asuint(value));
+
+        // AIR humidity H2: a water substance's emitter adds vapour or liquid water (g/m^3) instead (nothing while humidity is off).
+        if(emitter.target != EmitterTargetMist)
+        {
+            if(humidityEnabled != 0)
+            {
+                AddWater(piece, address, emitter.target, added);
+            }
+        }
+        else
+        {
+            RWByteAddressBuffer mist = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? mistWrite0 : mistWrite1)];
+            const float4 value = asfloat(mist.Load4(address)) + float4(emitter.color * added, added);
+            mist.Store4(address, asuint(value));
+        }
 
         // AIR.4F F4.5.1b: heating or cooling, independent of the mist: the piece's ΔT (the latest velocity's w) moves toward the
         // emitter's by the share of the gap the rate closes in a step, scaled by the piece's share inside the shape. The new value lies
@@ -610,9 +712,21 @@ void CSMistPointDeposit(uint3 thread : SV_DispatchThreadID)
         {
             const float volume = float(AirSubcellCount(mask)) * subcellVolume;
             const float added = emitter.densityPerStep * (float(share.weight) / float(total)) / volume;
-            RWByteAddressBuffer mist = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? mistWrite0 : mistWrite1)];
-            const float4 value = asfloat(mist.Load4(address)) + float4(emitter.color * added, added);
-            mist.Store4(address, asuint(value));
+
+            // AIR humidity H2: a water substance's emitter deposits grams of vapour or liquid water instead.
+            if(emitter.target != EmitterTargetMist)
+            {
+                if(humidityEnabled != 0)
+                {
+                    AddWater(piece, address, emitter.target, added);
+                }
+            }
+            else
+            {
+                RWByteAddressBuffer mist = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? mistWrite0 : mistWrite1)];
+                const float4 value = asfloat(mist.Load4(address)) + float4(emitter.color * added, added);
+                mist.Store4(address, asuint(value));
+            }
         }
 
         // A bounded relaxation toward the emitter's ΔT. AIR.4F.2b.1: at the emitter's own rate, scaled inside the exponent by the
@@ -787,6 +901,18 @@ void CSMistVolume(uint3 thread : SV_DispatchThreadID)
     const float4 before[2] = {masks[0] != 0 ? asfloat(mist0.Load4(address)) : float4(0.0, 0.0, 0.0, 0.0),
         masks[1] != 0 ? asfloat(mist1.Load4(address)) : float4(0.0, 0.0, 0.0, 0.0)};
     VolumePieceState states[2];
+    // AIR humidity H2: the pieces' humidity before, and the largest vapour and liquid increments of the water volumes.
+    float2 waterBefore[2] = {float2(0.0, 0.0), float2(0.0, 0.0)};
+    float2 waterIncrement[2] = {float2(0.0, 0.0), float2(0.0, 0.0)};
+
+    if(humidityEnabled != 0 && active)
+    {
+        for(uint piece = 0; piece < 2; ++piece)
+        {
+            RWByteAddressBuffer humidity = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? humidityWrite0 : humidityWrite1)];
+            waterBefore[piece] = masks[piece] != 0 ? AirHumidityUnpack(humidity.Load(AirHumidityAddress(address))) : float2(0.0, 0.0);
+        }
+    }
 
     for(uint piece = 0; piece < 2; ++piece)
     {
@@ -810,6 +936,44 @@ void CSMistVolume(uint3 thread : SV_DispatchThreadID)
         }
 
         const int cellClass = active ? VolumeCellClass(emitter, VolumeLocal(emitter, centre), reach) : 0;
+
+        // AIR humidity H2: a water Volume (a fog bank of vapour or droplets) keeps its target in the humidity instead, in emitter order
+        // (applied below, the largest increment per piece and kind).
+        if(emitter.target != EmitterTargetMist)
+        {
+            for(uint piece = 0; piece < 2; ++piece)
+            {
+                if(masks[piece] == 0 || cellClass == 0 || humidityEnabled == 0)
+                {
+                    continue;
+                }
+
+                const float profile = cellClass == 1 ? 1.0 : VolumePieceProfile(emitter, local, masks[piece]);
+                const uint component = emitter.target == EmitterTargetVapor ? 0 : 1;
+                const float have = component == 0 ? waterBefore[piece].x : waterBefore[piece].y;
+                const float increment = emitter.replenishment * max(emitter.densityPerStep * profile - have, 0.0);
+
+                if(component == 0)
+                {
+                    waterIncrement[piece].x = max(waterIncrement[piece].x, increment);
+                }
+                else
+                {
+                    waterIncrement[piece].y = max(waterIncrement[piece].y, increment);
+                }
+
+                if(profile > 0.0 && emitter.temperature != 0.0 && emitter.temperatureRate > 0.0)
+                {
+                    VolumePieceState heatOnly = states[piece];
+                    VolumeVisit(emitter, profile, heatOnly);
+                    states[piece].temperatureWeight = heatOnly.temperatureWeight;
+                    states[piece].temperatureRate = heatOnly.temperatureRate;
+                    states[piece].temperatureTarget = heatOnly.temperatureTarget;
+                }
+            }
+
+            continue;
+        }
         uint receiving = 0;
 
         for(uint piece = 0; piece < 2; ++piece)
@@ -843,6 +1007,12 @@ void CSMistVolume(uint3 thread : SV_DispatchThreadID)
         if(masks[piece] == 0)
         {
             continue;
+        }
+
+        if(any(waterIncrement[piece] > 0.0))
+        {
+            RWByteAddressBuffer humidity = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? humidityWrite0 : humidityWrite1)];
+            humidity.Store(AirHumidityAddress(address), AirHumidityPack(waterBefore[piece] + waterIncrement[piece]));
         }
 
         if(state.increment > 0.0)
@@ -885,5 +1055,262 @@ void CSMistClear(uint3 slot : SV_DispatchThreadID)
     {
         RWByteAddressBuffer mist = ResourceDescriptorHeap[NonUniformResourceIndex(buffers[index])];
         mist.Store4(address, uint4(0, 0, 0, 0));
+    }
+
+    // AIR humidity H2: and the four humidity buffers (one word per cell), when they exist.
+    if(humidityEnabled != 0)
+    {
+        const uint humidityBuffers[4] = {humidityClear0, humidityClear1, humidityClear2, humidityClear3};
+
+        for(uint index = 0; index < 4; ++index)
+        {
+            RWByteAddressBuffer humidity = ResourceDescriptorHeap[NonUniformResourceIndex(humidityBuffers[index])];
+            humidity.Store(AirHumidityAddress(address), 0u);
+        }
+    }
+}
+
+// Matter MP3a (MD21) CSMistSource: the Matter source buffer (Matter.hlsli MATTER_SOURCE_*), once per frame after the first step's
+// emitters: one thread per table slot. A touched cell's quantity q (density x m^3) and color x q go into the cell's fluid: piece 0 if it
+// holds any sub-cell, else piece 1, as density q / V (V the piece's fluid volume), so the quantity added is exactly q. A cell outside the
+// window or with no fluid loses its quantity (counted in the header). Every entry read is emptied for the next frame's folds.
+// MP3 (design 6.7): an entry also carries two-way particles' momentum (N s: the piece's air takes impulse / (rho V), at most
+// MatterCouplingMaximumVelocityChange a frame; the next pressure solve makes it consistent), their heat (J: rho c_p V per kelvin) and
+// emitters' heating (the piece's temperature approaches the weighted target at MatterHeatingRate). Unfolds add negative mist; the mist
+// stays at or above zero.
+static const uint MatterSourceSlots = 8192;
+static const uint MatterSourceHeader = 16;
+// AIR humidity H2: 64-byte entries; words 12 and 13 (bytes 48 and 52) are the cell's water vapour and liquid water, in grams.
+static const uint MatterSourceStride = 64;
+static const float MatterAirDensity = 1.2;
+static const float MatterAirHeatCapacity = 1005.0;
+static const float MatterCouplingMaximumVelocityChange = 5.0;
+static const float MatterHeatingRate = 1.0;
+
+[numthreads(64, 1, 1)]
+void CSMistSource(uint3 thread : SV_DispatchThreadID)
+{
+    if(thread.x >= MatterSourceSlots)
+    {
+        return;
+    }
+
+    RWByteAddressBuffer sources = ResourceDescriptorHeap[NonUniformResourceIndex(sourceIndex)];
+    const uint address = MatterSourceHeader + thread.x * MatterSourceStride;
+    const uint key = sources.Load(address);
+
+    if(key == 0)
+    {
+        return;
+    }
+
+    const float3 momentum = asfloat(sources.Load3(address + 4));
+    const float4 sum = asfloat(sources.Load4(address + 16));
+    const float4 heating = asfloat(sources.Load4(address + 32));
+    const float2 water = asfloat(sources.Load2(address + 48));
+    sources.Store4(address, uint4(0, 0, 0, 0));
+    sources.Store4(address + 16, uint4(0, 0, 0, 0));
+    sources.Store4(address + 32, uint4(0, 0, 0, 0));
+    sources.Store4(address + 48, uint4(0, 0, 0, 0));
+    const bool touched = sum.w != 0.0 || any(momentum != 0.0) || heating.y > 0.0 || heating.z != 0.0 || any(water != 0.0);
+
+    // The absolute cell: each coordinate is known modulo 1024, and the window is smaller, so the one at or above its minimum is it.
+    int3 cell;
+    cell.x = field.minimum.x + int(((key & 1023u) - uint(field.minimum.x)) & 1023u);
+    cell.y = field.minimum.y + int((((key >> 10) & 1023u) - uint(field.minimum.y)) & 1023u);
+    cell.z = field.minimum.z + int((((key >> 20) & 1023u) - uint(field.minimum.z)) & 1023u);
+    uint piece = 2;
+    uint64_t mask = 0;
+
+    if(AirContains(field, cell) && touched)
+    {
+        const AirCell own = AirLoadCell(Path(), cell);
+
+        // MP6 feedback 2 (Matter): key bit 31 asks for the split cell's second piece (the particle's side of a thin solid); before,
+        // every entry went to piece 0, so mist folded under a shelf rose above it and unfolds there drained the wrong side.
+        if((key & 0x80000000u) != 0u && AirPieceMask(own, 1) != 0)
+        {
+            mask = AirPieceMask(own, 1);
+            piece = 1;
+        }
+        else
+        {
+            mask = AirPieceMask(own, 0);
+            piece = mask != 0 ? 0 : 2;
+
+            if(piece == 2)
+            {
+                mask = AirPieceMask(own, 1);
+                piece = mask != 0 ? 1 : 2;
+            }
+        }
+    }
+
+    if(piece == 2)
+    {
+        uint ignored;
+        sources.InterlockedAdd(8, 1, ignored);
+        uint expected = sources.Load(12);
+
+        for(uint attempt = 0; attempt < 64; ++attempt)
+        {
+            uint original;
+            sources.InterlockedCompareExchange(12, expected, asuint(asfloat(expected) + max(sum.w, 0.0)), original);
+
+            if(original == expected)
+            {
+                break;
+            }
+
+            expected = original;
+        }
+
+        return;
+    }
+
+    const float volume = float(AirSubcellCount(mask)) * pow(field.cellSize * 0.25, 3.0);
+    const uint cellAddress = AirVelocityAddress(field, AirSlotOf(field, cell));
+
+    if(sum.w != 0.0 || any(sum.xyz != 0.0))
+    {
+        RWByteAddressBuffer mist = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? mistWrite0 : mistWrite1)];
+        mist.Store4(cellAddress, asuint(max(asfloat(mist.Load4(cellAddress)) + sum / volume, 0.0)));
+    }
+
+    // AIR humidity H2: Matter's evaporated droplets (vapour) and folded or unfolded water droplets (liquid; an unfold removes, never
+    // below zero), as grams over the piece's volume.
+    if(humidityEnabled != 0 && any(water != 0.0))
+    {
+        if(water.x != 0.0)
+        {
+            AddWater(piece, cellAddress, EmitterTargetVapor, water.x / volume);
+        }
+
+        if(water.y != 0.0)
+        {
+            AddWater(piece, cellAddress, EmitterTargetLiquid, water.y / volume);
+        }
+    }
+
+    if(any(momentum != 0.0) || heating.y > 0.0 || heating.z != 0.0)
+    {
+        RWByteAddressBuffer velocity = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? velocityIndex : velocityPiece1Index)];
+        float4 air = asfloat(velocity.Load4(cellAddress));
+        float3 change = momentum / (MatterAirDensity * volume);
+        const float size = length(change);
+
+        if(size > MatterCouplingMaximumVelocityChange)
+        {
+            change *= MatterCouplingMaximumVelocityChange / size;
+        }
+
+        air.xyz += change;
+        air.w += heating.z / (MatterAirDensity * MatterAirHeatCapacity * volume);
+
+        if(heating.y > 0.0)
+        {
+            air.w += (heating.x / heating.y - air.w) * (1.0 - exp(-MatterHeatingRate * timeStep));
+        }
+
+        if(all(isfinite(air)))
+        {
+            velocity.Store4(cellAddress, asuint(air));
+        }
+
+        // AIR fix A (3): heat applied here is warm air for the readback (AirActivityWarm, AirSolver.hlsl).
+        if((heating.y > 0.0 || heating.z != 0.0) && sourceActivityIndex != 0xFFFFFFFFu)
+        {
+            RWByteAddressBuffer activity = ResourceDescriptorHeap[NonUniformResourceIndex(sourceActivityIndex)];
+            activity.InterlockedOr(0, 2u);
+        }
+    }
+}
+
+// AIR humidity H2 (RC_Brief_H2.md, decision HD2 a): CSHumidityStep, once per mist step while humidity is on, over every cell, after the
+// step's transport, emission and Matter sources (its humidity is in the write buffers). Per fluid piece, at T = ambient + ΔT:
+//   - the vapour density is the ambient's (relative humidity capped at 0.99) plus v; its saturation rho_s(T) is Weather::Thermo's;
+//   - supersaturated: a share condensationShare (time constant 0.1 s) of the excess condenses into w, the excess first reduced by the
+//     warming condensation brings (the saturation rises with T: excess / (1 + 2.07 d rho_s / dT));
+//   - subsaturated with liquid water: w evaporates at w (1 - RH) / 1 s, never past saturation (the same latent correction);
+//   - latent heat: ΔT gains 2.07 K per g/m^3 condensed (loses it on evaporation);
+//   - v relaxes to 0 with the air's relaxation time; w is never dissipated.
+// Dry, warm cells (v = 0, w = 0, ΔT >= 0) are skipped: the ambient air is never saturated.
+[numthreads(8, 8, 8)]
+void CSHumidityStep(uint3 slot : SV_DispatchThreadID)
+{
+    if(any(slot >= field.dimensions))
+    {
+        return;
+    }
+
+    const int3 cell = AirCellOfSlot(field, slot);
+    const AirCell own = AirLoadCell(Path(), cell);
+    const uint address = AirVelocityAddress(field, slot);
+    bool heated = false;
+
+    for(uint piece = 0; piece < 2; ++piece)
+    {
+        if(AirPieceMask(own, piece) == 0)
+        {
+            continue;
+        }
+
+        RWByteAddressBuffer humidity = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? humidityWrite0 : humidityWrite1)];
+        RWByteAddressBuffer velocity = ResourceDescriptorHeap[NonUniformResourceIndex(piece == 0 ? velocityIndex : velocityPiece1Index)];
+        const uint humidityAddress = AirHumidityAddress(address);
+        const uint word = humidity.Load(humidityAddress);
+        const float deltaT = asfloat(velocity.Load(address + 12));
+
+        if(word == 0u && !(deltaT < 0.0))
+        {
+            continue;
+        }
+
+        float2 water = AirHumidityUnpack(word);
+        const float temperature = max(ambientTemperature + deltaT, 150.0);
+        const float saturation = AirSaturationVaporDensity(temperature);
+        const float vapor = max(ambientVaporDensity + water.x, 0.0);
+        // d rho_s / dT for Bolton's form (the slope the latent correction needs), and the share of an excess that stays condensed.
+        const float slope = saturation * (17.67 * 243.5 / ((temperature - 29.65) * (temperature - 29.65)) - 1.0 / temperature);
+        const float settle = 1.0 / (1.0 + AirLatentKelvinPerGram * max(slope, 0.0));
+        const float excess = vapor - saturation;
+        float condensed = 0.0;
+
+        if(excess > 0.0)
+        {
+            condensed = excess * settle * condensationShare;
+        }
+        else if(water.y > 0.0)
+        {
+            const float relative = saturation > 0.0 ? saturate(vapor / saturation) : 1.0;
+            condensed = -min(min(water.y * (1.0 - relative) * evaporationRate, water.y), -excess * settle);
+        }
+
+        water += float2(-condensed, condensed);
+        water.x *= vaporRelaxation;
+        water.y = max(water.y, 0.0);
+
+        if(all(isfinite(water)))
+        {
+            humidity.Store(humidityAddress, AirHumidityPack(water));
+        }
+
+        if(condensed != 0.0)
+        {
+            const float warmed = deltaT + AirLatentKelvinPerGram * condensed;
+
+            if(isfinite(warmed))
+            {
+                velocity.Store(address + 12, asuint(warmed));
+                heated = true;
+            }
+        }
+    }
+
+    // Latent heat is warm air for the readback (AirActivityWarm), as Matter's heat is (CSMistSource).
+    if(WaveActiveAnyTrue(heated) && WaveIsFirstLane() && sourceActivityIndex != 0xFFFFFFFFu)
+    {
+        RWByteAddressBuffer activity = ResourceDescriptorHeap[NonUniformResourceIndex(sourceActivityIndex)];
+        activity.InterlockedOr(0, 2u);
     }
 }
